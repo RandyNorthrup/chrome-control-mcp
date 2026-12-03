@@ -126,6 +126,10 @@ jobs:
           SKIP: psscriptanalyzer
         run: pre-commit run --all-files --show-diff-on-failure
 
+      - name: Run property-based fuzz tests
+        if: needs.changes.outputs.code == 'true'
+        run: npm run test:fuzz
+
       # On a docs-only push the builds are skipped, and with them ctest's copy of these: that every
       # version agrees with its changelog entry and release page, and that the README's links
       # survive into the VS Code package.

@@ -339,6 +339,15 @@ if(BUILD_TESTING)
     )
     configure_qt_test(test_browser_mcp_server)
 
+    add_executable(test_fuzz_smoke
+        tests/test_fuzz_smoke.cpp
+        tests/fuzz_native_messaging.cpp
+    )
+    target_link_libraries(test_fuzz_smoke PRIVATE
+        chrome_control_mcp_core Qt6::Core Qt6::Test
+    )
+    configure_qt_test(test_fuzz_smoke)
+
     find_program(NODE_EXECUTABLE NAMES node REQUIRED)
     add_test(NAME test_browser_extension_pure
         COMMAND "${NODE_EXECUTABLE}" --test
