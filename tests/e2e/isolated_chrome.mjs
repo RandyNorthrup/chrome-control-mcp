@@ -436,138 +436,114 @@ async function openSecondProfile(
   throw new Error(`The second profile (${name}) did not start its extension`);
 }
 
-// Open @p url in a tab behind the one in front. /json/new opens it IN front, and the suite is already
-// running while this happens: a tab the suite opened in the meantime sat beside it, and Chrome put
-// THAT tab in front when this one closed -- an agent's tab, as though the user were looking at it
-// (measured on the Linux runner, and locally once in two runs: browser_release then kept the
-// agent's tab open, the way it keeps whatever the user is looking at). Returns {id,
-// webSocketDebuggerUrl} as /json/new does.
-async function openInBackground(base, url) {
-  const version = await (await fetch(`${base}/json/version`)).json();
-  const socket = new WebSocket(version.webSocketDebuggerUrl);
-  try {
-    await new Promise((resolve, reject) => {
-      socket.onopen = resolve;
-      socket.onerror = () =>
-        reject(new Error("the browser's DevTools socket failed"));
-    });
-    const targetId = await new Promise((resolve, reject) => {
-      const timer = setTimeout(
-        () => reject(new Error(`the browser did not open ${url}`)),
-        15000,
-      );
-      socket.onmessage = (event) => {
-        const message = JSON.parse(event.data);
-        if (message.id === 1) {
-          clearTimeout(timer);
-          if (message.error) {
-            reject(new Error(message.error.message));
-          } else {
-            resolve(message.result.targetId);
-          }
-        }
-      };
-      socket.send(
-        JSON.stringify({
-          id: 1,
-          method: "Target.createTarget",
-          params: { url, background: true },
-        }),
-      );
-    });
-    const { host } = new URL(base);
-    return {
-      id: targetId,
-      webSocketDebuggerUrl: `ws://${host}/devtools/page/${targetId}`,
-    };
-  } finally {
-    socket.close();
-  }
-}
-
-// Developer mode on, as in every Chrome this extension runs in: Load unpacked needs it.
-// --load-extension skips that check at launch but not on a reload, so without it the extension's
-// own chrome.runtime.reload() left it disabled as an "unsupported developer extension" (measured on
-// Chrome for Testing 153) and no reload could be tested. Turned on the way the toggle at
-// chrome://extensions does it, through that page's own developerPrivate API: a value written into
-// the profile's Preferences works on Linux, but Windows and macOS protect that preference and
-// reset an edited one at startup.
+// Open chrome://extensions in a background tab over the browser DevTools socket, turn on Developer
+// mode via chrome.developerPrivate, and close the tab via Target.closeTarget.
+// --load-extension skips Developer mode at launch but not on a reload, so without it the
+// extension's own chrome.runtime.reload() left it disabled as an "unsupported developer extension"
+// (measured on Chrome for Testing 153). Opening in the background (rather than /json/new) ensures
+// closing the tab never activates an agent's tab behind it.
 async function enableDeveloperMode(devtools) {
-  const base = `http://127.0.0.1:${devtools.port}`;
-  const page = await openInBackground(base, "chrome://extensions");
-  try {
-    const wsUrl = new URL(page.webSocketDebuggerUrl);
-    if (
-      wsUrl.protocol !== "ws:" ||
-      wsUrl.hostname !== "127.0.0.1" ||
-      wsUrl.port !== String(devtools.port)
-    ) {
-      throw new Error("Unexpected DevTools WebSocket URL");
+  const port = Number.parseInt(String(devtools.port), 10);
+  const browserPath = String(devtools.browserPath ?? "");
+  if (
+    !Number.isInteger(port) ||
+    port < 1 ||
+    port > 65535 ||
+    !/^\/devtools\/browser\/[A-Za-z0-9_-]+$/.test(browserPath)
+  ) {
+    throw new Error("Invalid DevTools endpoint");
+  }
+  const socket = new WebSocket(`ws://127.0.0.1:${port}${browserPath}`);
+  let nextId = 0;
+  const pending = new Map();
+  socket.onmessage = (event) => {
+    const message = JSON.parse(event.data);
+    const waiter = pending.get(message.id);
+    if (waiter) {
+      pending.delete(message.id);
+      clearTimeout(waiter.timer);
+      if (message.error) {
+        waiter.reject(new Error(message.error.message));
+      } else {
+        waiter.resolve(message.result);
+      }
     }
-    const socket = new WebSocket(wsUrl.href);
-    await new Promise((resolve, reject) => {
-      socket.onopen = resolve;
-      socket.onerror = () =>
-        reject(new Error("chrome://extensions' DevTools socket failed"));
+  };
+  const send = (method, params = {}, sessionId = undefined) =>
+    new Promise((resolve, reject) => {
+      nextId += 1;
+      const id = nextId;
+      const timer = setTimeout(() => {
+        if (pending.delete(id)) {
+          reject(new Error(`DevTools ${method} timed out`));
+        }
+      }, 15000);
+      pending.set(id, { resolve, reject, timer });
+      const frame = sessionId
+        ? { id, method, params, sessionId }
+        : { id, method, params };
+      socket.send(JSON.stringify(frame));
     });
-    const call = (id, expression) =>
-      new Promise((resolve, reject) => {
-        const timer = setTimeout(
-          () => reject(new Error("chrome://extensions did not answer")),
-          15000,
-        );
-        socket.onmessage = (event) => {
-          const message = JSON.parse(event.data);
-          if (message.id === id) {
-            clearTimeout(timer);
-            resolve(message.result?.result?.value);
-          }
-        };
-        socket.send(
-          JSON.stringify({
-            id,
-            method: "Runtime.evaluate",
-            params: { expression, awaitPromise: true, returnByValue: true },
-          }),
-        );
-      });
+  await new Promise((resolve, reject) => {
+    socket.onopen = resolve;
+    socket.onerror = () =>
+      reject(new Error("the browser's DevTools socket failed"));
+  });
+  let targetId = null;
+  try {
+    const created = await send("Target.createTarget", {
+      url: "chrome://extensions",
+      background: true,
+    });
+    targetId = created.targetId;
+    const attached = await send("Target.attachToTarget", {
+      targetId,
+      flatten: true,
+    });
     // The page's script loads after the target opens; the API is there once it has.
     let on = false;
     for (let attempt = 0; attempt < 40 && !on; attempt += 1) {
-      on = await call(
-        attempt * 2 + 1,
-        `new Promise((resolve) => {
-           if (!globalThis.chrome || !chrome.developerPrivate) { resolve(false); return; }
-           chrome.developerPrivate.updateProfileConfiguration({ inDeveloperMode: true }, () =>
-             chrome.developerPrivate.getProfileConfiguration((c) => resolve(Boolean(c && c.inDeveloperMode))));
-         })`,
+      const evaluated = await send(
+        "Runtime.evaluate",
+        {
+          expression: `new Promise((resolve) => {
+            if (!globalThis.chrome || !chrome.developerPrivate) { resolve(false); return; }
+            chrome.developerPrivate.updateProfileConfiguration({ inDeveloperMode: true }, () =>
+              chrome.developerPrivate.getProfileConfiguration((c) => resolve(Boolean(c && c.inDeveloperMode))));
+          })`,
+          awaitPromise: true,
+          returnByValue: true,
+        },
+        attached.sessionId,
       );
+      on = Boolean(evaluated?.result?.value);
       if (!on) {
         await sleep(250);
       }
     }
-    socket.close();
     if (!on) {
       throw new Error("Developer mode could not be turned on");
     }
   } finally {
-    const pageId = String(page.id ?? "");
-    if (/^[A-Za-z0-9_-]+$/.test(pageId)) {
-      await fetch(`${base}/json/close/${encodeURIComponent(pageId)}`).catch(
-        () => {},
-      );
-    }
-    // Closing answers before the tab is gone. A suite that reads the active tab straight away --
-    // as the display matrix does, to check the user's tab stays in front -- has been handed this
-    // one (measured once in 35 configurations), so wait until it has left the target list.
-    for (let attempt = 0; attempt < 50; attempt += 1) {
-      const open = await fetch(`${base}/json/list`)
-        .then((response) => response.json())
-        .catch(() => []);
-      if (!open.some((target) => target.id === page.id)) {
-        break;
+    if (targetId) {
+      await send("Target.closeTarget", { targetId }).catch(() => {});
+      // Closing answers before the tab is gone. A suite that reads the active tab straight away --
+      // as the display matrix does, to check the user's tab stays in front -- has been handed this
+      // one (measured once in 35 configurations), so wait until it has left the target list.
+      for (let attempt = 0; attempt < 50; attempt += 1) {
+        const { targetInfos = [] } = await send("Target.getTargets").catch(
+          () => ({ targetInfos: [] }),
+        );
+        if (!targetInfos.some((target) => target.targetId === targetId)) {
+          break;
+        }
+        await sleep(100);
       }
-      await sleep(100);
     }
+    for (const waiter of pending.values()) {
+      clearTimeout(waiter.timer);
+    }
+    pending.clear();
+    socket.close();
   }
 }

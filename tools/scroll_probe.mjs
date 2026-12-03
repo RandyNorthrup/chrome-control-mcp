@@ -108,9 +108,15 @@ try {
         path.join(profile, "DevToolsActivePort"),
         "utf8",
       );
-      const [port, browserPath] = text.split(/\r?\n/);
-      if (port && browserPath) {
-        wsUrl = `ws://127.0.0.1:${port}${browserPath}`;
+      const [rawPort, rawPath] = text.split(/\r?\n/);
+      const port = Number.parseInt(rawPort, 10);
+      if (
+        Number.isInteger(port) &&
+        port > 0 &&
+        port <= 65535 &&
+        /^\/devtools\/browser\/[A-Za-z0-9_-]+$/.test(rawPath ?? "")
+      ) {
+        wsUrl = `ws://127.0.0.1:${port}${rawPath}`;
       }
     } catch {
       // Not written yet; the loop is the wait.

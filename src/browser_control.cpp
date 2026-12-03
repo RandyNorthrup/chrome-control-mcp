@@ -587,6 +587,9 @@ void BrowserControl::learnFromReply(quint64 id, const QJsonObject &reply) {
   }
 }
 
+// Fan a profile-agnostic tool call (browser_tabs, browser_windows, or
+// browser_release) out across every connected Chrome profile and merge their
+// replies into one JSON envelope while tagging per-profile ownership.
 ToolResult BrowserControl::fanOut(const QString &name,
                                   const QJsonObject &arguments) {
   QJsonArray tabs;
@@ -601,6 +604,8 @@ ToolResult BrowserControl::fanOut(const QString &name,
   qint64 count = 0;
   qint64 still_held = 0;
   bool capped = false;
+  // Annotate each tab/window entry with the profile name that owns it so the
+  // caller can route follow-up actions unambiguously.
   const auto withProfile = [](const QJsonValue &entry, const QString &profile) {
     QJsonObject object = entry.toObject();
     object.insert(QStringLiteral("profile"), profile);
@@ -612,6 +617,8 @@ ToolResult BrowserControl::fanOut(const QString &name,
       into.append(transform(entry));
     }
   };
+  // Query each live relay sequentially and accumulate both succeeded items and
+  // per-profile failures so one unresponsive profile does not hide the rest.
   for (const auto &[id, known] : known_) {
     QJsonObject payload;
     const ToolResult one =
@@ -642,6 +649,8 @@ ToolResult BrowserControl::fanOut(const QString &name,
     still_held += payload.value(QStringLiteral("tabs_still_held")).toInteger();
     capped = capped || payload.value(QStringLiteral("capped")).toBool();
   }
+  // If every profile failed, surface the error directly instead of returning an
+  // empty success envelope.
   if (profiles.isEmpty() && !failed.isEmpty()) {
     if (failed.size() == 1) {
       return {.text = failed.first()

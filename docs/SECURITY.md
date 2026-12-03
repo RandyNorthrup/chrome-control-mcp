@@ -343,5 +343,8 @@ or from the Chrome Web Store -- and removing it remain explicit user actions in 
 
 ## Reporting vulnerabilities
 
-Do not publish credential material or working exploit details in a public issue. Use the repository
-owner's private GitHub security-reporting channel when available.
+Do not publish credential material or working exploit details in a public issue. Report security
+vulnerabilities privately through
+[GitHub Security Advisories](https://github.com/RandyNorthrup/chrome-control-mcp/security/advisories/new).
+See the root [SECURITY.md](../SECURITY.md) for supported versions and coordinated disclosure
+details.

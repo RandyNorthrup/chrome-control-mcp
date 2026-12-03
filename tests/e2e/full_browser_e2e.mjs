@@ -1988,7 +1988,7 @@ async function main() {
     failure = error;
   } finally {
     try {
-      if (client && !client.exited) {
+      if (!client.exited) {
         if (createdWindowId !== null) {
           try {
             await client.request("tools/call", {

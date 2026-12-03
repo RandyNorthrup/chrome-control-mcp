@@ -221,7 +221,7 @@ async function recordedApi(t, script) {
         response.writeHead(status, { "content-type": "application/json" });
         response.end(typeof json === "string" ? json : JSON.stringify(json));
       };
-      if (url === "/token") {
+      const handleTokenRequest = () => {
         const form = new URLSearchParams(body.toString());
         const [header, claims, signature] = (form.get("assertion") ?? "").split(
           ".",
@@ -255,26 +255,41 @@ async function recordedApi(t, script) {
           expires_in: 3600,
           token_type: "Bearer",
         });
-        return;
-      }
-      if (request.headers.authorization !== `Bearer ${TOKEN}`) {
-        reply(401, {
-          error: {
-            code: 401,
-            message: "Request is missing required authentication credential.",
-            status: "UNAUTHENTICATED",
-          },
-        });
-        return;
-      }
-      const name = `publishers/${PUBLISHER}/items/${ITEM}`;
-      const routes = new Map([
-        [`POST /upload/v2/${name}:upload`, script.upload],
-        [`GET /v2/${name}:fetchStatus`, script.status],
-        [`POST /v2/${name}:publish`, script.publish],
-      ]);
-      const handler = routes.get(`${request.method} ${url}`);
-      if (!handler) {
+      };
+      const handleStoreRequest = () => {
+        if (request.headers.authorization !== `Bearer ${TOKEN}`) {
+          reply(401, {
+            error: {
+              code: 401,
+              message: "Request is missing required authentication credential.",
+              status: "UNAUTHENTICATED",
+            },
+          });
+          return;
+        }
+        const name = `publishers/${PUBLISHER}/items/${ITEM}`;
+        const routeKey = `${request.method} ${url}`;
+        if (
+          routeKey === `POST /upload/v2/${name}:upload` &&
+          typeof script.upload === "function"
+        ) {
+          reply(...script.upload(call));
+          return;
+        }
+        if (
+          routeKey === `GET /v2/${name}:fetchStatus` &&
+          typeof script.status === "function"
+        ) {
+          reply(...script.status(call));
+          return;
+        }
+        if (
+          routeKey === `POST /v2/${name}:publish` &&
+          typeof script.publish === "function"
+        ) {
+          reply(...script.publish(call));
+          return;
+        }
         reply(404, {
           error: {
             code: 404,
@@ -282,9 +297,12 @@ async function recordedApi(t, script) {
             status: "NOT_FOUND",
           },
         });
-        return;
+      };
+      if (request.method === "POST" && url === "/token") {
+        handleTokenRequest();
+      } else {
+        handleStoreRequest();
       }
-      reply(...handler(call));
     });
   });
   await new Promise((resolve) => {

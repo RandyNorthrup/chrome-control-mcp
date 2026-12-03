@@ -68,12 +68,25 @@ async function devtoolsEndpoint() {
     await until(() => existsSync(file), 15000),
     "the browser wrote no DevToolsActivePort",
   );
-  const [port, browserPath] = readFileSync(file, "utf8").trim().split(/\r?\n/);
-  return { port: Number(port), browserPath };
+  const [rawPort, browserPath] = readFileSync(file, "utf8")
+    .trim()
+    .split(/\r?\n/);
+  const port = Number.parseInt(rawPort, 10);
+  assert.ok(
+    Number.isInteger(port) &&
+      port > 0 &&
+      port <= 65535 &&
+      /^\/devtools\/browser\/[A-Za-z0-9_-]+$/.test(browserPath ?? ""),
+    "DevToolsActivePort contained an unexpected endpoint",
+  );
+  return { port, browserPath };
 }
 
 function socketTo(url) {
-  const socket = new WebSocket(url);
+  const parsed = new URL(url);
+  assert.equal(parsed.protocol, "ws:");
+  assert.equal(parsed.hostname, "127.0.0.1");
+  const socket = new WebSocket(parsed.href);
   let nextId = 0;
   const pending = new Map();
   socket.onmessage = (event) => {

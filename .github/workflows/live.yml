@@ -130,7 +130,7 @@ jobs:
         shell: bash
         env:
           SERVER_EXECUTABLE: ${{ matrix.executable }}
-        run: npm run extension -- install "$SERVER_EXECUTABLE"
+        run: node scripts/extension.mjs install "$SERVER_EXECUTABLE"
 
       # shell: bash on the piped steps below is load-bearing. The default non-Windows
       # shell is `bash -e {0}`, which does not set pipefail, so a pipeline reports tee's

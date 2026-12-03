@@ -33,12 +33,16 @@ const sleep = (milliseconds) =>
 // singleton does not listen in headless mode, so a second process cannot hand it a URL. The tab or
 // window it opens is a real foreground one, exactly what a click in another application produces.
 async function opensInDedicatedBrowser(flag, url) {
-  const port = (
+  const rawPort = (
     await readFile(
       path.join(process.env.CHROME_USER_DATA_DIR, "DevToolsActivePort"),
       "utf8",
     )
   ).split(/\r?\n/)[0];
+  const port = Number.parseInt(rawPort, 10);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error("Invalid DevToolsActivePort port");
+  }
   const version = await (
     await fetch(`http://127.0.0.1:${port}/json/version`)
   ).json();

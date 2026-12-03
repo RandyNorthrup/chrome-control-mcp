@@ -31,7 +31,6 @@ const sleep = (milliseconds) =>
   });
 const WORKER_URL =
   "chrome-extension://iojehhmnaigcejfcpmilpclmeljhlkaa/background.js";
-const GENERATED_KEY = "chrome_control_mcp.profileGenerated";
 
 async function until(probe, deadlineMs, stepMs = 250) {
   const started = Date.now();
@@ -130,7 +129,7 @@ async function twoProfileCase({ server, status, endpoint, fixture, check }) {
   const generatedOf = async (sw) =>
     evaluateIn(
       sw.webSocketDebuggerUrl,
-      `chrome.storage.local.get(${JSON.stringify(GENERATED_KEY)}).then((r) => r[${JSON.stringify(GENERATED_KEY)}])`,
+      'chrome.storage.local.get("chrome_control_mcp.profileGenerated").then((r) => r["chrome_control_mcp.profileGenerated"])',
     );
   const names = await Promise.all(sws.map(generatedOf));
   const listed = both.profiles.map((p) => p.name).sort();

@@ -1825,7 +1825,10 @@ QJsonObject toolEntry(const QString &name, const QString &description,
                      {QStringLiteral("inputSchema"), schema}};
 }
 
+// Register navigation, snapshot/search, history, reading, and screenshot tool
+// schemas for the MCP tools/list catalog.
 void appendNavTools(QJsonArray &tools) {
+  // Primary page navigation and structural capture (outline + targeted find).
   tools.append(toolEntry(
       QStringLiteral("browser_navigate"),
       QStringLiteral("Navigate the active tab to an http(s) URL (a bare host "
@@ -1906,6 +1909,7 @@ void appendNavTools(QJsonArray &tools) {
                    QStringLiteral("Most matches to show (default 10)."), 1,
                    kMaxFindResults)}},
           {})));
+  // Session history traversal (back, forward, reload).
   tools.append(toolEntry(
       QStringLiteral("browser_back"),
       QStringLiteral(
@@ -1925,6 +1929,7 @@ void appendNavTools(QJsonArray &tools) {
   tools.append(toolEntry(QStringLiteral("browser_reload"),
                          QStringLiteral("Reload the active tab."),
                          toolSchema({}, {})));
+  // Page content extraction (text/HTML slices) and viewport/zoom screenshots.
   tools.append(toolEntry(
       QStringLiteral("browser_read"),
       QStringLiteral(
@@ -2215,7 +2220,10 @@ void appendFillFormTool(QJsonArray &tools) {
                  QJsonArray{QStringLiteral("fields")})));
 }
 
+// Register form controls, file upload, media playback, and agent-isolated
+// clipboard tool schemas for the MCP tools/list catalog.
 void appendFormControlTools(QJsonArray &tools) {
+  // Batch form filling and <select> dropdown selection.
   appendFillFormTool(tools);
   tools.append(toolEntry(
       QStringLiteral("browser_select"),
@@ -2275,6 +2283,7 @@ void appendFormControlTools(QJsonArray &tools) {
                             QStringLiteral(
                                 "Absolute paths of the files to attach.")}}}},
           QJsonArray{QStringLiteral("paths")})));
+  // Direct value assignment for non-text controls and audio/video playback.
   tools.append(toolEntry(
       QStringLiteral("browser_set_value"),
       QStringLiteral(
@@ -2319,6 +2328,7 @@ void appendFormControlTools(QJsonArray &tools) {
                stringProperty(QStringLiteral(
                    "Numeric argument for seek/volume/rate (optional)."))}},
           QJsonArray{QStringLiteral("ref"), QStringLiteral("action")})));
+  // Per-agent virtual clipboard (isolated from the OS clipboard and peers).
   QJsonObject clipboardAction = stringProperty(QStringLiteral(
       "write: put text, html and/or files on your clipboard (replacing what "
       "was there). read: return it. clear: empty it. copy / cut: the "
@@ -2372,7 +2382,10 @@ void appendFormControlTools(QJsonArray &tools) {
           QJsonArray{QStringLiteral("action")})));
 }
 
+// Register tab listing, diagnostics (console/network), tab lifecycle, and
+// tab-group tool schemas for the MCP tools/list catalog.
 void appendTabTools(QJsonArray &tools) {
+  // Read-only tab listing and per-session console/network event logs.
   tools.append(toolEntry(
       QStringLiteral("browser_tabs"),
       QStringLiteral("List the tabs in the session's window with index, title, "
@@ -2432,6 +2445,7 @@ void appendTabTools(QJsonArray &tools) {
                              QStringLiteral("Discard the buffer after replying "
                                             "(default false)."))}},
           {})));
+  // Tab targeting, background tab creation, closing, and session release.
   tools.append(toolEntry(
       QStringLiteral("browser_select_tab"),
       QStringLiteral(
@@ -2516,6 +2530,7 @@ void appendTabTools(QJsonArray &tools) {
                                   "the user instead of closing them "
                                   "(optional; default false)."))}},
           {})));
+  // Chrome tab-group management for organizing held tabs.
   tools.append(toolEntry(
       QStringLiteral("browser_group_tabs"),
       QStringLiteral("Group tabs into a Chrome tab group (creating one), "
