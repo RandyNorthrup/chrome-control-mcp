@@ -211,7 +211,10 @@ jobs:
             # how a package missing libQt6Network.so.6 went out green.
             dependencies="$(env -u LD_LIBRARY_PATH ldd "$executable")"
             printf '%s\n' "$dependencies"
-            ! grep -F 'not found' <<<"$dependencies"
+            if grep -F 'not found' <<<"$dependencies"; then
+              echo "Missing Linux shared libraries in packaged binary." >&2
+              exit 1
+            fi
           else
             dependencies="$(otool -L "$executable")"
             printf '%s\n' "$dependencies"

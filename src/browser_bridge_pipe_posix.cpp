@@ -130,6 +130,7 @@ QString systemError(const QString &operation) {
       .arg(operation, QString::fromStdString(code.message()));
 }
 
+#ifndef __linux__
 void setCloseOnExec(int fd) {
   // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg) -- POSIX API is variadic.
   const int flags = fcntl(fd, F_GETFD);
@@ -142,6 +143,7 @@ void setCloseOnExec(int fd) {
     // NOLINTEND(cppcoreguidelines-pro-type-vararg)
   }
 }
+#endif
 
 // Why a read stopped short of a whole frame. Only one of these is the peer
 // going quiet. All of them used to be reported as though it were -- "did not

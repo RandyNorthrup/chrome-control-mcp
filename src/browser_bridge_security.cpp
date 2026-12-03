@@ -103,11 +103,11 @@ QString bridgeRuntimeDirectory(QString *error) {
   // Reserve room for "/bridge-<10-digit-pid>-<16-hex>.sock\0" (42 bytes) inside
   // sockaddr_un::sun_path (only 104 bytes on macOS).
   constexpr qsizetype kSocketFileReserve = 42;
-  const qsizetype max_dir_bytes =
+  constexpr qsizetype kMaxDirBytes =
       static_cast<qsizetype>(sizeof(sockaddr_un::sun_path)) -
       kSocketFileReserve;
-  const auto fits = [max_dir_bytes](const QString &dir) {
-    return !dir.isEmpty() && QFile::encodeName(dir).size() <= max_dir_bytes;
+  const auto fits = [](const QString &dir) {
+    return !dir.isEmpty() && QFile::encodeName(dir).size() <= kMaxDirBytes;
   };
   const QString base =
       QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation);

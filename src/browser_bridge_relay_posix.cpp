@@ -56,6 +56,7 @@ void setNoSigpipe(int fd) {
 #endif
 }
 
+#ifndef __linux__
 void setCloseOnExec(int fd) {
   // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg) -- POSIX fcntl is
   // variadic.
@@ -68,6 +69,7 @@ void setCloseOnExec(int fd) {
     // NOLINTEND(cppcoreguidelines-pro-type-vararg)
   }
 }
+#endif
 
 QString errnoText(int value) {
   return QString::fromStdString(
