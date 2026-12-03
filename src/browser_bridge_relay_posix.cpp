@@ -14,7 +14,6 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
-#include <QtEndian>
 
 #include <array>
 #include <atomic>
@@ -238,6 +237,77 @@ bool awaitBrowserReply(NativeIpcHandle pipe, const BrowserReadFn &browser_read,
   return socketOk && readOk;
 }
 
+bool awaitRawBrowserReply(NativeIpcHandle pipe,
+                          const BrowserRawReadFn &browser_read,
+                          const BrowserRawWriteFn &browser_write,
+                          QByteArray *reply,
+                          std::chrono::milliseconds cancel_poll) {
+  std::atomic<bool> finished{false};
+  bool read_ok = false;
+  RelayRawProgressQueue progress;
+  const WakePipe replied;
+  std::thread reader([&] {
+    read_ok = readRawBrowserReplyPastProgress(browser_read, &progress, reply);
+    finished.store(true, std::memory_order_release);
+    replied.wake();
+  });
+
+  bool socket_ok = true;
+  bool cancel_sent = false;
+  bool browser_write_failed = false;
+  while (!finished.load(std::memory_order_acquire)) {
+    if (!drainRawProgressToPipe(pipe, &progress)) {
+      socket_ok = false;
+      break;
+    }
+    std::array<pollfd, 2> descriptors{pollfd{pipe, POLLIN, 0},
+                                      pollfd{replied.readEnd(), POLLIN, 0}};
+    const nfds_t watched = replied.readEnd() >= 0 ? 2 : 1;
+    const int ready = poll(descriptors.data(), watched,
+                           static_cast<int>(cancel_poll.count()));
+    if (ready < 0 && errno == EINTR) {
+      continue;
+    }
+    if (ready < 0) {
+      socket_ok = false;
+      break;
+    }
+    if (ready == 0) {
+      continue;
+    }
+    const pollfd &socket = descriptors.at(0);
+    if (pollReported(socket.revents, POLLIN)) {
+      QByteArray raw_frame;
+      if (!relayReadRawPipeFrame(
+              pipe, &raw_frame, static_cast<quint32>(kMaxHostToBrowserBytes)) ||
+          !relayRawFrameIsCancel(raw_frame)) {
+        socket_ok = false;
+        break;
+      }
+      if (!browser_write(raw_frame)) {
+        browser_write_failed = true;
+        socket_ok = false;
+        break;
+      }
+      cancel_sent = true;
+      continue;
+    }
+    if (pollReportedEnd(socket.revents)) {
+      socket_ok = false;
+      break;
+    }
+  }
+
+  if (!socket_ok && !cancel_sent && !browser_write_failed &&
+      !finished.load(std::memory_order_acquire)) {
+    (void)browser_write(encodeFrame(
+        QJsonObject{{QStringLiteral("type"), QStringLiteral("cancel")}}));
+  }
+
+  reader.join();
+  return socket_ok && read_ok;
+}
+
 NativeIpcHandle browserStdInHandle() { return STDIN_FILENO; }
 
 bool browserInputClosed(NativeIpcHandle input) {
@@ -277,21 +347,28 @@ bool browserInputClosed(NativeIpcHandle input) {
   return available == 0;
 }
 
-bool relayReadPipeFrame(NativeIpcHandle pipe, QJsonObject *out) {
-  char header[kNativeFrameHeaderBytes];
-  if (!socketReadExact(pipe, header, kNativeFrameHeaderBytes)) {
-    return false;
-  }
-  const quint32 length =
-      qFromLittleEndian<quint32>(reinterpret_cast<const uchar *>(header));
-  if (length == 0 || length > static_cast<quint32>(kMaxNativeMessageBytes)) {
-    return false;
-  }
-  return readFrameBody(
+bool relayReadRawPipeFrame(NativeIpcHandle pipe, QByteArray *out,
+                           quint32 max_bytes) {
+  return readRawFrame(
       [pipe](char *buffer, qsizetype size) {
         return socketReadExact(pipe, buffer, size);
       },
-      length, out);
+      out, max_bytes);
+}
+
+bool relayWriteRawPipeFrame(NativeIpcHandle pipe, const QByteArray &raw_frame) {
+  if (raw_frame.size() <= kNativeFrameHeaderBytes) {
+    return false;
+  }
+  return socketWriteAll(pipe, raw_frame.constData(), raw_frame.size());
+}
+
+bool relayReadPipeFrame(NativeIpcHandle pipe, QJsonObject *out) {
+  QByteArray raw;
+  if (!relayReadRawPipeFrame(pipe, &raw)) {
+    return false;
+  }
+  return parseFrameBody(raw.mid(kNativeFrameHeaderBytes), out);
 }
 
 bool relayWritePipeFrame(NativeIpcHandle pipe, const QJsonObject &message) {
@@ -299,7 +376,7 @@ bool relayWritePipeFrame(NativeIpcHandle pipe, const QJsonObject &message) {
   if (frame.isEmpty()) {
     return false;
   }
-  return socketWriteAll(pipe, frame.constData(), frame.size());
+  return relayWriteRawPipeFrame(pipe, frame);
 }
 
 NativeIpcHandle relayConnect(const QString &rendezvous_path, QString *token_out,

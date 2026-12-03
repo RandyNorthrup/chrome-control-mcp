@@ -509,6 +509,7 @@ private slots:
   void browserPresence_peekDoesNotConsume();
   void browserPresence_invalidInputIsClosed();
   void browserPresence_oneClosedLookEndsNothing();
+  void relayPumpOnceRaw_forwardsProgressAndLargeReplyZeroParse();
 };
 
 void BrowserBridgeRelayTests::relayConnect_rejectsForeignServerPid() {
@@ -2142,6 +2143,82 @@ void BrowserBridgeRelayTests::serverWatch_stopsPromptlyAndWhenTheSinkCloses() {
   QTest::qWait(kQuietWindowMs);
   QCOMPARE(writes.load(), 1);
   QCOMPARE(listings.load(), 1);
+}
+
+void BrowserBridgeRelayTests::
+    relayPumpOnceRaw_forwardsProgressAndLargeReplyZeroParse() {
+  // Fast-path control frame classification: small progress/cancel frames match,
+  // while multi-KiB payloads skip JSON parsing completely.
+  const QByteArray progress_raw = chrome_control_mcp::encodeFrame(
+      QJsonObject{{QStringLiteral("type"), QStringLiteral("progress")},
+                  {QStringLiteral("id"), QStringLiteral("raw-1")}});
+  const QByteArray cancel_raw = chrome_control_mcp::encodeFrame(
+      QJsonObject{{QStringLiteral("type"), QStringLiteral("cancel")}});
+  const QByteArray large_reply_raw = chrome_control_mcp::encodeFrame(
+      QJsonObject{{QStringLiteral("type"), QStringLiteral("result")},
+                  {QStringLiteral("id"), QStringLiteral("raw-1")},
+                  {QStringLiteral("payload"),
+                   QJsonObject{{QStringLiteral("data"),
+                                QString(8192, QLatin1Char('A'))}}}});
+  QVERIFY(chrome_control_mcp::relayRawFrameIsProgress(progress_raw));
+  QVERIFY(!chrome_control_mcp::relayRawFrameIsCancel(progress_raw));
+  QVERIFY(chrome_control_mcp::relayRawFrameIsCancel(cancel_raw));
+  QVERIFY(!chrome_control_mcp::relayRawFrameIsProgress(large_reply_raw));
+  QVERIFY(!chrome_control_mcp::relayRawFrameIsCancel(large_reply_raw));
+
+  // Full round-trip over a real pipe using relayPumpOnceRaw: command goes
+  // verbatim, progress beat is forwarded, and the large reply returns intact.
+  QTemporaryDir dir;
+  BrowserBridgePipeServer server(
+      serverOptions(dir.filePath(QStringLiteral("r.json"))));
+  QString error;
+  QVERIFY2(server.start(&error), qPrintable(error));
+  QString token;
+  int protocol = 0;
+  const NativeIpcHandle pipe = relayConnect(
+      dir.filePath(QStringLiteral("r.json")), &token, &protocol, &error);
+  QVERIFY(pipe != kInvalidNativeIpcHandle);
+  QVERIFY2(relayHandshake(pipe, token, protocol, &error), qPrintable(error));
+  QVERIFY(server.waitForClientConnected(std::chrono::milliseconds(5000)));
+
+  QByteArray seen_raw_cmd;
+  int reads = 0;
+  std::thread relay([&] {
+    (void)chrome_control_mcp::relayPumpOnceRaw(
+        pipe,
+        [&](QByteArray *out) {
+          ++reads;
+          if (reads == 1) {
+            *out = progress_raw;
+            return true;
+          }
+          if (reads == 2) {
+            *out = large_reply_raw;
+            return true;
+          }
+          return false;
+        },
+        [&](const QByteArray &raw) {
+          seen_raw_cmd = raw;
+          return true;
+        });
+  });
+
+  const auto exchange = server.sendCommandAwaitReply(
+      QJsonObject{{QStringLiteral("type"), QStringLiteral("command")},
+                  {QStringLiteral("id"), QStringLiteral("raw-1")},
+                  {QStringLiteral("cmd"), QStringLiteral("screenshot")}});
+  relay.join();
+  QVERIFY2(exchange.ok, qPrintable(exchange.error));
+  QVERIFY(seen_raw_cmd.contains("screenshot"));
+  QCOMPARE(exchange.reply.value(QStringLiteral("payload"))
+               .toObject()
+               .value(QStringLiteral("data"))
+               .toString()
+               .size(),
+           8192);
+  closeNativeIpcHandle(pipe);
+  server.stop();
 }
 
 int main(int argc, char *argv[]) {

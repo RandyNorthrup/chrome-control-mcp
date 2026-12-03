@@ -3,16 +3,17 @@
 
 // The parts of the bridge pipe server that do not depend on whether the
 // endpoint is a Windows named pipe or a POSIX socket: publishing and defending
-// the rendezvous record, reporting connection state, and the bounded
-// ancestor-chain walk.
+// the rendezvous record, reporting connection state, the bounded ancestor-chain
+// walk, and the connection handshake/serving/reply state machine.
 //
-// Accepting, handshaking, verifying the peer, and serving an exchange DO
-// differ, and stay in browser_bridge_pipe.cpp and browser_bridge_pipe_posix.cpp
-// beside the I/O primitives they are written in terms of.
+// Platform-specific listener setup, peer credential verification, and raw
+// deadline-bounded frame I/O stay in browser_bridge_pipe.cpp and
+// browser_bridge_pipe_posix.cpp.
 
 #include "chrome_control_mcp/browser_bridge_pipe.h"
 
 #include "chrome_control_mcp/browser_bridge_security.h"
+#include "chrome_control_mcp/browser_extension_installer.h"
 #include "chrome_control_mcp/error_out.h"
 #include "chrome_control_mcp/native_ipc.h"
 
@@ -24,10 +25,42 @@
 #include <QVersionNumber>
 
 #include <algorithm>
+#include <chrono>
 #include <utility>
 
 namespace chrome_control_mcp {
 namespace {
+
+// Budget for the best-effort cancel written after an exchange has already blown
+// its deadline. Short on purpose: the connection is being torn down either way.
+constexpr int kCancelWriteBudgetMs = 1'000;
+// Budget for draining the extension's late reply after a cancel so the relay
+// consumes the cancel before the pipe/socket closes.
+constexpr int kCancelDrainBudgetMs = 3'000;
+constexpr int kMaxCancelDrainFrames = 32;
+// Cap on an unauthenticated handshake frame so a peer cannot force a 64 MiB
+// allocation before presenting a valid token.
+constexpr quint32 kMaxHandshakeFrameBytes = 16 * 1024;
+
+bool constantTimeEquals(const QString &a, const QString &b) {
+  if (a.size() != b.size()) {
+    return false;
+  }
+  unsigned int diff = 0;
+  for (qsizetype i = 0; i < a.size(); ++i) {
+    diff |= static_cast<unsigned int>(a.at(i).unicode() ^ b.at(i).unicode());
+  }
+  return diff == 0;
+}
+
+int remainingMsUntil(std::chrono::steady_clock::time_point end) {
+  const auto now = std::chrono::steady_clock::now();
+  if (now >= end) {
+    return 0;
+  }
+  return static_cast<int>(
+      std::chrono::ceil<std::chrono::milliseconds>(end - now).count());
+}
 
 // Windows compares paths case-insensitively; everywhere else "Record.json" and
 // "record.json" are different files. Telling our own advertisement from a
@@ -138,6 +171,20 @@ bool BrowserBridgePipeServer::ensurePublished(QString *error) {
 bool BrowserBridgePipeServer::clientConnected() const {
   const std::lock_guard<std::mutex> lock(mutex_);
   return newestLive() != nullptr;
+}
+
+bool BrowserBridgePipeServer::waitForClientConnected(
+    std::chrono::milliseconds timeout) const {
+  std::unique_lock<std::mutex> lock(mutex_);
+  if (newestLive() != nullptr) {
+    return true;
+  }
+  if (!running_ || timeout.count() <= 0) {
+    return false;
+  }
+  return cv_.wait_for(lock, timeout, [this] {
+    return newestLive() != nullptr || !running_;
+  }) && newestLive() != nullptr;
 }
 
 quint64 BrowserBridgePipeServer::connectionGeneration() const {
@@ -376,6 +423,272 @@ BridgePeerVersions peerVersionsFromHello(const QJsonObject &hello) {
               hello.value(QStringLiteral("extension_version"))),
           .installed = bridgeVersionOrEmpty(
               hello.value(QStringLiteral("relay_version")))};
+}
+
+namespace {
+
+QString endedText(BrowserBridgePipeServer::ReadEnd end, const QString &cmd,
+                  qint64 elapsed_ms, int io_timeout_ms) {
+  using ReadEnd = BrowserBridgePipeServer::ReadEnd;
+  switch (end) {
+  case ReadEnd::Closed:
+    return QStringLiteral("the browser's relay closed the connection %1 ms "
+                          "into %2, before replying (connection reset)")
+        .arg(elapsed_ms)
+        .arg(cmd);
+  case ReadEnd::Malformed:
+    return QStringLiteral("the browser's reply to %1 could not be read: a "
+                          "malformed frame %2 ms in (connection reset)")
+        .arg(cmd)
+        .arg(elapsed_ms);
+  case ReadEnd::Cancelled:
+    return QStringLiteral(
+               "the server stopped while waiting for the browser's reply to %1")
+        .arg(cmd);
+  case ReadEnd::Complete:
+  case ReadEnd::Silent:
+    break;
+  }
+  return QStringLiteral("browser did not reply within %1 ms (connection reset)")
+      .arg(io_timeout_ms);
+}
+
+} // namespace
+
+void BrowserBridgePipeServer::serveConnection(const ConnectionPtr &connection) {
+#ifdef Q_OS_WIN
+  initConnectionIo(*connection);
+#endif
+  if (handshake(*connection)) {
+    serveConnected(*connection);
+  }
+  {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    connection->live = false;
+  }
+  cv_.notify_all(); // wake a sender waiting on this connection: it has ended
+  closeConnectionHandle(*connection);
+  const std::lock_guard<std::mutex> lock(mutex_);
+  connection->finished = true;
+}
+
+bool BrowserBridgePipeServer::handshake(Connection &connection) {
+  const auto handshake_end = std::chrono::steady_clock::now() +
+                             std::chrono::milliseconds(options_.io_timeout_ms);
+  if (!preHandshakePeerCheck(connection.handle)) {
+    return false;
+  }
+  QJsonObject hello;
+  ReadBudget read_budget{.timeout_ms = remainingMsUntil(handshake_end),
+                         .absolute_end = handshake_end};
+  if (!readPipeFrame(connection, &read_budget, &hello, nullptr,
+                     kMaxHandshakeFrameBytes) ||
+      hello.value(QStringLiteral("type")).toString() !=
+          QLatin1String("hello") ||
+      !constantTimeEquals(hello.value(QStringLiteral("token")).toString(),
+                          token_)) {
+    return false;
+  }
+  const auto refuse = [&](const QString &why) {
+    if (writePipeFrame(
+            connection,
+            QJsonObject{{QStringLiteral("type"), QStringLiteral("error")},
+                        {QStringLiteral("error"), why}},
+            remainingMsUntil(handshake_end))) {
+#ifdef Q_OS_WIN
+      lingerOnRefusal(connection);
+#endif
+    }
+    return false;
+  };
+  if (hello.value(QStringLiteral("protocol")).toInt() != options_.protocol) {
+    return refuse(QStringLiteral("protocol_mismatch"));
+  }
+  QString why;
+  quint64 browser_pid = 0;
+  if (!verifyPeer(connection.handle, &browser_pid, &why)) {
+    return refuse(QStringLiteral("unauthorized: %1").arg(why));
+  }
+  QString refusal;
+  bool admitted = false;
+  {
+    // Admitted before the welcome goes out, so two relays handshaking at once
+    // cannot both take the last place.
+    const std::lock_guard<std::mutex> lock(mutex_);
+    if (!running_) {
+      return false;
+    }
+    connection.versions = peerVersionsFromHello(hello);
+    connection.profile =
+        peerProfileFromJson(hello.value(QStringLiteral("profile_name")),
+                            hello.value(QStringLiteral("profile_email")));
+    connection.browser_pid = browser_pid;
+    const auto match =
+        std::find_if(connections_.cbegin(), connections_.cend(),
+                     [&connection](const ConnectionPtr &candidate) {
+                       return candidate.get() == &connection;
+                     });
+    if (match != connections_.cend()) {
+      refusal = admit(*match);
+      admitted = refusal.isEmpty();
+    }
+  }
+  if (!refusal.isEmpty()) {
+    return refuse(refusal);
+  }
+  if (!admitted) {
+    return false;
+  }
+  cv_.notify_all();
+  // `version` is this server's own; a relay older than 1.9.0 reads only the
+  // type and protocol of a welcome and ignores it.
+  return writePipeFrame(
+      connection,
+      QJsonObject{
+          {QStringLiteral("type"), QStringLiteral("welcome")},
+          {QStringLiteral("protocol"), options_.protocol},
+          {QStringLiteral("pid"), static_cast<double>(currentProcessId())},
+          {QStringLiteral("version"),
+           QString::fromLatin1(kBrowserExtensionVersion)}},
+      remainingMsUntil(handshake_end));
+}
+
+void BrowserBridgePipeServer::serveConnected(Connection &connection) {
+  while (true) {
+    std::unique_lock<std::mutex> lock(mutex_);
+    // Wait in slices so a relay that died between commands is detected promptly
+    // rather than holding its slot until the next command fails.
+    const bool asked = cv_.wait_for(
+        lock, std::chrono::milliseconds(kBrowserBridgeIdlePeerCheckMs),
+        [this, &connection] { return connection.has_request || !running_; });
+    if (!running_) {
+      return;
+    }
+    if (!asked) {
+      lock.unlock();
+      if (idlePeerState(connection.handle) != IdlePeer::Present) {
+        return;
+      }
+      continue;
+    }
+    const QJsonObject request = connection.request_frame;
+    connection.has_request = false;
+    lock.unlock();
+
+    QJsonObject reply;
+    Exchange result;
+    QString why;
+    bool timed_out = false;
+    if (!writePipeFrame(connection, request, options_.io_timeout_ms)) {
+      result.error = QStringLiteral(
+          "browser did not accept the command (timeout or reset)");
+    } else if (!awaitReply(connection, request, &reply, &why, &timed_out)) {
+      result.error = why;
+      // Send a best-effort cancel only when the peer timed out (not when it
+      // already closed or the server is stopping), then drain any already
+      // queued progress beats until the cancelled reply arrives or the short
+      // drain budget elapses.
+      if (timed_out && writePipeFrame(connection,
+                                      QJsonObject{{QStringLiteral("type"),
+                                                   QStringLiteral("cancel")}},
+                                      kCancelWriteBudgetMs)) {
+        const auto drain_end = std::chrono::steady_clock::now() +
+                               std::chrono::milliseconds(kCancelDrainBudgetMs);
+        for (int drained = 0; drained < kMaxCancelDrainFrames; ++drained) {
+          const int left = remainingMsUntil(drain_end);
+          if (left <= 0) {
+            break;
+          }
+          ReadBudget drain_budget{.timeout_ms = left,
+                                  .absolute_end = drain_end};
+          QJsonObject discarded;
+          if (!readPipeFrame(connection, &drain_budget, &discarded) ||
+              discarded.value(QStringLiteral("type")).toString() !=
+                  QLatin1String("progress")) {
+            break;
+          }
+        }
+      }
+    } else {
+      result.ok = true;
+      result.reply = reply;
+    }
+
+    lock.lock();
+    connection.response = result;
+    connection.has_response = true;
+    cv_.notify_all();
+    lock.unlock();
+
+    if (!result.ok) {
+      return; // I/O failure: tear down this connection
+    }
+  }
+}
+
+bool BrowserBridgePipeServer::awaitReply(const Connection &connection,
+                                         const QJsonObject &request,
+                                         QJsonObject *reply, QString *why,
+                                         bool *timed_out) const {
+  if (timed_out != nullptr) {
+    *timed_out = false;
+  }
+  const auto started = std::chrono::steady_clock::now();
+  const auto absolute_end =
+      started + std::chrono::milliseconds(options_.max_exchange_ms);
+  int beats = 0;
+  ReadEnd end = ReadEnd::Silent;
+  bool ceiling_bounds_read = false;
+  const auto whyItEnded = [&]() {
+    if (beats > 0 && ceiling_bounds_read && end == ReadEnd::Silent) {
+      return QStringLiteral("browser was still working on %1 after %2 ms (%3 "
+                            "progress reports); the command was abandoned")
+          .arg(request.value(QStringLiteral("cmd")).toString())
+          .arg(options_.max_exchange_ms)
+          .arg(beats);
+    }
+    return endedText(end, request.value(QStringLiteral("cmd")).toString(),
+                     std::chrono::duration_cast<std::chrono::milliseconds>(
+                         std::chrono::steady_clock::now() - started)
+                         .count(),
+                     options_.io_timeout_ms);
+  };
+  for (;;) {
+    const auto remaining =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            absolute_end - std::chrono::steady_clock::now())
+            .count();
+    ceiling_bounds_read = remaining <= options_.io_timeout_ms;
+    const int budget_ms = static_cast<int>(std::min<qint64>(
+        options_.io_timeout_ms, std::max<qint64>(0, remaining)));
+    ReadBudget budget{.timeout_ms = budget_ms,
+                      .refresh_ms = options_.io_timeout_ms,
+                      .absolute_end = absolute_end};
+    if (!readPipeFrame(connection, &budget, reply, &end)) {
+      if (budget.hit_ceiling) {
+        ceiling_bounds_read = true;
+      }
+      if (timed_out != nullptr) {
+        *timed_out = (end == ReadEnd::Silent);
+      }
+      *why = whyItEnded();
+      return false;
+    }
+    if (reply->value(QStringLiteral("type")).toString() !=
+        QLatin1String("progress")) {
+      return true;
+    }
+    ++beats;
+    if (std::chrono::steady_clock::now() >= absolute_end) {
+      ceiling_bounds_read = true;
+      end = ReadEnd::Silent;
+      if (timed_out != nullptr) {
+        *timed_out = true;
+      }
+      *why = whyItEnded();
+      return false;
+    }
+  }
 }
 
 } // namespace chrome_control_mcp
