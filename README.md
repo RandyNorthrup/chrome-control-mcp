@@ -4,6 +4,7 @@
 
 <p align="center">
   <a href="https://github.com/RandyNorthrup/chrome-control-mcp/actions/workflows/quality.yml"><img alt="Quality" src="https://github.com/RandyNorthrup/chrome-control-mcp/actions/workflows/quality.yml/badge.svg"></a>
+  <a href="https://www.bestpractices.dev/projects/17426"><img alt="OpenSSF Best Practices" src="https://www.bestpractices.dev/projects/17426/badge"></a>
   <a href="https://github.com/RandyNorthrup/chrome-control-mcp/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/RandyNorthrup/chrome-control-mcp?color=ff2d95"></a>
   <a href="https://marketplace.visualstudio.com/items?itemName=RandyNorthrup.chrome-control-mcp"><img alt="VS Code Marketplace" src="https://vsmarketplacebadges.dev/version/RandyNorthrup.chrome-control-mcp.svg?color=0ea5e9&label=marketplace"></a>
   <a href="https://marketplace.visualstudio.com/items?itemName=RandyNorthrup.chrome-control-mcp"><img alt="Marketplace installs" src="https://vsmarketplacebadges.dev/installs/RandyNorthrup.chrome-control-mcp.svg?color=0ea5e9&label=installs"></a>
