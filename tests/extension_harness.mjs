@@ -14,7 +14,7 @@
 
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve as resolvePath } from "node:path";
 import vm from "node:vm";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -25,7 +25,41 @@ export const workerPath = join(
   "extension",
   "background.js",
 );
-export const workerSource = readFileSync(workerPath, "utf8");
+
+// Inline the ES module graph rooted at browser/extension/background.js in
+// dependency-first order so the vm harness evaluates the exact shipped files
+// while keeping every top-level helper reachable to loadWorker().
+function bundleWorkerModules(entryPath) {
+  const visited = new Set();
+  const chunks = [];
+  const importPattern =
+    /^import\s+[\s\S]*?\s+from\s+["'](\.[^"']+)["'];?\r?\n?/gm;
+  const exportPattern =
+    /^export\s+(?=(?:async\s+)?function\b|const\b|let\b|var\b|class\b)/gm;
+
+  function visit(filePath) {
+    const resolved = resolvePath(filePath);
+    if (visited.has(resolved)) {
+      return;
+    }
+    visited.add(resolved);
+    const raw = readFileSync(resolved, "utf8");
+    const dir = dirname(resolved);
+    const deps = [];
+    for (const match of raw.matchAll(importPattern)) {
+      deps.push(resolvePath(dir, match[1]));
+    }
+    for (const dep of deps) {
+      visit(dep);
+    }
+    chunks.push(raw.replace(importPattern, "").replace(exportPattern, ""));
+  }
+
+  visit(entryPath);
+  return `"use strict";\n${chunks.join("\n")}`;
+}
+
+export const workerSource = bundleWorkerModules(workerPath);
 
 // Every chrome.* access resolves to this same callable proxy, so arbitrarily deep chains
 // (chrome.debugger.onDetach.addListener(fn)) work without enumerating the API surface.

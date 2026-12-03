@@ -1,0 +1,744 @@
+// Copyright (c) 2026 Randy Northrup. All rights reserved.
+// SPDX-License-Identifier: MIT
+// Pure URL, origin, cookie, profile, version, download-path, recording, and option-parsing helpers.
+
+import {
+  CONCRETE_HOST,
+  COOKIE_SAME_SITE,
+  DEFAULT_READ_CHARS,
+  GROUP_COLORS,
+  MAX_ENTRY_URL_CHARS,
+  MAX_PROFILE_NAME_CHARS,
+  MAX_READ_CHARS,
+  RECORDING_SCREENCAST,
+  WINDOWS_RESERVED_SEGMENT,
+} from "./constants.js";
+
+// Page text, bounded and flattened. Truncation is MARKED: a message that was cut and a message
+// that happened to end there must not read the same.
+export function boundedText(value, limit) {
+  const text = value === undefined || value === null ? "" : String(value);
+  const flat = text.replace(/\s+/g, " ").trim();
+  return flat.length > limit ? flat.slice(0, limit) + "\u2026" : flat;
+}
+
+// Push onto a ring, returning 1 if something had to be dropped to make room.
+export function pushBounded(ring, entry, limit) {
+  ring.push(entry);
+  if (ring.length <= limit) {
+    return 0;
+  }
+  ring.shift();
+  return 1;
+}
+
+// One console argument as text. CDP gives a RemoteObject: a primitive carries `value`, and
+// anything else carries a `description` or at least a type. Rendering an object as "[object
+// Object]" would throw away the only useful part, so the description is preferred where there is
+// one -- that is where a thrown Error's message and class live.
+export function consoleArgText(argument) {
+  if (!argument || typeof argument !== "object") {
+    return "";
+  }
+  if (Object.prototype.hasOwnProperty.call(argument, "value")) {
+    return String(argument.value);
+  }
+  if (typeof argument.description === "string") {
+    return argument.description;
+  }
+  if (typeof argument.unserializableValue === "string") {
+    return argument.unserializableValue;
+  }
+  return argument.type ? "[" + argument.type + "]" : "";
+}
+
+// Where a message came from, when CDP says. The top frame is the useful one; the rest is noise in
+// a reply a model has to read.
+export function topFrameOf(stackTrace) {
+  const frames =
+    stackTrace && Array.isArray(stackTrace.callFrames)
+      ? stackTrace.callFrames
+      : [];
+  const frame = frames.length > 0 ? frames[0] : null;
+  if (!frame || !frame.url) {
+    return null;
+  }
+  return (
+    boundedText(frame.url, MAX_ENTRY_URL_CHARS) +
+    ":" +
+    ((Number(frame.lineNumber) || 0) + 1)
+  );
+}
+
+// Is this URL inline content rather than something fetched over the network?
+//
+// A data: or blob: URL is bytes the page already had: no connection, no server, no status worth
+// reporting. They are also numerous -- the media element's own controls load dozens of data:
+// icons for their buttons -- and logging them filled the ring and pushed out every request the
+// page actually made. Measured in the live suite: a network log that was nothing but base64 SVG.
+export function isInlineRequestUrl(url) {
+  return /^(data|blob):/i.test(String(url || ""));
+}
+
+// True when two origins are the same scheme://host:port. Both inputs are normalized through URL
+// so "https://host" and "https://host:443" compare equal; opaque origins ("null", e.g. file:,
+// data:, about:blank) never match each other. Falls back to strict string equality only when
+// either input is not a parseable URL.
+export function originsMatch(a, b) {
+  if (!a || !b || a === "null" || b === "null") {
+    return false;
+  }
+  try {
+    const oa = new URL(a).origin;
+    const ob = new URL(b).origin;
+    if (!oa || oa === "null" || !ob || ob === "null") {
+      return false;
+    }
+    return oa === ob;
+  } catch (_e) {
+    return a === b;
+  }
+}
+
+// The real origin of a document URL, or null when it has none to compare (unparseable, or an
+// opaque origin such as file:/sandboxed, which serializes to the string "null" and would
+// otherwise compare EQUAL to every other opaque origin).
+export function originOf(url) {
+  try {
+    const origin = new URL(url).origin;
+    return origin && origin !== "null" ? origin : null;
+  } catch (_e) {
+    return null;
+  }
+}
+
+// The tab strip's rule -- no control, format or separator characters -- with runs of whitespace
+// collapsed, as the server does with what it is sent.
+export function cleanProfileName(value) {
+  const text = typeof value === "string" ? value : "";
+  return tabStripText(
+    text.replace(/[\p{C}\p{Zl}\p{Zp}]/gu, "").replace(/\s+/g, " "),
+    MAX_PROFILE_NAME_CHARS,
+  );
+}
+
+export function randomHex(byteCount) {
+  const bytes = new Uint8Array(byteCount);
+  crypto.getRandomValues(bytes);
+  let out = "";
+  for (let i = 0; i < bytes.length; i += 1) {
+    out += bytes[i].toString(16).padStart(2, "0");
+  }
+  return out;
+}
+
+export function generatedProfileName() {
+  return "profile-" + randomHex(3);
+}
+
+// Negative, zero or positive as a is older than, the same as, or newer than b.
+export function compareVersions(a, b) {
+  const left = a.split(".").map(Number);
+  const right = b.split(".").map(Number);
+  for (let i = 0; i < 3; i += 1) {
+    if (left[i] !== right[i]) {
+      return left[i] - right[i];
+    }
+  }
+  return 0;
+}
+
+export function validateRelativeDownloadFilename(trimmed, toolName) {
+  const fail = () => {
+    throw new Error(
+      toolName + ' filename must be a relative name without "..".',
+    );
+  };
+  if (
+    /^([a-zA-Z]:|\\|\/)/.test(trimmed) ||
+    /(\\|\/)$/.test(trimmed) ||
+    trimmed.indexOf("..") >= 0 ||
+    trimmed.indexOf(":") >= 0 ||
+    // eslint-disable-next-line no-control-regex
+    /[\u0000-\u001f\u007f\u200e\u200f\u202a-\u202e\u2066-\u2069]/.test(trimmed)
+  ) {
+    fail();
+  }
+  const segments = trimmed.split(/[\\/]/);
+  for (const segment of segments) {
+    if (
+      segment.length === 0 ||
+      segment === "." ||
+      segment === ".." ||
+      WINDOWS_RESERVED_SEGMENT.test(segment)
+    ) {
+      fail();
+    }
+  }
+  return trimmed;
+}
+
+export function relativeName(name, fallback) {
+  const trimmed = typeof name === "string" ? name.trim() : "";
+  if (trimmed.length === 0) {
+    return fallback;
+  }
+  return validateRelativeDownloadFilename(trimmed, "browser_record_start");
+}
+
+export function recordingResolution(value) {
+  const resolution = value === undefined ? "standard" : String(value);
+  if (resolution !== "standard" && resolution !== "full") {
+    throw new Error('resolution must be "standard" or "full".');
+  }
+  return resolution;
+}
+
+// The size of a recording's frames: the viewport's own shape, at up to 1280x800 ("standard") or at
+// the device's own pixels ("full"), in even numbers, which the video encoder needs. A viewport that
+// cannot be read records at the standard size.
+export function recordingFrame(resolution, vp) {
+  const deviceWidth = vp.ok ? vp.width * vp.dpr : 1280;
+  const deviceHeight = vp.ok ? vp.height * vp.dpr : 800;
+  const fit =
+    resolution === "full"
+      ? 1
+      : Math.min(1, 1280 / deviceWidth, 800 / deviceHeight);
+  const even = (n) => Math.max(2, Math.round(n / 2) * 2);
+  return {
+    width: even(deviceWidth * fit),
+    height: even(deviceHeight * fit),
+    quality: resolution === "full" ? 92 : RECORDING_SCREENCAST.quality,
+  };
+}
+
+// Whether a page's window.open / link target and a new tab's address are the same request. A tab
+// Chrome has only just created for a link often has no address yet (measured: a target=_blank link
+// on a real site arrived blank, its navigation still to come), so a blank tab matches any request
+// -- the caller has already required that one of the session's own commands is running.
+export function popupUrlsMatch(requested, tab) {
+  const created = String(tab.pendingUrl || tab.url || "");
+  const blank = (url) => url === "" || url === "about:blank";
+  return requested === created || blank(created);
+}
+
+// A [string, value] pair list read back from storage, keeping only well-formed pairs.
+export function storedPairs(raw, valueOk) {
+  return Array.isArray(raw)
+    ? raw.filter(
+        (pair) =>
+          Array.isArray(pair) &&
+          typeof pair[0] === "string" &&
+          valueOk(pair[1]),
+      )
+    : [];
+}
+
+// A JavaScript dialog (alert/confirm/prompt/beforeunload) PAUSES the page until CDP answers
+// it; with the Page domain enabled we must respond or every later command on the tab wedges.
+// Default by type: alert only has OK (accept just closes it), and beforeunload accepts so a
+// navigation the automation is driving is not blocked; confirm/prompt DISMISS (cancel) so a
+// page can never auto-confirm a destructive action -- the model opts into acceptance per
+// dialog via browser_dialog. A page cannot escalate through this: it only ever gets its own
+// default, or an accept the model explicitly armed (an input-gated tool).
+export function defaultDialogAccept(type) {
+  return type === "alert" || type === "beforeunload";
+}
+
+// The read format the caller asked for. An unrecognized value is not a request for text: mapping
+// "markdown" or "HTML" onto text silently answers a different question than the one asked.
+export function readFormat(args) {
+  if (!args || args.format === undefined || args.format === null) {
+    return "text";
+  }
+  if (args.format !== "text" && args.format !== "html") {
+    throw new Error('browser_read format must be "text" or "html".');
+  }
+  return args.format;
+}
+
+// The part of the page a read covers: the whole page, one element by ref, the first element a
+// selector matches, or the page's main content. The server sends at most one of them.
+export function readScope(args) {
+  if (args && typeof args.backendNodeId === "number") {
+    return "ref";
+  }
+  if (args && typeof args.selector === "string" && args.selector.trim()) {
+    return "selector";
+  }
+  if (args && args.mode === "main") {
+    return "main";
+  }
+  return "page";
+}
+
+// Which characters a read returns: from `offset`, at most `max_chars` of them, never more than one
+// reply may carry. The server always sends both; the defaults are for a caller that did not.
+export function readWindow(args) {
+  const offset =
+    args && Number.isInteger(args.offset) && args.offset >= 0 ? args.offset : 0;
+  const asked =
+    args && Number.isInteger(args.max_chars) && args.max_chars > 0
+      ? args.max_chars
+      : DEFAULT_READ_CHARS;
+  return { offset, maxChars: Math.min(asked, MAX_READ_CHARS) };
+}
+
+// Does the live render still match the one a screenshot was taken against? Every field here
+// moves pixels under a coordinate the model measured off that image: a scroll, zoom, or pinch, a
+// navigation, a same-URL reload or SPA route change (which href alone cannot see -- hence the
+// DOM generation), and a viewport resize.
+export function shotMatchesRender(tab, shot, now) {
+  return (
+    now.ok &&
+    now.dpr === shot.dpr &&
+    now.scale === shot.scale &&
+    now.offsetX === shot.offsetX &&
+    now.offsetY === shot.offsetY &&
+    now.href === shot.href &&
+    now.scrollX === shot.scrollX &&
+    now.scrollY === shot.scrollY &&
+    now.width === shot.width &&
+    now.height === shot.height &&
+    tab.domEpoch === shot.epoch
+  );
+}
+
+// Run a command with a bound on the wait. Resolves to {value} when it answers, {timedOut:true}
+// when it does not; a command that fails outright still rejects, because that is an answer. The
+// abandoned command keeps a catch of its own: it can still reject later (a detach mid-capture),
+// and an unhandled rejection in the worker would take down a session whose call was already
+// answered.
+export function raceDeadline(promise, milliseconds) {
+  let timer = null;
+  const settledLate = promise.catch(() => undefined);
+  return Promise.race([
+    promise.then((value) => ({ value })),
+    new Promise((resolve) => {
+      timer = setTimeout(() => resolve({ timedOut: true }), milliseconds);
+    }),
+  ]).finally(() => {
+    clearTimeout(timer);
+    void settledLate;
+  });
+}
+
+// A read that could not be taken because the page was mid-navigation. It is NOT an answer --
+// under `absent` an unreadable page must never count as "the thing is gone" -- but it is also
+// not a reason to abandon the wait: an execution context torn down by an ordinary navigation is
+// exactly what a wait is usually sitting through. Marked so the poll loop can tell it apart
+// from a caller error (a mistyped selector) that should fail immediately.
+export function transientReadError(message) {
+  const error = new Error(message);
+  error.transient = true;
+  return error;
+}
+
+// A wait duration the caller stated, bounded by `cap`. `Number(x) || fallback` rewrites an
+// explicit 0 -- "check once, do not wait" -- into the default, answering a different question
+// than the one asked; and a negative or non-numeric duration is not a wait this can honor at all.
+export function waitDurationMs(raw, name, fallback, cap) {
+  if (raw === undefined || raw === null) {
+    return Math.min(cap, fallback);
+  }
+  const ms = Number(raw);
+  if (!Number.isFinite(ms) || ms < 0) {
+    throw new Error(
+      "browser_wait_for " +
+        name +
+        " must be a non-negative number of milliseconds.",
+    );
+  }
+  return Math.min(cap, ms);
+}
+
+// How many bytes a piece of base64 carries, or -1 when it is not base64 a page could decode.
+export function base64ByteLength(data) {
+  if (data.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(data)) {
+    return -1;
+  }
+  const padding = data.endsWith("==") ? 2 : data.endsWith("=") ? 1 : 0;
+  return (data.length / 4) * 3 - padding;
+}
+
+export function boundedTail(entries, limit) {
+  const count = Math.max(1, Math.min(limit, entries.length));
+  return entries.slice(entries.length - count);
+}
+
+// Is the frame that opened a dialog the document the response was armed against? A real origin
+// compares as an origin (a same-origin subframe is still the same document's script); an opaque
+// origin has none, so the exact document URL must match instead.
+export function dialogSourceMatches(frameUrl, armedOrigin) {
+  if (!frameUrl || !armedOrigin) {
+    return false;
+  }
+  const frameOrigin = originOf(frameUrl);
+  return frameOrigin ? frameOrigin === armedOrigin : frameUrl === armedOrigin;
+}
+
+export function normalizeUrl(raw) {
+  const url = String(raw || "").trim();
+  if (
+    !url ||
+    // eslint-disable-next-line no-control-regex
+    /[\u0000-\u001f\u007f\s]/.test(url)
+  ) {
+    return null;
+  }
+  // Only http(s): never let the model drive the tab to javascript:/data:/file:.
+  let candidate = null;
+  if (/^https?:\/\//i.test(url)) {
+    candidate = url;
+  } else if (/^[\w.-]+\.[a-z]{2,}(\/|$|:)/i.test(url)) {
+    candidate = "https://" + url;
+  }
+  if (!candidate) {
+    return null;
+  }
+  try {
+    const parsed = new URL(candidate);
+    if (
+      (parsed.protocol === "http:" || parsed.protocol === "https:") &&
+      parsed.hostname.length > 0
+    ) {
+      return candidate;
+    }
+  } catch (_e) {
+    return null;
+  }
+  return null;
+}
+
+// Whether a tab read AFTER the listener attached shows the requested navigation already finished.
+// "complete" on its own is not enough: between asking for a navigation and reading the tab, the
+// browser may not have started it yet, and the old document is "complete" too -- settling on that
+// reports the page the caller navigated AWAY from as the loaded new one. So a pending navigation
+// disqualifies the read, and the url must no longer be the pre-navigation one. priorUrl null means
+// a freshly created tab, which has no previous document to be confused with; there any non-empty
+// url is the requested navigation having landed.
+export function tabSettledAt(tab, priorUrl) {
+  if (!tab || tab.status !== "complete" || tab.pendingUrl) {
+    return false;
+  }
+  if (priorUrl === null) {
+    return typeof tab.url === "string" && tab.url.length > 0;
+  }
+  // The previous document could not be read, so "this is no longer it" cannot be established.
+  // The listener still covers the load; only this shortcut is withheld.
+  if (typeof priorUrl !== "string") {
+    return false;
+  }
+  return tab.url !== priorUrl;
+}
+
+// Write one capped, page-controlled string onto an entry, marking the cut when it bites -- a
+// silently sliced title or URL reads to the model as the whole thing.
+export function capField(entry, key, raw, cap) {
+  const s = String(raw || "");
+  entry[key] = s.length > cap ? s.slice(0, cap) : s;
+  if (s.length > cap) {
+    entry[key + "_truncated"] = true;
+  }
+}
+
+// Pure: the title and color a browser_group_tabs call asks for, decided BEFORE anything is
+// grouped. A color Chrome does not know is not a color it silently keeps: ignoring it would leave
+// the group whatever shade Chrome picked while the caller believes it named one. And refusing it
+// only after chrome.tabs.group() had run left the tabs regrouped while the call reported failure
+// -- a half-applied action the caller was told did not happen.
+export function groupUpdateFrom(args) {
+  const update = {};
+  if (args && typeof args.title === "string" && args.title.length > 0) {
+    const clean = tabStripText(args.title, 64);
+    if (clean.length > 0) {
+      update.title = clean;
+    }
+  }
+  if (args && typeof args.color === "string") {
+    if (!GROUP_COLORS.has(args.color)) {
+      throw new Error(
+        "browser_group_tabs color must be one of: " +
+          Array.from(GROUP_COLORS).join(", ") +
+          ".",
+      );
+    }
+    update.color = args.color;
+  }
+  return update;
+}
+
+// Text bound for the tab strip, by the server's own rule for agent names: control and format
+// characters (a bidi override would reorder the title), unassigned code points, lone surrogates
+// and line or paragraph separators are dropped, and the length is counted in code points, so a cut
+// never splits a surrogate pair. Any script survives: stripping to ASCII turned "café" into "caf"
+// and a name with no ASCII at all into none, which put that agent's tabs in the shared group.
+export function tabStripText(text, maxChars) {
+  return Array.from(text.replace(/[\p{C}\p{Zl}\p{Zp}]/gu, "").trim())
+    .slice(0, maxChars)
+    .join("")
+    .trim();
+}
+
+// The agent name a tool call gave, as the group key it becomes, or undefined when none was given.
+// The server validates it; this is the second, local bound on what reaches the tab strip.
+export function agentArg(args) {
+  if (!args || typeof args.agent !== "string") {
+    return undefined;
+  }
+  return tabStripText(args.agent, 24) || undefined;
+}
+
+// Pure: read a number the caller actually SUPPLIED, or NaN. Number() alone is not enough --
+// Number(null), Number(""), Number("   ") and Number([]) are ALL 0, a plausible-looking value
+// nobody asked for. Two real defects came from that: a browser_window focus/close with no
+// window_id addressed window 0 (and was then refused downstream as "not in the listing", which
+// is not what went wrong), and a browser_download with timeout_ms:null took 0 -> clamped to a
+// ONE-SECOND budget instead of the 30s default, so any slower download reported that it could
+// not be tracked. A numeric string stays usable; everything else is "not supplied".
+export function suppliedNumber(raw) {
+  if (typeof raw === "number") {
+    return raw;
+  }
+  if (typeof raw === "string" && raw.trim().length > 0) {
+    return Number(raw);
+  }
+  return NaN;
+}
+
+// -- device emulation (Emulation domain) -------------------------------------
+//
+// Was this argument SUPPLIED? Distinguishing "absent" from "present but unusable" is what lets a
+// malformed value be refused instead of quietly treated as though it had never been sent.
+export function argProvided(v) {
+  return v !== undefined && v !== null;
+}
+
+// Validate a device metrics request before sending any CDP commands so an invalid combination
+// cannot leave another override (like user_agent or touch) partially applied.
+export function validateDeviceMetrics(args) {
+  if (
+    !argProvided(args.width) &&
+    !argProvided(args.height) &&
+    !argProvided(args.device_scale_factor)
+  ) {
+    return null;
+  }
+  const w = Number(args.width);
+  const h = Number(args.height);
+  const dsf = Number(args.device_scale_factor);
+  if (!(Number.isFinite(w) && Number.isFinite(h) && w > 0 && h > 0)) {
+    throw new Error(
+      "browser_emulate needs both width and height as positive integers.",
+    );
+  }
+  if (
+    argProvided(args.device_scale_factor) &&
+    !(Number.isFinite(dsf) && dsf > 0)
+  ) {
+    throw new Error(
+      "browser_emulate device_scale_factor must be a positive number.",
+    );
+  }
+  return {
+    width: Math.round(w),
+    height: Math.round(h),
+    deviceScaleFactor: Number.isFinite(dsf) && dsf > 0 ? dsf : 1,
+    hasDsf: argProvided(args.device_scale_factor),
+    dsf,
+    mobile: args.mobile === true,
+  };
+}
+
+// -- print to PDF (Page.printToPDF) ------------------------------------------
+//
+// Render the active tab to a PDF at the browser level (no OS print dialog, no printer).
+// The base64 PDF rides back in the reply; the bridge decodes it, size-caps it, and writes
+// the file to disk -- the extension never touches the filesystem. Backgrounds print by
+// default (technicians usually want the page as it looks). Only well-formed numeric/enum
+// options are forwarded, so a page can neither steer the output path nor inject options.
+// A print option that is out of range is a request this layer cannot honor -- and it is the only
+// layer that range-checks, since the C++ contract only type-checks. Dropping one renders the PDF
+// at Chrome's default instead, which is a different document than the one that was asked for.
+// Parse a numeric print option, throwing `err` unless it is finite and passes `isValid`. Pulling
+// the finite/range check out keeps printPageOptions itself under the complexity limit.
+export function printNumber(value, isValid, err) {
+  const n = Number(value);
+  if (!Number.isFinite(n) || !isValid(n)) {
+    throw new Error(err);
+  }
+  return n;
+}
+
+export function printPageOptions(args) {
+  const opts = { transferMode: "ReturnAsBase64" };
+  if (typeof args.landscape === "boolean") {
+    opts.landscape = args.landscape;
+  }
+  opts.printBackground = args.print_background !== false;
+  if (args.scale !== undefined && args.scale !== null) {
+    opts.scale = printNumber(
+      args.scale,
+      (n) => n >= 0.1 && n <= 2,
+      "browser_print scale must be between 0.1 and 2.",
+    );
+  }
+  const paper = [
+    ["paper_width", "paperWidth"],
+    ["paper_height", "paperHeight"],
+  ];
+  for (const [argName, optName] of paper) {
+    if (args[argName] === undefined || args[argName] === null) {
+      continue;
+    }
+    opts[optName] = printNumber(
+      args[argName],
+      (n) => n > 0,
+      "browser_print " + argName + " must be a positive number of inches.",
+    );
+  }
+  return opts;
+}
+
+// Reduce an origin or full URL to an origin match pattern ("https://host:port/*"); returns
+// null for anything that is not http(s) on a single concrete host.
+export function originPattern(origin) {
+  let parsed;
+  try {
+    parsed = new URL(origin);
+  } catch (_error) {
+    return null;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return null;
+  }
+  if (!CONCRETE_HOST.test(parsed.hostname)) {
+    return null;
+  }
+  return parsed.protocol + "//" + parsed.host + "/*";
+}
+
+// -- the profile's shared site state ---------------------------------------------------------
+//
+// Cookies and site settings belong to the Chrome profile, not to a tab or a session, so both
+// applications this extension serves reach the same ones. While a session of the other host holds
+// a tab on a site, a browser_cookies or browser_permission call for that site is refused: reading
+// its cookies would hand over the other application's signed-in session, and changing them or its
+// settings would change that session's page under it. "That site" is the host name of a tab the
+// other host holds, a domain above it, or one below it, compared on both the address the tab shows
+// and the one it is loading (a tab still loading shows about:blank).
+//
+// A sibling is not "that site", but its cookies can be: a cookie of a parent domain is sent to every
+// host below it, so the .google.com sign-in cookies of a tab on mail.google.com are also among
+// accounts.google.com's. So a browser_cookies call for any site is checked cookie by cookie: a get
+// leaves out every cookie that is sent to a host the other application holds a tab on, and a remove
+// or set is refused when a cookie of that name for the url is. Anything else is shared, and the docs
+// say so (PRIVACY.md, SECURITY.md).
+export function relatedHosts(a, b) {
+  return a === b || a.endsWith("." + b) || b.endsWith("." + a);
+}
+
+// A host name or a cookie's domain as the two are compared: lower case, with one trailing dot taken
+// off ("mail.google.com." is the fully qualified spelling of mail.google.com, and reaches the same
+// cookies).
+export function bareHost(name) {
+  const host = String(name || "").toLowerCase();
+  return host.endsWith(".") ? host.slice(0, -1) : host;
+}
+
+export function hostOf(url) {
+  try {
+    const host = new URL(url).hostname.replace(/^\[|\]$/g, "");
+    return bareHost(host) || null;
+  } catch (_e) {
+    return null;
+  }
+}
+
+// Whether a cookie whose domain is @p domain is sent to @p host: the domain is the host, or a domain
+// above it. A host-only cookie is held to the same rule, which can only leave out more.
+export function cookieReaches(domain, host) {
+  const bare = bareHost(String(domain || "").replace(/^\./, ""));
+  return bare.length > 0 && (host === bare || host.endsWith("." + bare));
+}
+
+// Whether @p cookie is sent to any of @p sites.
+export function cookieReachesAny(cookie, sites) {
+  return sites.some((site) => cookieReaches(cookie && cookie.domain, site));
+}
+
+// Name the storage area by the attached page's own security origin. An opaque origin
+// (sandboxed, file:) has no area to address, so it fails closed rather than resolving to
+// something else's store.
+export function storageIdFor(url, area) {
+  const origin = originOf(url);
+  if (!origin) {
+    throw new Error(
+      "This page has no addressable storage origin (it is sandboxed or has an opaque origin).",
+    );
+  }
+  return { securityOrigin: origin, isLocalStorage: area !== "session" };
+}
+
+export function cookieView(c) {
+  // A value long enough to be sliced is not the value the caller reads back. Chrome's own ~4096
+  // byte cookie limit makes the cut rare, but a cap that is silent is a cap that misreports the
+  // day it does bite -- every other capped field in this file says so.
+  const overCap = Boolean(c.value && c.value.length > 4096);
+  return {
+    name: c.name,
+    value: overCap ? c.value.slice(0, 4096) : c.value,
+    value_truncated: overCap,
+    domain: c.domain,
+    path: c.path,
+    secure: Boolean(c.secure),
+    http_only: Boolean(c.httpOnly),
+    same_site: c.sameSite || null,
+    session: Boolean(c.session),
+    expires: c.expirationDate || null,
+  };
+}
+
+// A cookie attribute that cannot be honored is not an attribute that may be dropped: scope
+// (path), cross-site exposure (same_site), and lifetime (expires_days) are the whole point of
+// asking for them, and Chrome's default for each is a DIFFERENT cookie than the one requested.
+export function cookieDetails(url, args) {
+  const details = { url, name: String(args.name), value: args.value };
+  if (args.path !== undefined && args.path !== null) {
+    if (typeof args.path !== "string" || args.path.length === 0) {
+      throw new Error("browser_cookies path must be a non-empty string.");
+    }
+    details.path = args.path;
+  }
+  if (typeof args.secure === "boolean") {
+    details.secure = args.secure;
+  }
+  if (typeof args.http_only === "boolean") {
+    details.httpOnly = args.http_only;
+  }
+  if (args.same_site !== undefined && args.same_site !== null) {
+    const ss =
+      typeof args.same_site === "string"
+        ? COOKIE_SAME_SITE[args.same_site.toLowerCase()]
+        : null;
+    if (!ss) {
+      throw new Error(
+        "browser_cookies same_site must be one of: " +
+          Object.keys(COOKIE_SAME_SITE).join(", ") +
+          ".",
+      );
+    }
+    details.sameSite = ss;
+  }
+  if (args.expires_days !== undefined && args.expires_days !== null) {
+    const days = Number(args.expires_days);
+    if (!Number.isFinite(days) || days <= 0) {
+      throw new Error(
+        "browser_cookies expires_days must be a positive number.",
+      );
+    }
+    details.expirationDate =
+      Math.floor(Date.now() / 1000) + Math.round(days * 86400);
+  }
+  return details;
+}
