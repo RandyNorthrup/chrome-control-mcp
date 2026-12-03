@@ -8,6 +8,7 @@ entry's heading opens its GitHub release page and downloads. To hear about new r
 
 | Version                      | Released   | What it is                                                              |
 | ---------------------------- | ---------- | ----------------------------------------------------------------------- |
+| [1.17.0](#1170---2026-12-03) | 2026-12-03 | Leaner prompts, faster browser loops, and hardened builds               |
 | [1.16.0](#1160---2026-11-18) | 2026-11-18 | One extension for Chrome Control MCP and S.A.K. Utility                 |
 | [1.15.0](#1150---2026-11-08) | 2026-11-08 | Actions say what they changed, and forms fill in one call               |
 | [1.14.0](#1140---2026-11-08) | 2026-11-08 | Faster actions, and screenshots the size a model uses                   |
@@ -40,6 +41,63 @@ entry's heading opens its GitHub release page and downloads. To hear about new r
 | [1.1.0](#110---2026-09-21)   | 2026-09-21 | The agent works in a tab of its own                                     |
 | [1.0.1](#101---2026-09-16)   | 2026-09-16 | The bridge recovers when another server takes or removes its record     |
 | [1.0.0](#100---2026-08-20)   | 2026-08-20 | First public release                                                    |
+
+## [1.17.0] - 2026-12-03
+
+Leaner tool schemas and observations, major browser round-trip speedups, turn-saving compound
+options, modularized MV3 service worker, and hardened CI/release provenance.
+
+### Added
+
+- Opt-in `CHROME_CONTROL_MCP_TOOLSET=core` policy exposing the 22 core browsing tools (16,075 B
+  combined with `instructions`, -66.4% vs full; 6 tools / 5,834 B with `read_only`; unrecognized
+  non-empty values fail closed to `core`).
+- Turn-saving compound parameters: `browser_type` (`clear: true`), `browser_fill_form` (`submit` /
+  `submit_ref`, same-tab bound), `browser_navigate` and `browser_new_tab` (`wait_until`: `"load"`,
+  `"domcontentloaded"`, `"commit"`), `browser_new_tab` (`snapshot: true`), `browser_screenshot`
+  (`format`: `"png"`, `"jpeg"`, `"webp"`; `quality`: `1..100`, lossy refused for `"presentation"`),
+  and server-side `snapshot_filter` (`"all"`, `"interactive"`, `"viewport"`) on all action tools.
+- JSON Schema `enum` constraints across 14 fixed-choice parameters in the MCP tool catalog.
+- Sigstore SLSA build provenance attestations (`actions/attest-build-provenance`) on release
+  archives and `.vsix` packages, plus CMake precompiled headers, Release LTO, and Linux `ccache`.
+
+### Changed
+
+- Compacted the full 55-tool MCP catalog and `initialize.instructions` from 47,871 B to 32,635 B
+  (-31.8%, ~3,809 tokens saved per session) and `read_only` from 13,813 B to 8,857 B (-35.9%) with
+  zero tool or argument renames.
+- Slimmed snapshot, find, and read outputs: bottom-up O(N) pruning of 0- and 1-child bare wrappers,
+  ancestor-aware repeated `statictext` suppression across bare wrappers, unnamed `list`/`tree`
+  containers excluded from `[ref=eN]`, consecutive `in:` context deduplication in `browser_find`,
+  empty iframe metadata omitted from `browser_read`, and a 30,000-char cap on embedded action
+  snapshots.
+- Eliminated extension latency traps: 120 ms edge-scroll timeout when `scrollRoom === 0` (down from
+  2,000–2,600 ms), 2 s epoch+mutation-verified snapshot cache dropping repeat `browser_find` and
+  filtered snapshots on settled pages from 149–407 ms to 13–21 ms, 350 ms unfocused-window
+  screenshot fallback (down from 4,000 ms), `optimizeForSpeed` and parallel pre-capture queries on
+  `browser_screenshot`, parallel `captureSnapshot` CDP waves, 24-byte PNG IHDR fast path, single-call
+  `TreeWalker` `selectorPresent`, parallel `handleRead` and `handleFillForm` node resolution,
+  dirty-flag `releaseCdpObjects`, cached control-presence updates, in-page boolean `bodyContainsText`
+  with adaptive `[50, 100, 150, 200] ms` `browser_wait_for` backoff, macOS-gated scrollbar retries,
+  and event-driven `chrome.downloads.onChanged` wakeups.
+- Optimized C++ IPC and native-messaging relay: zero-parse raw frame passthrough
+  (`relayPumpOnceRaw`), reused Windows `OVERLAPPED` events, `std::condition_variable` wakeups
+  replacing polling, and deduplicated Windows/POSIX pipe server state machine in
+  `src/browser_bridge_pipe_common.cpp`.
+- Modularized `browser/extension/background.js` into six zero-cycle ES modules under
+  `browser/extension/lib/` with `"type": "module"` in `manifest.json`.
+
+### Fixed
+
+- Replaced blocking `std::fread` in `BufferedLineReader` (`src/mcp_entry.cpp`) with unbuffered OS
+  `read`/`_read` so interactive MCP clients keeping stdin open receive responses immediately instead
+  of stalling until 64 KiB or EOF; permanently guarded in `scripts/mcp_smoke.mjs`.
+
+### Security
+
+- Replaced `Math.random()` generated profile suffixes with CSPRNG `crypto.getRandomValues()`.
+- Hardened ReDoS regex guards, expanded escaped-JSON/compound-key secret redaction, tightened
+  recording filename validation, and attained OpenSSF Best Practices Passing.
 
 ## [1.16.0] - 2026-11-18
 
@@ -1430,6 +1488,7 @@ tried were broken.
 - Unused JSON-RPC client payload helpers and obsolete test-only native-host loop.
 - Redundant quality branch; development and delivery now happen directly on `main`.
 
+[1.17.0]: https://github.com/RandyNorthrup/chrome-control-mcp/releases/tag/v1.17.0
 [1.16.0]: https://github.com/RandyNorthrup/chrome-control-mcp/releases/tag/v1.16.0
 [1.15.0]: https://github.com/RandyNorthrup/chrome-control-mcp/releases/tag/v1.15.0
 [1.14.0]: https://github.com/RandyNorthrup/chrome-control-mcp/releases/tag/v1.14.0
