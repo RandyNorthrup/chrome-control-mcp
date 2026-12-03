@@ -15,6 +15,7 @@
 #include <QStandardPaths>
 #include <QStringList>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -328,10 +329,10 @@ qint64 rendezvousRecordPid(const QString &path) {
       digits.at(0) > QLatin1Char('9')) {
     return 0;
   }
-  for (const QChar ch : digits) {
-    if (ch < QLatin1Char('0') || ch > QLatin1Char('9')) {
-      return 0;
-    }
+  if (std::any_of(digits.cbegin(), digits.cend(), [](QChar ch) {
+        return ch < QLatin1Char('0') || ch > QLatin1Char('9');
+      })) {
+    return 0;
   }
   bool ok = false;
   const qlonglong pid = digits.toLongLong(&ok);

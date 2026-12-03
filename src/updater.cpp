@@ -393,10 +393,10 @@ bool archiveEntryPathIsSafe(const QString &raw_entry) {
       entry.at(1) == QLatin1Char(':')) {
     return false;
   }
-  for (const QChar ch : entry) {
-    if (ch.unicode() < 0x20 || ch == QLatin1Char('\\')) {
-      return false;
-    }
+  if (std::any_of(entry.cbegin(), entry.cend(), [](QChar ch) {
+        return ch.unicode() < 0x20 || ch == QLatin1Char('\\');
+      })) {
+    return false;
   }
   const QStringList parts = entry.split(QLatin1Char('/'));
   return !parts.contains(QStringLiteral(".."));

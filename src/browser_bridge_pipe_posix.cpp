@@ -478,6 +478,9 @@ pid_t chromeAncestor(pid_t pid) {
   pid_t current = pid;
   for (int depth = 0; depth < kChromeAncestorMaxDepth && current > 1; ++depth) {
     current = parentPid(current);
+    // cppcheck does not expand Qt's Q_OS_LINUX macro, so it only sees the
+    // fallback branch of parentPid() returning -1.
+    // cppcheck-suppress knownConditionTrueFalse
     if (current <= 1) {
       return 0;
     }
@@ -816,12 +819,14 @@ bool BrowserBridgePipeServer::handshake(Connection &connection) {
         peerProfileFromJson(hello.value(QStringLiteral("profile_name")),
                             hello.value(QStringLiteral("profile_email")));
     connection.browser_pid = browser_pid;
-    for (const ConnectionPtr &candidate : connections_) {
-      if (candidate.get() == &connection) {
-        refusal = admit(candidate);
-        admitted = refusal.isEmpty();
-        break;
-      }
+    const auto match =
+        std::find_if(connections_.cbegin(), connections_.cend(),
+                     [&connection](const ConnectionPtr &candidate) {
+                       return candidate.get() == &connection;
+                     });
+    if (match != connections_.cend()) {
+      refusal = admit(*match);
+      admitted = refusal.isEmpty();
     }
   }
   if (!refusal.isEmpty()) {

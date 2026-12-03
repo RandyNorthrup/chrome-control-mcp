@@ -488,12 +488,12 @@ quint64 BrowserControl::routeOne(const QString &name,
     if (tab_id == 0 && name == QLatin1String("browser_fill_form")) {
       const QJsonArray fields =
           arguments.value(QStringLiteral("fields")).toArray();
-      for (const auto &entry : fields) {
-        if (tabForRef(entry.toObject().value(QStringLiteral("ref")).toString(),
-                      &tab_id)) {
-          break;
-        }
-      }
+      (void)std::any_of(
+          fields.cbegin(), fields.cend(), [&](const QJsonValue &entry) {
+            return tabForRef(
+                entry.toObject().value(QStringLiteral("ref")).toString(),
+                &tab_id);
+          });
     }
   }
   if (tab_id > 0) {

@@ -1255,12 +1255,12 @@ QString downloadFilenameError(const QString &filename, const QString &tool) {
     return QStringLiteral("%1 filename must be a relative name without '..'")
         .arg(tool);
   }
-  for (const QChar ch : filename) {
-    if (ch.unicode() < 0x20 || ch.unicode() == 0x7F ||
-        ch.category() == QChar::Other_Format) {
-      return QStringLiteral("%1 filename must not contain control characters")
-          .arg(tool);
-    }
+  if (std::any_of(filename.cbegin(), filename.cend(), [](QChar ch) {
+        return ch.unicode() < 0x20 || ch.unicode() == 0x7F ||
+               ch.category() == QChar::Other_Format;
+      })) {
+    return QStringLiteral("%1 filename must not contain control characters")
+        .arg(tool);
   }
   return QString();
 }
@@ -1276,11 +1276,11 @@ QString navigationUrlError(const QString &raw, const QString &tool,
     return required ? QStringLiteral("%1 needs an http(s) url").arg(tool)
                     : QString();
   }
-  for (const QChar ch : url) {
-    if (ch.unicode() < 0x20 || ch.unicode() == 0x7F) {
-      return QStringLiteral("%1 url must not contain control characters")
-          .arg(tool);
-    }
+  if (std::any_of(url.cbegin(), url.cend(), [](QChar ch) {
+        return ch.unicode() < 0x20 || ch.unicode() == 0x7F;
+      })) {
+    return QStringLiteral("%1 url must not contain control characters")
+        .arg(tool);
   }
   if (url.startsWith(QLatin1String("http://"), Qt::CaseInsensitive) ||
       url.startsWith(QLatin1String("https://"), Qt::CaseInsensitive)) {
@@ -3938,10 +3938,11 @@ SnapshotView renderSnapshot(const QJsonObject &capture,
   appendOmittedFramesNote(capture, notes);
 
   view.lines = slimLines(raw);
-  qsizetype total_chars = notes.size();
-  for (const SnapshotLine &line : view.lines) {
-    total_chars += indentFor(line.depth).size() + line.text.size() + 1;
-  }
+  const qsizetype total_chars = std::accumulate(
+      view.lines.cbegin(), view.lines.cend(), notes.size(),
+      [](qsizetype sum, const SnapshotLine &line) {
+        return sum + indentFor(line.depth).size() + line.text.size() + 1;
+      });
   QString outline;
   outline.reserve(total_chars);
   for (const SnapshotLine &line : view.lines) {
@@ -3972,10 +3973,11 @@ void markNewRefs(SnapshotView *view, const QSet<QString> &known) {
       line.text.insert(expected_pos + 1, QLatin1Char('*'));
     }
   }
-  qsizetype total_chars = view->notes.size();
-  for (const SnapshotLine &line : view->lines) {
-    total_chars += indentFor(line.depth).size() + line.text.size() + 1;
-  }
+  const qsizetype total_chars = std::accumulate(
+      view->lines.cbegin(), view->lines.cend(), view->notes.size(),
+      [](qsizetype sum, const SnapshotLine &line) {
+        return sum + indentFor(line.depth).size() + line.text.size() + 1;
+      });
   QString outline;
   outline.reserve(total_chars);
   for (const SnapshotLine &line : view->lines) {
@@ -4095,10 +4097,11 @@ Outline renderOutline(const SnapshotView &view, const OutlineOptions &options) {
     entries.append(std::move(entry));
   }
   out.shown = static_cast<int>(entries.size());
-  qsizetype total_chars = 0;
-  for (const OutlineEntry &entry : entries) {
-    total_chars += entry.rendered.size();
-  }
+  const qsizetype total_chars =
+      std::accumulate(entries.cbegin(), entries.cend(), qsizetype{0},
+                      [](qsizetype sum, const OutlineEntry &entry) {
+                        return sum + entry.rendered.size();
+                      });
   QString text;
   text.reserve(total_chars);
   for (const OutlineEntry &entry : entries) {
