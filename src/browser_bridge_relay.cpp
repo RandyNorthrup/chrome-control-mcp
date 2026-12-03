@@ -9,7 +9,6 @@
 #include "chrome_control_mcp/windows_process_identity.h"
 
 #include <QByteArray>
-#include <QtEndian>
 
 #include <atomic>
 #include <chrono>
@@ -121,21 +120,28 @@ bool browserInputClosed(NativeIpcHandle input) {
   return reason == ERROR_BROKEN_PIPE || reason == ERROR_PIPE_NOT_CONNECTED;
 }
 
-bool relayReadPipeFrame(HANDLE pipe, QJsonObject *out) {
-  char header[kNativeFrameHeaderBytes];
-  if (!pipeReadExact(pipe, header, kNativeFrameHeaderBytes)) {
-    return false;
-  }
-  const quint32 length =
-      qFromLittleEndian<quint32>(reinterpret_cast<const uchar *>(header));
-  if (length == 0 || length > static_cast<quint32>(kMaxNativeMessageBytes)) {
-    return false;
-  }
-  return readFrameBody(
+bool relayReadRawPipeFrame(HANDLE pipe, QByteArray *out, quint32 max_bytes) {
+  return readRawFrame(
       [pipe](char *buffer, qsizetype size) {
         return pipeReadExact(pipe, buffer, static_cast<DWORD>(size));
       },
-      length, out);
+      out, max_bytes);
+}
+
+bool relayWriteRawPipeFrame(HANDLE pipe, const QByteArray &raw_frame) {
+  if (raw_frame.size() <= kNativeFrameHeaderBytes) {
+    return false;
+  }
+  return pipeWriteAll(pipe, raw_frame.constData(),
+                      static_cast<DWORD>(raw_frame.size()));
+}
+
+bool relayReadPipeFrame(HANDLE pipe, QJsonObject *out) {
+  QByteArray raw;
+  if (!relayReadRawPipeFrame(pipe, &raw)) {
+    return false;
+  }
+  return parseFrameBody(raw.mid(kNativeFrameHeaderBytes), out);
 }
 
 bool relayWritePipeFrame(HANDLE pipe, const QJsonObject &message) {
@@ -143,8 +149,7 @@ bool relayWritePipeFrame(HANDLE pipe, const QJsonObject &message) {
   if (frame.isEmpty()) {
     return false;
   }
-  return pipeWriteAll(pipe, frame.constData(),
-                      static_cast<DWORD>(frame.size()));
+  return relayWriteRawPipeFrame(pipe, frame);
 }
 
 HANDLE relayConnect(const QString &rendezvous_path, QString *token_out,
@@ -276,6 +281,64 @@ bool awaitBrowserReply(NativeIpcHandle pipe, const BrowserReadFn &browser_read,
       !finished.load(std::memory_order_acquire)) {
     (void)browser_write(
         QJsonObject{{QStringLiteral("type"), QStringLiteral("cancel")}});
+  }
+
+  reader.join();
+  return pipe_ok && read_ok;
+}
+
+bool awaitRawBrowserReply(NativeIpcHandle pipe,
+                          const BrowserRawReadFn &browser_read,
+                          const BrowserRawWriteFn &browser_write,
+                          QByteArray *reply,
+                          std::chrono::milliseconds cancel_poll) {
+  std::atomic<bool> finished{false};
+  bool read_ok = false;
+  RelayRawProgressQueue progress;
+  const ReplyEvent replied;
+  std::thread reader([&] {
+    read_ok = readRawBrowserReplyPastProgress(browser_read, &progress, reply);
+    finished.store(true, std::memory_order_release);
+    replied.set();
+  });
+
+  bool pipe_ok = true;
+  bool cancel_sent = false;
+  bool browser_write_failed = false;
+  while (!finished.load(std::memory_order_acquire)) {
+    if (!drainRawProgressToPipe(pipe, &progress)) {
+      pipe_ok = false;
+      break;
+    }
+    DWORD available = 0;
+    if (PeekNamedPipe(pipe, nullptr, 0, nullptr, &available, nullptr) ==
+        FALSE) {
+      pipe_ok = false;
+      break;
+    }
+    if (available < kNativeFrameHeaderBytes) {
+      replied.wait(static_cast<DWORD>(cancel_poll.count()));
+      continue;
+    }
+    QByteArray raw_frame;
+    if (!relayReadRawPipeFrame(pipe, &raw_frame,
+                               static_cast<quint32>(kMaxHostToBrowserBytes)) ||
+        !relayRawFrameIsCancel(raw_frame)) {
+      pipe_ok = false;
+      break;
+    }
+    if (!browser_write(raw_frame)) {
+      browser_write_failed = true;
+      pipe_ok = false;
+      break;
+    }
+    cancel_sent = true;
+  }
+
+  if (!pipe_ok && !cancel_sent && !browser_write_failed &&
+      !finished.load(std::memory_order_acquire)) {
+    (void)browser_write(encodeFrame(
+        QJsonObject{{QStringLiteral("type"), QStringLiteral("cancel")}}));
   }
 
   reader.join();

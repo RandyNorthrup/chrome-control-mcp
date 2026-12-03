@@ -229,17 +229,7 @@ bool BrowserControl::relayPlausiblyAttaching() const {
 }
 
 void BrowserControl::awaitAttachingRelay() const {
-  const Clock::time_point deadline = Clock::now() + relay_attach_wait_;
-  while (!pipe_.clientConnected()) {
-    const Clock::time_point now = Clock::now();
-    if (now >= deadline) {
-      break;
-    }
-    const auto remaining =
-        std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now);
-    std::this_thread::sleep_for(std::min(
-        kRelayAttachPoll, std::max(std::chrono::milliseconds(1), remaining)));
-  }
+  (void)pipe_.waitForClientConnected(relay_attach_wait_);
 }
 
 ToolResult BrowserControl::invoke(const QString &name,

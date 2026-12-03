@@ -410,6 +410,7 @@ private slots:
   void profile_isCleanedAsUntrustedText();
   void otherBrowser_isRefusedOnlyWhileItsChromeRuns();
   void olderRelay_isServedOnlyAloneFromItsChrome();
+  void waitForClientConnected_wakesPromptlyOnConnect();
 };
 
 void BrowserBridgePipeTests::send_beforeAnyClientReturnsNotConnected() {
@@ -1636,6 +1637,38 @@ void BrowserBridgePipeTests::olderRelay_isServedOnlyAloneFromItsChrome() {
   QVERIFY(olderRelayRefusal(100, QStringLiteral("1.11.2"), {100}).isEmpty());
   // Chrome not known (the ancestor check is off): nothing to compare.
   QVERIFY(olderRelayRefusal(0, QStringLiteral("1.9.0"), {0}).isEmpty());
+}
+
+void BrowserBridgePipeTests::waitForClientConnected_wakesPromptlyOnConnect() {
+  QTemporaryDir dir;
+  BrowserBridgePipeServer server(
+      testOptions(dir.filePath(QStringLiteral("r.json")), 30'000));
+  QString error;
+  QVERIFY2(server.start(&error), qPrintable(error));
+
+  // No client yet: short wait times out cleanly.
+  QVERIFY(!server.waitForClientConnected(std::chrono::milliseconds(20)));
+
+  const QString name = server.pipeName();
+  const QString token = server.token();
+  std::thread connector([&] {
+    sleepMilliseconds(40);
+    const NativeIpcHandle handle = connectAndHandshake(name, token);
+    if (handle != kInvalidNativeIpcHandle) {
+      sleepMilliseconds(250);
+      closeNativeIpcHandle(handle);
+    }
+  });
+
+  QElapsedTimer timer;
+  timer.start();
+  // Condition variable wakes immediately upon admission instead of waiting out
+  // a 2 s timeout.
+  QVERIFY(server.waitForClientConnected(std::chrono::milliseconds(2000)));
+  QVERIFY2(timer.elapsed() < 1500,
+           qPrintable(QStringLiteral("woke in %1 ms").arg(timer.elapsed())));
+  connector.join();
+  server.stop();
 }
 
 QTEST_MAIN(BrowserBridgePipeTests)

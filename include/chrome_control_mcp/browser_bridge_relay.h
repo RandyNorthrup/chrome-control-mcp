@@ -6,6 +6,7 @@
 #include "chrome_control_mcp/browser_bridge_pipe.h"
 #include "chrome_control_mcp/native_ipc.h"
 
+#include <QByteArray>
 #include <QJsonObject>
 #include <QString>
 #include <QStringList>
@@ -52,10 +53,25 @@ using BrowserReadFn = std::function<bool(QJsonObject *)>;
 /// or return false if the sink is closed.
 using BrowserWriteFn = std::function<bool(const QJsonObject &)>;
 
+/// Read one raw native-messaging frame (4-byte little-endian length prefix +
+/// UTF-8 JSON body) without parsing JSON, or return false on EOF/framing error.
+using BrowserRawReadFn = std::function<bool(QByteArray *)>;
+
+/// Write one raw native-messaging frame (4-byte little-endian length prefix +
+/// UTF-8 JSON body) without serializing JSON, or return false on failure.
+using BrowserRawWriteFn = std::function<bool(const QByteArray &)>;
+
 /// Fill @p size bytes at @p buffer, or return false once the source closes or
 /// errors. Injected so one frame decoder serves the pipe, the socket, and
 /// stdin.
 using ReadExactFn = std::function<bool(char *buffer, qsizetype size)>;
+
+/// Read one length-prefixed raw native-messaging frame (4-byte header + body)
+/// into a single QByteArray with zero JSON parsing, enforcing 0 < length <=
+/// @p max_bytes.
+[[nodiscard]] bool
+readRawFrame(const ReadExactFn &read_exact, QByteArray *out,
+             quint32 max_bytes = static_cast<quint32>(kMaxNativeMessageBytes));
 
 /// Decode one frame whose 4-byte length prefix has already been read into
 /// @p length, pulling the body through @p read_exact. Every reader in the relay
@@ -198,6 +214,27 @@ readBrowserReplyPastProgress(const BrowserReadFn &browser_read,
 [[nodiscard]] bool drainProgressToPipe(NativeIpcHandle pipe,
                                        RelayProgressQueue *progress);
 
+/// Raw-frame equivalent of RelayProgressQueue for zero-parse passthrough.
+struct RelayRawProgressQueue {
+  std::mutex m_mutex;
+  std::vector<QByteArray> m_frames;
+  int m_seen{0};
+};
+
+/// Fast check whether a raw native-messaging frame is a small control frame
+/// with `type == "progress"` or `type == "cancel"`. Large payloads (> 1 KiB)
+/// return false in O(1) without touching QJsonDocument.
+[[nodiscard]] bool relayRawFrameIsProgress(const QByteArray &raw_frame);
+[[nodiscard]] bool relayRawFrameIsCancel(const QByteArray &raw_frame);
+
+[[nodiscard]] bool
+readRawBrowserReplyPastProgress(const BrowserRawReadFn &browser_read,
+                                RelayRawProgressQueue *progress,
+                                QByteArray *reply);
+
+[[nodiscard]] bool drainRawProgressToPipe(NativeIpcHandle pipe,
+                                          RelayRawProgressQueue *progress);
+
 /// How long the relay waits between looks at the pipe while the extension
 /// works: short enough that a cancel stops a polling handler promptly, long
 /// enough that an idle wait costs nothing measurable. A reply does not wait for
@@ -235,6 +272,12 @@ inline constexpr std::chrono::milliseconds kRelayCancelPoll{25};
 awaitBrowserReply(NativeIpcHandle pipe, const BrowserReadFn &browser_read,
                   const BrowserWriteFn &browser_write, QJsonObject *reply,
                   std::chrono::milliseconds cancel_poll = kRelayCancelPoll);
+
+/// Raw zero-parse equivalent of awaitBrowserReply used by runBrowserRelay().
+[[nodiscard]] bool
+awaitRawBrowserReply(NativeIpcHandle pipe, const BrowserRawReadFn &browser_read,
+                     const BrowserRawWriteFn &browser_write, QByteArray *reply,
+                     std::chrono::milliseconds cancel_poll = kRelayCancelPoll);
 
 /// Connect to the bridge server described by the rendezvous record at @p
 /// rendezvous_path: read the record, verify the recorded pid resolves to OUR
@@ -278,6 +321,14 @@ relayPumpOnce(NativeIpcHandle pipe, const BrowserReadFn &browser_read,
               const BrowserWriteFn &browser_write,
               std::chrono::milliseconds cancel_poll = kRelayCancelPoll);
 
+/// Zero-parse raw passthrough equivalent of relayPumpOnce used by
+/// runBrowserRelay(): forwards length-prefixed UTF-8 frames verbatim without
+/// QJsonObject parsing or re-serialization on commands or multi-MB replies.
+[[nodiscard]] bool
+relayPumpOnceRaw(NativeIpcHandle pipe, const BrowserRawReadFn &browser_read,
+                 const BrowserRawWriteFn &browser_write,
+                 std::chrono::milliseconds cancel_poll = kRelayCancelPoll);
+
 /// Blocking whole-frame read/write helpers for a synchronous (non-overlapped)
 /// client pipe handle. Exposed for the relay pump and its tests; each
 /// reads/writes the 4-byte little-endian length prefix plus body, guarding an
@@ -285,6 +336,11 @@ relayPumpOnce(NativeIpcHandle pipe, const BrowserReadFn &browser_read,
 [[nodiscard]] bool relayReadPipeFrame(NativeIpcHandle pipe, QJsonObject *out);
 [[nodiscard]] bool relayWritePipeFrame(NativeIpcHandle pipe,
                                        const QJsonObject &message);
+[[nodiscard]] bool relayReadRawPipeFrame(
+    NativeIpcHandle pipe, QByteArray *out,
+    quint32 max_bytes = static_cast<quint32>(kMaxNativeMessageBytes));
+[[nodiscard]] bool relayWriteRawPipeFrame(NativeIpcHandle pipe,
+                                          const QByteArray &raw_frame);
 
 /// How often the relay asks whether Chrome is still on the other end of its
 /// stdio. Short enough that a reloaded extension frees the server's pipe before

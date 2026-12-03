@@ -30,6 +30,7 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <iostream>
 #include <iterator>
 #include <memory>
@@ -97,24 +98,22 @@ bool stdinReadExact(char *buffer, qsizetype size) {
   return true;
 }
 
-bool readStdinFrame(QJsonObject *out) {
-  char header[kNativeFrameHeaderBytes];
-  if (!stdinReadExact(header, kNativeFrameHeaderBytes)) {
-    return false;
-  }
-  const quint32 length =
-      qFromLittleEndian<quint32>(reinterpret_cast<const uchar *>(header));
-  if (length == 0 || length > static_cast<quint32>(kMaxNativeMessageBytes)) {
-    return false;
-  }
-  return readFrameBody(
+bool readRawStdinFrame(QByteArray *out) {
+  return readRawFrame(
       [](char *buffer, qsizetype size) { return stdinReadExact(buffer, size); },
-      length, out);
+      out);
 }
 
-bool writeStdoutFrame(const QJsonObject &message) {
-  const QByteArray frame = encodeFrame(message);
-  if (frame.isEmpty()) {
+bool readStdinFrame(QJsonObject *out) {
+  QByteArray raw;
+  if (!readRawStdinFrame(&raw)) {
+    return false;
+  }
+  return parseFrameBody(raw.mid(kNativeFrameHeaderBytes), out);
+}
+
+bool writeRawStdoutFrame(const QByteArray &frame) {
+  if (frame.size() <= kNativeFrameHeaderBytes) {
     return false;
   }
   // Chrome terminates a native host that emits a host->browser frame over 1
@@ -133,6 +132,14 @@ bool writeStdoutFrame(const QJsonObject &message) {
   // a lost reply as delivered.
   return written == static_cast<size_t>(frame.size()) &&
          std::fflush(stdout) == 0;
+}
+
+bool writeStdoutFrame(const QJsonObject &message) {
+  const QByteArray frame = encodeFrame(message);
+  if (frame.isEmpty()) {
+    return false;
+  }
+  return writeRawStdoutFrame(frame);
 }
 
 enum class AttachOutcome : std::uint8_t { Attached, Invalid, TimedOut };
@@ -171,23 +178,34 @@ AttachOutcome awaitAttachSession(int timeout_ms, QString *wanted,
   }
 #else
   struct Pending {
-    std::atomic<bool> done{false};
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool done{false};
     bool ok{false};
     QJsonObject frame;
   };
   const auto pending = std::make_shared<Pending>();
   std::thread reader([pending] {
-    pending->ok = readStdinFrame(&pending->frame);
-    pending->done.store(true, std::memory_order_release);
+    QJsonObject local;
+    const bool ok = readStdinFrame(&local);
+    {
+      const std::lock_guard<std::mutex> lock(pending->mutex);
+      pending->ok = ok;
+      pending->frame = std::move(local);
+      pending->done = true;
+    }
+    pending->cv.notify_one();
   });
 
   const auto deadline =
       std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
-  while (!pending->done.load(std::memory_order_acquire) &&
-         std::chrono::steady_clock::now() < deadline) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  bool finished = false;
+  {
+    std::unique_lock<std::mutex> lock(pending->mutex);
+    finished =
+        pending->cv.wait_until(lock, deadline, [&] { return pending->done; });
   }
-  if (!pending->done.load(std::memory_order_acquire)) {
+  if (!finished) {
     // On timeout the reader remains blocked in std::cin.read; the caller exits
     // via flushStdoutAndExitNow() so static destructors never run under it.
     reader.detach();
@@ -353,6 +371,31 @@ void BridgeServerWatcher::run() {
   }
 }
 
+bool readRawFrame(const ReadExactFn &read_exact, QByteArray *out,
+                  quint32 max_bytes) {
+  if (out == nullptr) {
+    return false;
+  }
+  char header[kNativeFrameHeaderBytes];
+  if (!read_exact(header, kNativeFrameHeaderBytes)) {
+    return false;
+  }
+  const quint32 length =
+      qFromLittleEndian<quint32>(reinterpret_cast<const uchar *>(header));
+  if (length == 0 || length > max_bytes) {
+    return false;
+  }
+  QByteArray frame(kNativeFrameHeaderBytes + static_cast<qsizetype>(length),
+                   Qt::Uninitialized);
+  std::memcpy(frame.data(), header, kNativeFrameHeaderBytes);
+  if (!read_exact(frame.data() + kNativeFrameHeaderBytes,
+                  static_cast<qsizetype>(length))) {
+    return false;
+  }
+  *out = std::move(frame);
+  return true;
+}
+
 bool readFrameBody(const ReadExactFn &read_exact, quint32 length,
                    QJsonObject *out) {
   if (length == 0 || length > static_cast<quint32>(kMaxNativeMessageBytes)) {
@@ -425,6 +468,75 @@ bool relayFrameIsProgress(const QJsonObject &frame) {
          QLatin1String("progress");
 }
 
+namespace {
+
+// Control frames (progress beats and cancel notices) are tiny; skipping JSON
+// parsing for any frame larger than 1 KiB keeps multi-MB screenshot and
+// snapshot replies completely zero-parse on the relay hot path.
+constexpr qsizetype kMaxControlFrameBodyBytes = 1024;
+
+bool rawFrameMatchesControlType(const QByteArray &raw_frame,
+                                QLatin1String expected_type) {
+  const qsizetype body_len = raw_frame.size() - kNativeFrameHeaderBytes;
+  if (body_len <= 0 || body_len > kMaxControlFrameBodyBytes) {
+    return false;
+  }
+  const QByteArray body = QByteArray::fromRawData(
+      raw_frame.constData() + kNativeFrameHeaderBytes, body_len);
+  if (!body.contains(
+          QByteArrayView(expected_type.data(), expected_type.size()))) {
+    return false;
+  }
+  QJsonObject parsed;
+  if (!parseFrameBody(body, &parsed)) {
+    return false;
+  }
+  return parsed.value(QStringLiteral("type")).toString() == expected_type;
+}
+
+} // namespace
+
+bool relayRawFrameIsProgress(const QByteArray &raw_frame) {
+  return rawFrameMatchesControlType(raw_frame, QLatin1String("progress"));
+}
+
+bool relayRawFrameIsCancel(const QByteArray &raw_frame) {
+  return rawFrameMatchesControlType(raw_frame, QLatin1String("cancel"));
+}
+
+bool readRawBrowserReplyPastProgress(const BrowserRawReadFn &browser_read,
+                                     RelayRawProgressQueue *progress,
+                                     QByteArray *reply) {
+  for (;;) {
+    QByteArray frame;
+    if (!browser_read(&frame)) {
+      return false;
+    }
+    if (!relayRawFrameIsProgress(frame)) {
+      *reply = std::move(frame);
+      return true;
+    }
+    const std::lock_guard<std::mutex> lock(progress->m_mutex);
+    if (++progress->m_seen > kMaxProgressFramesPerExchange) {
+      return false;
+    }
+    progress->m_frames.push_back(std::move(frame));
+  }
+}
+
+bool drainRawProgressToPipe(NativeIpcHandle pipe,
+                            RelayRawProgressQueue *progress) {
+  std::vector<QByteArray> beats;
+  {
+    const std::lock_guard<std::mutex> lock(progress->m_mutex);
+    beats.swap(progress->m_frames);
+  }
+  return std::all_of(beats.cbegin(), beats.cend(),
+                     [pipe](const QByteArray &beat) {
+                       return relayWriteRawPipeFrame(pipe, beat);
+                     });
+}
+
 bool readBrowserReplyPastProgress(const BrowserReadFn &browser_read,
                                   RelayProgressQueue *progress,
                                   QJsonObject *reply) {
@@ -479,6 +591,26 @@ bool relayPumpOnce(NativeIpcHandle pipe, const BrowserReadFn &browser_read,
   }
   return relayWritePipeFrame(pipe,
                              reply); // false if the server reset the connection
+}
+
+bool relayPumpOnceRaw(NativeIpcHandle pipe,
+                      const BrowserRawReadFn &browser_read,
+                      const BrowserRawWriteFn &browser_write,
+                      std::chrono::milliseconds cancel_poll) {
+  QByteArray raw_command;
+  if (!relayReadRawPipeFrame(pipe, &raw_command,
+                             static_cast<quint32>(kMaxHostToBrowserBytes))) {
+    return false; // the server (MCP process) closed the pipe or exceeded 1 MiB
+  }
+  if (!browser_write(raw_command)) {
+    return false; // Chrome closed the extension port
+  }
+  QByteArray raw_reply;
+  if (!awaitRawBrowserReply(pipe, browser_read, browser_write, &raw_reply,
+                            cancel_poll)) {
+    return false;
+  }
+  return relayWriteRawPipeFrame(pipe, raw_reply);
 }
 
 void watchForBrowserExit() {
@@ -601,18 +733,21 @@ int runBrowserRelay() {
     closeNativeIpcHandle(pipe);
     return 0;
   }
-  const BrowserReadFn reader = [](QJsonObject *out) {
-    return readStdinFrame(out);
-  };
-  const BrowserWriteFn writer = [](const QJsonObject &message) {
+  const BrowserWriteFn watcher_writer = [](const QJsonObject &message) {
     return writeStdoutFrame(message);
+  };
+  const BrowserRawReadFn raw_reader = [](QByteArray *out) {
+    return readRawStdinFrame(out);
+  };
+  const BrowserRawWriteFn raw_writer = [](const QByteArray &raw_frame) {
+    return writeRawStdoutFrame(raw_frame);
   };
   // Started only now: before bridge_ready the extension is still choosing from
   // the offer, and a second list arriving then would be one more thing for it
-  // to reconcile for nothing. It writes through the same writer as the pump,
-  // so its frames take the same lock.
-  BridgeServerWatcher watcher(offered, liveServerIds, writer);
-  while (relayPumpOnce(pipe, reader, writer)) {
+  // to reconcile for nothing. It writes through the same stdout lock as the
+  // raw pump.
+  BridgeServerWatcher watcher(offered, liveServerIds, watcher_writer);
+  while (relayPumpOnceRaw(pipe, raw_reader, raw_writer)) {
     // keep pumping until either side closes
   }
   // The pipe first: the watcher never touches it, and the server should get

@@ -4,7 +4,6 @@
 #include "chrome_control_mcp/browser_bridge_pipe.h"
 
 #include "chrome_control_mcp/browser_bridge_security.h"
-#include "chrome_control_mcp/browser_extension_installer.h"
 #include "chrome_control_mcp/native_messaging.h"
 #include "chrome_control_mcp/windows_process_identity.h"
 
@@ -12,6 +11,7 @@
 #include <QHash>
 #include <QtEndian>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <limits>
@@ -23,24 +23,7 @@ namespace chrome_control_mcp {
 
 namespace {
 
-// Budget for the best-effort cancel written after an exchange has already blown
-// its deadline. Short on purpose: the connection is being torn down either way,
-// and this must not add another full timeout to a teardown that is already
-// late.
-constexpr DWORD kCancelWriteBudgetMs = 1000;
-
-// Budget for draining the extension's late reply after a cancel. Writing the
-// cancel is not enough on its own: tearing the pipe down immediately afterwards
-// discards it before the relay -- which only looks at the pipe every few
-// milliseconds -- can read it, so the cancel would almost never arrive. Waiting
-// for the reply the cancelled command produces is what proves the relay
-// consumed it. The reply is prompt, because the poll loop checks its command
-// generation every iteration.
-constexpr DWORD kCancelDrainBudgetMs = 3000;
-constexpr int kMaxCancelDrainFrames = 32;
-
-// Cap on an unauthenticated handshake frame so a peer cannot force a 64 MiB
-// allocation before presenting a valid token.
+// Cap on an unauthenticated handshake linger read.
 constexpr quint32 kMaxHandshakeFrameBytes = 16 * 1024;
 
 // How long a refused relay is given to read the refusal before its instance is
@@ -62,78 +45,54 @@ constexpr DWORD kAcceptRetryBackoffMs = 50;
 // client.
 constexpr int kChromeAncestorMaxDepth = 12;
 
-bool constantTimeEquals(const QString &a, const QString &b) {
-  if (a.size() != b.size()) {
-    return false;
-  }
-  unsigned int diff = 0;
-  for (qsizetype i = 0; i < a.size(); ++i) {
-    diff |= static_cast<unsigned int>(a.at(i).unicode() ^ b.at(i).unicode());
-  }
-  return diff == 0;
-}
+using ReadEnd = BrowserBridgePipeServer::ReadEnd;
+using IdlePeer = BrowserBridgePipeServer::IdlePeer;
 
-// An ABSOLUTE deadline (a GetTickCount64 tick by which the whole logical
-// operation must finish) plus the event that aborts the wait (the server
-// shutdown event). The deadline is absolute, not per-call, so a byte-at-a-time
-// dribble cannot keep restarting a per-op timer and hold a read open forever
-// (slow-loris).
+// An ABSOLUTE deadline (a steady_clock time_point by which the whole logical
+// operation must finish) plus the shutdown cancel event and a reusable
+// per-connection OVERLAPPED event handle (avoiding CreateEventW/CloseHandle per
+// 64 KiB chunk).
 struct IoDeadline {
-  ULONGLONG m_deadline_tick;
+  std::chrono::steady_clock::time_point m_deadline;
   HANDLE m_cancel_event;
-  // Zero leaves this a hard deadline, which is what the handshake and every
-  // write want. Set, it makes the budget a SILENCE budget: bytes arriving push
-  // the deadline out again, never past m_absolute_tick.
-  DWORD m_refresh_ms{0};
-  ULONGLONG m_absolute_tick{0};
+  HANDLE m_io_event{nullptr};
+  int m_refresh_ms{0};
+  std::chrono::steady_clock::time_point m_absolute_end{};
   bool m_hit_ceiling{false};
 
-  // Called after a chunk that actually moved bytes. A frame still arriving is
-  // not a peer that has gone quiet, and a multi-megabyte screenshot crossing a
-  // loaded machine's pipe used to fail as a timeout while it was arriving
-  // perfectly well.
   void noteProgress() {
-    if (m_refresh_ms == 0) {
+    if (m_refresh_ms <= 0) {
       return;
     }
-    const ULONGLONG next = GetTickCount64() + m_refresh_ms;
-    if (m_absolute_tick != 0 && next >= m_absolute_tick) {
-      m_deadline_tick = m_absolute_tick;
+    const auto next = std::chrono::steady_clock::now() +
+                      std::chrono::milliseconds(m_refresh_ms);
+    if (m_absolute_end.time_since_epoch().count() != 0 &&
+        next >= m_absolute_end) {
+      m_deadline = m_absolute_end;
       m_hit_ceiling = true;
     } else {
-      m_deadline_tick = next;
+      m_deadline = next;
     }
   }
 
   [[nodiscard]] DWORD remainingMs() const {
-    const ULONGLONG now = GetTickCount64();
-    if (now >= m_deadline_tick) {
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= m_deadline) {
       return 0;
     }
-    const ULONGLONG left = m_deadline_tick - now;
-    return left > MAXDWORD ? MAXDWORD : static_cast<DWORD>(left);
+    const auto left =
+        std::chrono::ceil<std::chrono::milliseconds>(m_deadline - now).count();
+    return left > static_cast<qint64>(MAXDWORD) ? MAXDWORD
+                                                : static_cast<DWORD>(left);
   }
 };
 
-// Why a read stopped short of a whole frame. Only one of these is the peer
-// going quiet. All of them used to be reported as though it were -- "did not
-// reply within 30000 ms" for a relay that had closed the connection a moment
-// after the command went out -- which left a failure with no way to tell a
-// stalled browser from a broken bridge.
-enum class ReadEnd : std::uint8_t {
-  Complete,
-  Silent,
-  Closed,
-  Malformed,
-  Cancelled
-};
-
 // One overlapped read or write bounded by the absolute deadline and abortable
-// via its cancel event. Exactly one of @p read_buffer / @p write_buffer is
-// non-null. Returns bytes transferred, or -1 on error / timeout / abort, with
-// which of those in @p end when given.
+// via its cancel event. Reuses deadline.m_io_event when supplied, avoiding
+// kernel event creation/destruction on every 64 KiB pipe chunk.
 int overlappedIo(HANDLE pipe, char *read_buffer, const char *write_buffer,
-                 DWORD size, IoDeadline deadline, ReadEnd *end = nullptr) {
+                 DWORD size, const IoDeadline &deadline,
+                 ReadEnd *end = nullptr) {
   if (size == 0) {
     return 0;
   }
@@ -153,7 +112,19 @@ int overlappedIo(HANDLE pipe, char *read_buffer, const char *write_buffer,
   }
   ReadEnd why = ReadEnd::Closed;
   OVERLAPPED overlapped{};
-  overlapped.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+  bool owns_event = false;
+  if (deadline.m_io_event != nullptr) {
+    if (ResetEvent(deadline.m_io_event) == FALSE) {
+      if (end != nullptr) {
+        *end = why;
+      }
+      return -1;
+    }
+    overlapped.hEvent = deadline.m_io_event;
+  } else {
+    overlapped.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    owns_event = true;
+  }
   if (overlapped.hEvent == nullptr) {
     if (end != nullptr) {
       *end = why;
@@ -188,7 +159,9 @@ int overlappedIo(HANDLE pipe, char *read_buffer, const char *write_buffer,
                           INFINITE); // drain before the OVERLAPPED dies
     }
   }
-  CloseHandle(overlapped.hEvent);
+  if (owns_event) {
+    CloseHandle(overlapped.hEvent);
+  }
   if (result <= 0 && end != nullptr) {
     *end = why; // a zero-byte read is the peer's end of the pipe
   }
@@ -212,7 +185,7 @@ bool pipeReadExact(HANDLE pipe, char *buffer, DWORD size, IoDeadline *deadline,
 }
 
 bool pipeWriteAll(HANDLE pipe, const char *buffer, DWORD size,
-                  IoDeadline deadline) {
+                  const IoDeadline &deadline) {
   DWORD offset = 0;
   while (offset < size) {
     const int put =
@@ -254,42 +227,8 @@ bool readFrame(
   return true;
 }
 
-bool readFrame(
-    HANDLE pipe, IoDeadline deadline, QJsonObject *out, ReadEnd *end = nullptr,
-    quint32 max_bytes = static_cast<quint32>(kMaxNativeMessageBytes)) {
-  return readFrame(pipe, &deadline, out, end, max_bytes);
-}
-
-// What the caller is told about an exchange that ended without a reply, by why
-// the read ended. The silent case keeps the wording it has always had; the
-// others name what happened and when, so a closed connection a moment after the
-// command went out no longer reads as thirty seconds of silence.
-QString endedText(ReadEnd end, const QString &cmd, qint64 elapsed_ms,
-                  int io_timeout_ms) {
-  switch (end) {
-  case ReadEnd::Closed:
-    return QStringLiteral("the browser's relay closed the connection %1 ms "
-                          "into %2, before replying (connection reset)")
-        .arg(elapsed_ms)
-        .arg(cmd);
-  case ReadEnd::Malformed:
-    return QStringLiteral("the browser's reply to %1 could not be read: a "
-                          "malformed frame %2 ms in (connection reset)")
-        .arg(cmd)
-        .arg(elapsed_ms);
-  case ReadEnd::Cancelled:
-    return QStringLiteral(
-               "the server stopped while waiting for the browser's reply to %1")
-        .arg(cmd);
-  case ReadEnd::Complete:
-  case ReadEnd::Silent:
-    break;
-  }
-  return QStringLiteral("browser did not reply within %1 ms (connection reset)")
-      .arg(io_timeout_ms);
-}
-
-bool writeFrame(HANDLE pipe, const QJsonObject &message, IoDeadline deadline) {
+bool writeFrame(HANDLE pipe, const QJsonObject &message,
+                const IoDeadline &deadline) {
   const QByteArray frame = encodeFrame(message);
   if (frame.isEmpty()) {
     return false;
@@ -300,13 +239,21 @@ bool writeFrame(HANDLE pipe, const QJsonObject &message, IoDeadline deadline) {
 
 enum class ConnectResult : std::uint8_t { Connected, Shutdown, Error };
 
-// Overlapped ConnectNamedPipe that also wakes on the shutdown event.
-// Distinguishes a real client (Connected), a requested shutdown, and a
-// transient failure (Error) so the caller can re-arm on Error instead of
-// tearing the accept loop down.
-ConnectResult waitForConnection(HANDLE pipe, HANDLE shutdown_event) {
+// Overlapped ConnectNamedPipe that also wakes on the shutdown event, reusing
+// @p accept_event across accept iterations.
+ConnectResult waitForConnection(HANDLE pipe, HANDLE shutdown_event,
+                                HANDLE accept_event) {
   OVERLAPPED overlapped{};
-  overlapped.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+  bool owns_event = false;
+  if (accept_event != nullptr) {
+    if (ResetEvent(accept_event) == FALSE) {
+      return ConnectResult::Error;
+    }
+    overlapped.hEvent = accept_event;
+  } else {
+    overlapped.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    owns_event = true;
+  }
   if (overlapped.hEvent == nullptr) {
     return ConnectResult::Error;
   }
@@ -331,27 +278,18 @@ ConnectResult waitForConnection(HANDLE pipe, HANDLE shutdown_event) {
                                           : ConnectResult::Error;
     }
   }
-  CloseHandle(overlapped.hEvent);
+  if (owns_event) {
+    CloseHandle(overlapped.hEvent);
+  }
   return result;
 }
-
-// What the relay on an idle connection is doing, seen without consuming a byte.
-enum class IdlePeer : std::uint8_t {
-  Present, // connected and quiet, as it should be between commands
-  Gone,    // closed its end, or died
-  Talking  // bytes arrived with no command outstanding
-};
 
 // Look at an idle connection without reading from it. PeekNamedPipe neither
 // blocks nor consumes, so this cannot take part of a frame -- and while idle
 // there is no frame to take: the relay writes only to answer a command.
-IdlePeer idlePeerState(HANDLE pipe) {
+IdlePeer checkIdlePipe(HANDLE pipe) {
   DWORD available = 0;
   if (PeekNamedPipe(pipe, nullptr, 0, nullptr, &available, nullptr) == FALSE) {
-    // ERROR_BROKEN_PIPE once the relay has closed its end. This is the server
-    // end of a named pipe we created, so -- unlike the relay's look at its
-    // stdin -- there is no "not a pipe" failure to mistake for a hangup: any
-    // failure is a connection that cannot carry the next command.
     return IdlePeer::Gone;
   }
   return available == 0 ? IdlePeer::Present : IdlePeer::Talking;
@@ -586,6 +524,20 @@ void BrowserBridgePipeServer::stop() {
 }
 
 void BrowserBridgePipeServer::run() {
+  struct AcceptEventGuard {
+    HANDLE event{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
+    AcceptEventGuard() = default;
+    AcceptEventGuard(const AcceptEventGuard &) = delete;
+    AcceptEventGuard &operator=(const AcceptEventGuard &) = delete;
+    AcceptEventGuard(AcceptEventGuard &&) = delete;
+    AcceptEventGuard &operator=(AcceptEventGuard &&) = delete;
+    ~AcceptEventGuard() {
+      if (event != nullptr) {
+        CloseHandle(event);
+      }
+    }
+  } const accept_event;
+
   while (true) {
     {
       const std::lock_guard<std::mutex> lock(mutex_);
@@ -606,7 +558,8 @@ void BrowserBridgePipeServer::run() {
         continue;
       }
     }
-    const ConnectResult connect = waitForConnection(pipe_, shutdown_event_);
+    const ConnectResult connect =
+        waitForConnection(pipe_, shutdown_event_, accept_event.event);
     if (connect == ConnectResult::Shutdown) {
       return;
     }
@@ -647,104 +600,72 @@ void BrowserBridgePipeServer::run() {
   }
 }
 
-void BrowserBridgePipeServer::serveConnection(const ConnectionPtr &connection) {
-  if (handshake(*connection)) {
-    serveConnected(*connection);
-  }
-  {
-    const std::lock_guard<std::mutex> lock(mutex_);
-    connection->live = false;
-  }
-  cv_.notify_all(); // wake a sender waiting on this connection: it has ended
-  DisconnectNamedPipe(connection->handle);
-  CloseHandle(connection->handle);
-  connection->handle = INVALID_HANDLE_VALUE;
-  const std::lock_guard<std::mutex> lock(mutex_);
-  connection->finished = true;
+void BrowserBridgePipeServer::initConnectionIo(Connection &connection) {
+  connection.io_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
 }
 
-bool BrowserBridgePipeServer::handshake(Connection &connection) {
-  // One absolute budget for the whole handshake, so a dribbling peer cannot
-  // hold an instance open past the deadline by restarting a per-read timer.
-  const IoDeadline deadline{.m_deadline_tick =
-                                GetTickCount64() + options_.io_timeout_ms,
-                            .m_cancel_event = shutdown_event_};
-  HANDLE pipe = connection.handle;
-  QJsonObject hello;
-  if (!readFrame(pipe, deadline, &hello, nullptr, kMaxHandshakeFrameBytes)) {
-    return false;
+void BrowserBridgePipeServer::closeConnectionHandle(Connection &connection) {
+  DisconnectNamedPipe(connection.handle);
+  CloseHandle(connection.handle);
+  connection.handle = INVALID_HANDLE_VALUE;
+  if (connection.io_event != nullptr) {
+    CloseHandle(connection.io_event);
+    connection.io_event = nullptr;
   }
-  if (hello.value(QStringLiteral("type")).toString() !=
-          QLatin1String("hello") ||
-      !constantTimeEquals(hello.value(QStringLiteral("token")).toString(),
-                          token_)) {
-    return false;
+}
+
+bool BrowserBridgePipeServer::preHandshakePeerCheck(NativeIpcHandle handle) {
+  (void)handle;
+  // The named pipe DACL already restricts connections to the current user SID.
+  return true;
+}
+
+void BrowserBridgePipeServer::lingerOnRefusal(
+    const Connection &connection) const {
+  // DisconnectNamedPipe discards whatever the relay has not read yet, so
+  // tearing down straight after the write loses the refusal reason. Wait
+  // briefly for the relay to read it and close its end.
+  IoDeadline linger{.m_deadline = std::chrono::steady_clock::now() +
+                                  std::chrono::milliseconds(kRefusalLingerMs),
+                    .m_cancel_event = shutdown_event_,
+                    .m_io_event = connection.io_event};
+  QJsonObject discarded;
+  (void)readFrame(connection.handle, &linger, &discarded, nullptr,
+                  kMaxHandshakeFrameBytes);
+}
+
+BrowserBridgePipeServer::IdlePeer
+BrowserBridgePipeServer::idlePeerState(NativeIpcHandle handle) {
+  return checkIdlePipe(handle);
+}
+
+bool BrowserBridgePipeServer::readPipeFrame(const Connection &connection,
+                                            ReadBudget *budget,
+                                            QJsonObject *out, ReadEnd *end,
+                                            quint32 max_bytes) const {
+  IoDeadline deadline{
+      .m_deadline = std::chrono::steady_clock::now() +
+                    std::chrono::milliseconds(std::max(0, budget->timeout_ms)),
+      .m_cancel_event = shutdown_event_,
+      .m_io_event = connection.io_event,
+      .m_refresh_ms = budget->refresh_ms,
+      .m_absolute_end = budget->absolute_end};
+  const bool ok = readFrame(connection.handle, &deadline, out, end, max_bytes);
+  if (deadline.m_hit_ceiling) {
+    budget->hit_ceiling = true;
   }
-  const auto refuse = [&](const QString &why) {
-    if (writeFrame(
-            pipe,
-            QJsonObject{{QStringLiteral("type"), QStringLiteral("error")},
-                        {QStringLiteral("error"), why}},
-            deadline)) {
-      // DisconnectNamedPipe discards whatever the relay has not read yet, so
-      // tearing down straight after the write lost the reason more often than
-      // not. Wait for the relay to read it and close its end, briefly.
-      const IoDeadline linger{.m_deadline_tick =
-                                  GetTickCount64() + kRefusalLingerMs,
-                              .m_cancel_event = shutdown_event_};
-      QJsonObject discarded;
-      readFrame(pipe, linger, &discarded, nullptr, kMaxHandshakeFrameBytes);
-    }
-    return false;
-  };
-  if (hello.value(QStringLiteral("protocol")).toInt() != options_.protocol) {
-    return refuse(QStringLiteral("protocol_mismatch"));
-  }
-  QString why;
-  quint64 browser_pid = 0;
-  if (!verifyPeer(pipe, &browser_pid, &why)) {
-    return refuse(QStringLiteral("unauthorized: %1").arg(why));
-  }
-  QString refusal;
-  bool admitted = false;
-  {
-    // Admitted before the welcome goes out, so two relays handshaking at once
-    // cannot both take the last place.
-    const std::lock_guard<std::mutex> lock(mutex_);
-    if (!running_) {
-      return false;
-    }
-    connection.versions = peerVersionsFromHello(hello);
-    connection.profile =
-        peerProfileFromJson(hello.value(QStringLiteral("profile_name")),
-                            hello.value(QStringLiteral("profile_email")));
-    connection.browser_pid = browser_pid;
-    for (const ConnectionPtr &candidate : connections_) {
-      if (candidate.get() == &connection) {
-        refusal = admit(candidate);
-        admitted = refusal.isEmpty();
-        break;
-      }
-    }
-  }
-  if (!refusal.isEmpty()) {
-    return refuse(refusal);
-  }
-  if (!admitted) {
-    return false;
-  }
-  cv_.notify_all();
-  // `version` is this server's own; a relay older than 1.9.0 reads only the
-  // type and protocol of a welcome and ignores it.
-  return writeFrame(
-      pipe,
-      QJsonObject{
-          {QStringLiteral("type"), QStringLiteral("welcome")},
-          {QStringLiteral("protocol"), options_.protocol},
-          {QStringLiteral("pid"), static_cast<double>(GetCurrentProcessId())},
-          {QStringLiteral("version"),
-           QString::fromLatin1(kBrowserExtensionVersion)}},
-      deadline);
+  return ok;
+}
+
+bool BrowserBridgePipeServer::writePipeFrame(const Connection &connection,
+                                             const QJsonObject &message,
+                                             int timeout_ms) const {
+  const IoDeadline deadline{
+      .m_deadline = std::chrono::steady_clock::now() +
+                    std::chrono::milliseconds(std::max(0, timeout_ms)),
+      .m_cancel_event = shutdown_event_,
+      .m_io_event = connection.io_event};
+  return writeFrame(connection.handle, message, deadline);
 }
 
 bool BrowserBridgePipeServer::verifyPeer(NativeIpcHandle handle,
@@ -770,175 +691,6 @@ bool BrowserBridgePipeServer::verifyPeer(NativeIpcHandle handle,
     *browser_pid = chrome;
   }
   return true;
-}
-
-void BrowserBridgePipeServer::serveConnected(Connection &connection) {
-  HANDLE pipe = connection.handle;
-  while (true) {
-    std::unique_lock<std::mutex> lock(mutex_);
-    // Wait in slices, never for as long as it takes. From inside a wait only a
-    // command can end, a relay that died between commands is indistinguishable
-    // from one that is idle -- and its instance stayed held for it until a
-    // command happened along to fail.
-    const bool asked = cv_.wait_for(
-        lock, std::chrono::milliseconds(kBrowserBridgeIdlePeerCheckMs),
-        [this, &connection] { return connection.has_request || !running_; });
-    if (!running_) {
-      return;
-    }
-    if (!asked) {
-      // Looked at with the lock released, as all pipe I/O is. A command posted
-      // meanwhile is safe either way: a live relay serves it on the next pass,
-      // and for a dead one this returns, the connection is marked gone, and
-      // the sender -- which wakes on exactly that -- fails it.
-      lock.unlock();
-      if (idlePeerState(pipe) != IdlePeer::Present) {
-        // Gone, or talking with nothing asked. The second is not a relay that
-        // is keeping to the protocol, and its bytes left unread would be taken
-        // as the reply to the NEXT command, before that command was even sent.
-        return;
-      }
-      continue;
-    }
-    const QJsonObject request = connection.request_frame;
-    connection.has_request = false;
-    lock.unlock();
-
-    const IoDeadline deadline{.m_deadline_tick =
-                                  GetTickCount64() + options_.io_timeout_ms,
-                              .m_cancel_event = shutdown_event_};
-    QJsonObject reply;
-    Exchange result;
-    QString why;
-    bool timed_out = false;
-    if (!writeFrame(pipe, request, deadline)) {
-      result.error = QStringLiteral(
-          "browser did not accept the command (timeout or reset)");
-    } else if (!awaitReply(pipe, request, &reply, &why, &timed_out)) {
-      result.error = why;
-      // Abandoning a timed-out exchange here does not stop the extension: a
-      // handler that POLLS (browser_download runs to 120 s, well past this
-      // deadline) keeps driving the page for as long as ITS own timeout allows,
-      // because nothing has told it the command is dead. Send the best-effort
-      // cancel only when the peer timed out (not when it already closed or the
-      // server is stopping).
-      if (timed_out) {
-        const IoDeadline cancel_deadline{
-            .m_deadline_tick = GetTickCount64() + kCancelWriteBudgetMs,
-            .m_cancel_event = shutdown_event_};
-        if (writeFrame(
-                pipe,
-                QJsonObject{{QStringLiteral("type"), QStringLiteral("cancel")}},
-                cancel_deadline)) {
-          // Do not tear down until the relay has had the chance to act on it.
-          // Drain past any already-queued progress beats until the cancelled
-          // reply arrives or the short drain budget elapses.
-          const IoDeadline drain_deadline{
-              .m_deadline_tick = GetTickCount64() + kCancelDrainBudgetMs,
-              .m_cancel_event = shutdown_event_};
-          for (int drained = 0; drained < kMaxCancelDrainFrames; ++drained) {
-            QJsonObject discarded;
-            if (!readFrame(pipe, drain_deadline, &discarded) ||
-                discarded.value(QStringLiteral("type")).toString() !=
-                    QLatin1String("progress")) {
-              break;
-            }
-          }
-        }
-      }
-    } else {
-      result.ok = true;
-      result.reply = reply;
-    }
-
-    lock.lock();
-    connection.response = result;
-    connection.has_response = true;
-    cv_.notify_all();
-    lock.unlock();
-
-    if (!result.ok) {
-      return; // I/O failure: tear down this connection
-    }
-  }
-}
-
-bool BrowserBridgePipeServer::awaitReply(NativeIpcHandle handle,
-                                         const QJsonObject &request,
-                                         QJsonObject *reply, QString *why,
-                                         bool *timed_out) {
-  if (timed_out != nullptr) {
-    *timed_out = false;
-  }
-  const ULONGLONG started = GetTickCount64();
-  const ULONGLONG absolute_end =
-      started + static_cast<ULONGLONG>(options_.max_exchange_ms);
-  int beats = 0;
-  ReadEnd end = ReadEnd::Silent;
-  // Whether the ceiling, rather than the silence budget, is what bounds the
-  // read now in flight.
-  //
-  // Which of the two ran out decides what the caller is told, and it cannot be
-  // decided by reading the clock afterwards: the deadline is built from whole
-  // milliseconds of remaining time, so a read cut short by the ceiling expires
-  // a fraction BEFORE it -- measured -- and a clock comparison then says the
-  // ceiling had not been reached. The read that the ceiling cut short is the
-  // read whose budget the ceiling set, which is a fact about the loop.
-  bool ceiling_bounds_read = false;
-  const auto whyItEnded = [&]() {
-    if (beats > 0 && ceiling_bounds_read && end == ReadEnd::Silent) {
-      // Still working, and out of time. Say so rather than reporting a reset:
-      // the connection is fine, and the caller's next move (a smaller job, a
-      // longer-running tool) is not the one a transport failure calls for.
-      return QStringLiteral("browser was still working on %1 after %2 ms (%3 "
-                            "progress reports); the command was abandoned")
-          .arg(request.value(QStringLiteral("cmd")).toString())
-          .arg(options_.max_exchange_ms)
-          .arg(beats);
-    }
-    return endedText(end, request.value(QStringLiteral("cmd")).toString(),
-                     static_cast<qint64>(GetTickCount64() - started),
-                     options_.io_timeout_ms);
-  };
-  for (;;) {
-    // Whichever comes first: another silence budget, or the ceiling on the
-    // whole exchange. Clamping here is what keeps a beat every few seconds
-    // from extending the wait without end.
-    const ULONGLONG quiet_end =
-        GetTickCount64() + static_cast<ULONGLONG>(options_.io_timeout_ms);
-    ceiling_bounds_read = absolute_end <= quiet_end;
-    IoDeadline deadline{
-        .m_deadline_tick = ceiling_bounds_read ? absolute_end : quiet_end,
-        .m_cancel_event = shutdown_event_,
-        // The reply's own transfer counts as progress: a frame big enough to
-        // take longer than one budget to cross is not a silent peer.
-        .m_refresh_ms = static_cast<DWORD>(options_.io_timeout_ms),
-        .m_absolute_tick = absolute_end};
-    if (!readFrame(handle, &deadline, reply, &end)) {
-      if (deadline.m_hit_ceiling) {
-        ceiling_bounds_read = true;
-      }
-      if (timed_out != nullptr) {
-        *timed_out = (end == ReadEnd::Silent);
-      }
-      *why = whyItEnded();
-      return false;
-    }
-    if (reply->value(QStringLiteral("type")).toString() !=
-        QLatin1String("progress")) {
-      return true;
-    }
-    ++beats;
-    if (GetTickCount64() >= absolute_end) {
-      ceiling_bounds_read = true;
-      end = ReadEnd::Silent;
-      if (timed_out != nullptr) {
-        *timed_out = true;
-      }
-      *why = whyItEnded();
-      return false;
-    }
-  }
 }
 
 } // namespace chrome_control_mcp

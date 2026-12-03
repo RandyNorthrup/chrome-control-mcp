@@ -12,7 +12,9 @@
 #include <QJsonValue>
 #include <QString>
 
+#include <chrono>
 #include <condition_variable>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -231,6 +233,18 @@ public:
     QString error;
   };
 
+  /// Why a pipe frame read stopped short (used internally across platform TUs).
+  enum class ReadEnd : std::uint8_t {
+    Complete,
+    Silent,
+    Closed,
+    Malformed,
+    Cancelled
+  };
+
+  /// Non-consuming idle peer probe state (used internally across platform TUs).
+  enum class IdlePeer : std::uint8_t { Present, Gone, Talking };
+
   BrowserBridgePipeServer();
   explicit BrowserBridgePipeServer(Options options);
   ~BrowserBridgePipeServer();
@@ -265,6 +279,12 @@ public:
   /// True while at least one verified relay is connected.
   [[nodiscard]] bool clientConnected() const;
 
+  /// Block up to @p timeout until at least one verified relay is connected or
+  /// the server stops. Wakes immediately on connection admission rather than
+  /// polling. Returns true when a verified relay is connected.
+  [[nodiscard]] bool
+  waitForClientConnected(std::chrono::milliseconds timeout) const;
+
   /// Increments on every newly verified relay connection. The MCP dispatch
   /// compares it against the last value it saw to detect a fresh browser
   /// session.
@@ -296,13 +316,24 @@ public:
   [[nodiscard]] QString token() const { return token_; }
 
 private:
+  struct ReadBudget {
+    int timeout_ms{0};
+    int refresh_ms{0};
+    std::chrono::steady_clock::time_point absolute_end{};
+    bool hit_ceiling{false};
+  };
+
   // One relay connection: its own handle, thread, and command slot, so a
   // profile's connection arriving, working or leaving touches nothing of
-  // another's. Every field but `handle` and `thread` is guarded by mutex_;
-  // `handle` is used only by the connection's own thread once admitted.
+  // another's. Every field but `handle`, `io_event`, and `thread` is guarded by
+  // mutex_; `handle` and `io_event` are used only by the connection's own
+  // thread once created.
   struct Connection {
     quint64 id{0};
     NativeIpcHandle handle{kInvalidNativeIpcHandle};
+#ifdef Q_OS_WIN
+    void *io_event{nullptr};
+#endif
     std::thread thread;
     bool live{false};     ///< Admitted, and its relay not yet known gone.
     bool finished{false}; ///< Its thread has ended; ready to be joined.
@@ -326,6 +357,23 @@ private:
   // The acceptor: waits for each relay and hands it to a thread of its own,
   // so a slow handshake never holds up the next one.
   void run();
+  // Platform primitives for connection I/O and teardown, called only on the
+  // connection's own thread (shared protocol state machine lives in
+  // browser_bridge_pipe_common.cpp).
+#ifdef Q_OS_WIN
+  static void initConnectionIo(Connection &connection);
+  void lingerOnRefusal(const Connection &connection) const;
+#endif
+  static void closeConnectionHandle(Connection &connection);
+  [[nodiscard]] static bool preHandshakePeerCheck(NativeIpcHandle handle);
+  [[nodiscard]] static IdlePeer idlePeerState(NativeIpcHandle handle);
+  [[nodiscard]] bool readPipeFrame(
+      const Connection &connection, ReadBudget *budget, QJsonObject *out,
+      ReadEnd *end = nullptr,
+      quint32 max_bytes = static_cast<quint32>(kMaxNativeMessageBytes)) const;
+  [[nodiscard]] bool writePipeFrame(const Connection &connection,
+                                    const QJsonObject &message,
+                                    int timeout_ms) const;
   // A connection's whole life on its own thread: handshake, admission,
   // serving, and the handle closed once it ends.
   void serveConnection(const ConnectionPtr &connection);
@@ -342,9 +390,9 @@ private:
   // too long are different faults and want different answers from the caller.
   // @p timed_out (when non-null) is set to true only when the wait ended by
   // timeout/ceiling rather than peer close, malformed frame, or shutdown.
-  [[nodiscard]] bool awaitReply(NativeIpcHandle handle,
+  [[nodiscard]] bool awaitReply(const Connection &connection,
                                 const QJsonObject &request, QJsonObject *reply,
-                                QString *why, bool *timed_out = nullptr);
+                                QString *why, bool *timed_out = nullptr) const;
   // Verifies the peer on @p handle and, when the Chrome-ancestor check is on,
   // says which Chrome process started it.
   bool verifyPeer(NativeIpcHandle handle, quint64 *browser_pid,
@@ -386,7 +434,7 @@ private:
       true}; // true until start() arms a cycle: a pre-start stop() is a no-op
 
   mutable std::mutex mutex_;
-  std::condition_variable cv_;
+  mutable std::condition_variable cv_;
   bool running_{false};
   quint64 generation_{0};
   quint64 next_connection_id_{0};
