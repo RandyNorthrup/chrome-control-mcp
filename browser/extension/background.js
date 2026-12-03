@@ -1681,13 +1681,18 @@ function cleanProfileName(value) {
   );
 }
 
+function randomHex(byteCount) {
+  const bytes = new Uint8Array(byteCount);
+  crypto.getRandomValues(bytes);
+  let out = "";
+  for (let i = 0; i < bytes.length; i += 1) {
+    out += bytes[i].toString(16).padStart(2, "0");
+  }
+  return out;
+}
+
 function generatedProfileName() {
-  return (
-    "profile-" +
-    Math.floor(Math.random() * 0x1000000)
-      .toString(16)
-      .padStart(6, "0")
-  );
+  return "profile-" + randomHex(3);
 }
 
 // The profile's name as @p hub's server is told it. The account email names an unrenamed profile
@@ -2274,7 +2279,7 @@ async function handleRecordStart(session, tabId, args) {
   }
   const resolution = recordingResolution(args && args.resolution);
   const frame = recordingFrame(resolution, await viewportState(tabId));
-  const id = "rec-" + stamp + "-" + Math.random().toString(16).slice(2, 10);
+  const id = "rec-" + stamp + "-" + randomHex(4);
   // The encoder's canvas is the frame's own size. It used to be 1280x800 whatever the page's
   // shape, and every frame was stretched to fill it.
   await toOffscreen({
@@ -7419,7 +7424,7 @@ const MAX_MEDIA_NODES = 100;
 // dozen file inputs is not a page anyone is uploading to by name.
 const MAX_FILE_INPUT_NODES = 50;
 
-async function collectMediaNodes(tabId, existing) {
+async function collectMediaNodes(tabId, existing, rootNodeId = null) {
   const have = new Set(
     existing
       .filter((n) => typeof n.backendNodeId === "number")
@@ -7430,8 +7435,11 @@ async function collectMediaNodes(tabId, existing) {
   // the model reads the empty one as an absence of <audio>/<video>. The scan reads therefore
   // propagate: an unusable media pass fails the snapshot, so the caller re-takes it, rather than
   // stating an absence nothing observed.
-  const doc = await sendCdp(tabId, "DOM.getDocument", { depth: 0 });
-  const root = doc && doc.root && doc.root.nodeId;
+  let root = rootNodeId;
+  if (!root) {
+    const doc = await sendCdp(tabId, "DOM.getDocument", { depth: 0 });
+    root = doc && doc.root && doc.root.nodeId;
+  }
   if (!root) {
     throw new Error(
       "The page exposed no document node to scan for media elements.",
@@ -7447,13 +7455,15 @@ async function collectMediaNodes(tabId, existing) {
     Math.min(MAX_MEDIA_NODES, MAX_CAPTURE_NODES - existing.length),
   );
   let truncated = all.length > budget;
-  for (const nodeId of all.slice(0, budget)) {
-    // One element that went away between the query and the describe is a node this capture could
-    // not cover -- not a failed scan. It counts as partiality, which the snapshot already reports,
-    // instead of silently shortening the list.
-    const d = await sendCdp(tabId, "DOM.describeNode", { nodeId }).catch(
-      () => null,
-    );
+  const describedList = await Promise.all(
+    all.slice(0, budget).map((nodeId) =>
+      // One element that went away between the query and the describe is a node this capture could
+      // not cover -- not a failed scan. It counts as partiality, which the snapshot already reports,
+      // instead of silently shortening the list.
+      sendCdp(tabId, "DOM.describeNode", { nodeId }).catch(() => null),
+    ),
+  );
+  for (const d of describedList) {
     const node = d && d.node;
     if (!node) {
       truncated = true;
@@ -7495,15 +7505,18 @@ async function collectMediaNodes(tabId, existing) {
 // they are collected directly from the DOM and merged in, marked `hidden_input` when the page is
 // not showing them, and the outline flags them so a model knows what it is looking at. They are
 // named only: nothing computes a click point from a node with no box.
-async function collectFileInputs(tabId, existing) {
+async function collectFileInputs(tabId, existing, rootNodeId = null) {
   const have = new Set(
     existing
       .filter((n) => typeof n.backendNodeId === "number")
       .map((n) => n.backendNodeId),
   );
   const out = [];
-  const doc = await sendCdp(tabId, "DOM.getDocument", { depth: 0 });
-  const root = doc && doc.root && doc.root.nodeId;
+  let root = rootNodeId;
+  if (!root) {
+    const doc = await sendCdp(tabId, "DOM.getDocument", { depth: 0 });
+    root = doc && doc.root && doc.root.nodeId;
+  }
   if (!root) {
     throw new Error(
       "The page exposed no document node to scan for file inputs.",
@@ -7519,10 +7532,14 @@ async function collectFileInputs(tabId, existing) {
     Math.min(MAX_FILE_INPUT_NODES, MAX_CAPTURE_NODES - existing.length),
   );
   let truncated = all.length > budget;
-  for (const nodeId of all.slice(0, budget)) {
-    const described = await sendCdp(tabId, "DOM.describeNode", {
-      nodeId,
-    }).catch(() => null);
+  const describedList = await Promise.all(
+    all.slice(0, budget).map((nodeId) =>
+      sendCdp(tabId, "DOM.describeNode", {
+        nodeId,
+      }).catch(() => null),
+    ),
+  );
+  for (const described of describedList) {
     const node = described && described.node;
     if (!node) {
       truncated = true;
@@ -7565,37 +7582,53 @@ async function collectFileInputs(tabId, existing) {
 async function captureSnapshot(session, tabId) {
   const tab = tabStateOf(session, tabId);
   await ensureAttached(session, tabId);
-  // The capture is five sequential CDP reads. A top-frame navigation part way through does not
-  // throw -- it silently leaves geometry and AX nodes from document A joined to the url/title
-  // (and stamped with the epoch) of document B, and backendNodeIds restart across a cross-process
-  // navigation, so a ref minted from A can resolve to an unrelated element in B. The bridge
-  // treats a snapshot reply as a NEW baseline rather than a check, so it would adopt that mixed
-  // capture as the ref_index of record: the comparison has to happen here.
+  // The capture runs independent CDP reads concurrently in two waves. A top-frame navigation part
+  // way through does not throw -- it silently leaves geometry and AX nodes from document A joined
+  // to the url/title (and stamped with the epoch) of document B, and backendNodeIds restart across
+  // a cross-process navigation, so a ref minted from A can resolve to an unrelated element in B.
+  // The bridge treats a snapshot reply as a NEW baseline rather than a check, so it would adopt
+  // that mixed capture as the ref_index of record: the comparison has to happen here.
   const startEpoch = tab.domEpoch;
-  const snapshot = await sendCdp(tabId, "DOMSnapshot.captureSnapshot", {
-    // cursor is what tells a styled div apart from scenery; it rides along with the geometry
-    // read rather than costing a call of its own.
-    computedStyles: ["cursor"],
-  });
+  // Wave 1: independent snapshot, AX tree, viewport, tab info, frame tree, and root document node.
+  const [snapshot, axTree, shown, info, frameTree, doc] = await Promise.all([
+    sendCdp(tabId, "DOMSnapshot.captureSnapshot", {
+      // cursor is what tells a styled div apart from scenery; it rides along with the geometry
+      // read rather than costing a call of its own.
+      computedStyles: ["cursor"],
+    }),
+    sendCdp(tabId, "Accessibility.getFullAXTree", {}),
+    viewportState(tabId),
+    tabInfo(tabId),
+    sendCdp(tabId, "Page.getFrameTree", {}).catch(() => null),
+    sendCdp(tabId, "DOM.getDocument", { depth: 0 }),
+  ]);
+  const rootNodeId = doc && doc.root && doc.root.nodeId;
   const boundsByBackend = buildBoundsMap(snapshot);
   const wiredByBackend = buildActionableMap(snapshot);
-  const axTree = await sendCdp(tabId, "Accessibility.getFullAXTree", {});
   const built = buildNodes(axTree, boundsByBackend, wiredByBackend);
-  const media = await collectMediaNodes(tabId, built.nodes);
+  // Wave 2: media elements and hidden file inputs share the single DOM root and run concurrently.
+  const [media, fileInputs] = await Promise.all([
+    collectMediaNodes(tabId, built.nodes, rootNodeId),
+    collectFileInputs(tabId, built.nodes, rootNodeId),
+  ]);
   const withMedia = built.nodes.concat(media.nodes);
-  // After the accessibility pass, so an input the page actually shows is named once, by the pass
-  // that knows its label and its box; only the ones nothing else could see are added here.
-  const fileInputs = await collectFileInputs(tabId, withMedia);
-  const nodes = withMedia.concat(fileInputs.nodes);
-  const truncated = built.truncated || media.truncated || fileInputs.truncated;
+  const remainingBudget = Math.max(0, MAX_CAPTURE_NODES - withMedia.length);
+  const keptFileInputs =
+    fileInputs.nodes.length > remainingBudget
+      ? fileInputs.nodes.slice(0, remainingBudget)
+      : fileInputs.nodes;
+  const nodes = withMedia.concat(keptFileInputs);
+  const truncated =
+    built.truncated ||
+    media.truncated ||
+    fileInputs.truncated ||
+    keptFileInputs.length < fileInputs.nodes.length;
   // Where the viewport is, and which elements are wholly outside it: browser_snapshot's viewport
   // filter, browser_find's ordering and the elision of long outlines read these. A capture whose
   // viewport could not be read carries none, and is read as an older extension's.
-  const shown = await viewportState(tabId);
   if (shown.ok) {
     markOffscreen(nodes, mainDocumentBackends(snapshot), visibleRect(shown));
   }
-  const info = await tabInfo(tabId);
   // getFullAXTree + DOMSnapshot cover the main frame and its SAME-process subframes.
   // Cross-origin (out-of-process) iframes live in separate targets this single pass does
   // not reach, so their content is absent. Detect that (more frames exist than
@@ -7604,17 +7637,16 @@ async function captureSnapshot(session, tabId) {
   let iframesOmitted;
   let omittedFrames = [];
   let omittedFramesTruncated = false;
-  try {
-    const tree = await sendCdp(tabId, "Page.getFrameTree", {});
-    const cut = collectOmittedFrames(snapshot, tree && tree.frameTree);
+  if (frameTree && frameTree.frameTree) {
+    const cut = collectOmittedFrames(snapshot, frameTree.frameTree);
     omittedFrames = cut.frames;
     omittedFramesTruncated = cut.truncated;
-    const totalFrames = countFrames(tree && tree.frameTree);
+    const totalFrames = countFrames(frameTree.frameTree);
     const sameProcessDocs = ((snapshot && snapshot.documents) || []).length;
     // Flag omission from either signal: the named http(s) frames, or a frame-count excess
     // (covers non-http frames the URL list intentionally skips).
     iframesOmitted = omittedFrames.length > 0 || totalFrames > sameProcessDocs;
-  } catch (_error) {
+  } else {
     // If the frame tree is unavailable, do not claim completeness we cannot verify.
     iframesOmitted = true;
   }
@@ -8139,15 +8171,26 @@ function pngSize(bytes) {
 // with Chrome's high-quality resampling, so nothing leaves the extension to be resized. crop is in
 // the capture's pixels (whole image when null); factor is the output size over the crop's.
 async function reshapePng(base64, crop, factor) {
+  // Fast path: on a 1x uncropped capture, only the 24-byte PNG IHDR header
+  // (32 base64 chars) is needed to validate and read width/height, avoiding
+  // decoding a multi-megabyte screenshot payload.
+  if (!crop && factor >= 1) {
+    const head =
+      typeof base64 === "string"
+        ? base64.slice(0, 48).replace(/\s+/g, "").slice(0, 32)
+        : "";
+    const size = pngSize(base64ToBytes(head));
+    if (!size) {
+      throw new Error("The capture is not a PNG; it could not be resized.");
+    }
+    return { data: base64, width: size.width, height: size.height };
+  }
   const bytes = base64ToBytes(base64);
   const size = pngSize(bytes);
   if (!size) {
     throw new Error("The capture is not a PNG; it could not be resized.");
   }
   const area = crop || { x: 0, y: 0, width: size.width, height: size.height };
-  if (!crop && factor >= 1) {
-    return { data: base64, width: size.width, height: size.height };
-  }
   const width = Math.max(1, Math.round(area.width * factor));
   const height = Math.max(1, Math.round(area.height * factor));
   const bitmap = await createImageBitmap(
@@ -10287,50 +10330,41 @@ async function pageDelay(tabId, ms) {
 // invalid selector so a mistyped condition fails fast instead of polling until timeout.
 async function selectorPresent(tabId, selector) {
   // Deep match that PIERCES open shadow DOM (plain DOM.querySelector stops at a shadow
-  // boundary, so web-component content -- common on real sites -- would never be found). The
-  // selector rides as a callFunctionOn ARGUMENT value, never interpolated into code. An invalid
-  // selector throws inside querySelector; we surface that as an error so a mistyped wait fails
-  // fast instead of silently polling until timeout.
-  const docObj = await sendCdp(tabId, "Runtime.evaluate", {
-    expression: "document",
-    returnByValue: false,
-    objectGroup: CDP_OBJECT_GROUP,
-  });
-  const objectId = docObj && docObj.result && docObj.result.objectId;
-  // No handle means the page could not be read at all (an execution context destroyed mid
-  // navigation), which establishes nothing about the selector. Answering "not present" turns that
-  // failed read into a fact -- and under `absent` that fact reads as the wait being satisfied.
-  if (!objectId) {
-    throw transientReadError(
-      "Could not read the page to test the selector; it may be navigating.",
-    );
-  }
-  const matchFn = function (sel) {
-    function walk(root) {
-      if (root.querySelector(sel)) {
-        return true;
-      }
-      const all = root.querySelectorAll("*");
-      for (let i = 0; i < all.length; i++) {
-        const sr = all[i].shadowRoot;
-        if (sr && walk(sr)) {
-          return true;
-        }
-      }
-      return false;
-    }
-    return walk(this); // `this` is the document (the callFunctionOn objectId)
-  };
-  const call = await sendCdp(tabId, "Runtime.callFunctionOn", {
-    objectId,
-    functionDeclaration: matchFn.toString(),
-    arguments: [{ value: selector }],
+  // Single CDP round-trip with returnByValue (no retained RemoteObject handles) and a TreeWalker
+  // instead of querySelectorAll("*"). The selector is serialized via JSON.stringify, never
+  // interpolated raw. An invalid selector throws inside querySelector and surfaces immediately.
+  const expression =
+    "((sel) => {" +
+    "  if (typeof document === 'undefined' || !document) return { transient: true };" +
+    "  function walk(root) {" +
+    "    if (root.querySelector(sel)) return true;" +
+    "    const tw = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);" +
+    "    for (let el = tw.nextNode(); el; el = tw.nextNode()) {" +
+    "      if (el.shadowRoot && walk(el.shadowRoot)) return true;" +
+    "    }" +
+    "    return false;" +
+    "  }" +
+    "  return { matched: walk(document) };" +
+    "})(" +
+    JSON.stringify(selector) +
+    ")";
+  const call = await sendCdp(tabId, "Runtime.evaluate", {
+    expression,
     returnByValue: true,
   });
   if (call && call.exceptionDetails) {
     throw new Error("Invalid selector for browser_wait_for: " + selector);
   }
-  return Boolean(call && call.result && call.result.value === true);
+  const val = call && call.result && call.result.value;
+  // No object value means the page could not be read at all (an execution context destroyed mid
+  // navigation), which establishes nothing about the selector. Answering "not present" turns that
+  // failed read into a fact -- and under `absent` that fact reads as the wait being satisfied.
+  if (!val || typeof val !== "object" || val.transient) {
+    throw transientReadError(
+      "Could not read the page to test the selector; it may be navigating.",
+    );
+  }
+  return val.matched === true;
 }
 
 // The page's visible text. A read that FAILED is not empty text: with `absent` set, "" satisfies
