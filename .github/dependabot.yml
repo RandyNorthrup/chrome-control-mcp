@@ -17,6 +17,15 @@ updates:
     cooldown:
       default-days: 7
     open-pull-requests-limit: 5
+    ignore:
+      # Pinned to match engines.vscode (^1.101.0); newer types fail vsce packaging.
+      - dependency-name: "@types/vscode"
+      # Stay on Node 22 types matching VS Code's runtime.
+      - dependency-name: "@types/node"
+        update-types: ["version-update:semver-major"]
+      # Stay on TypeScript 5.x until deliberately migrating to 7.x.
+      - dependency-name: "typescript"
+        update-types: ["version-update:semver-major"]
     commit-message:
       prefix: "deps(vscode)"
 
