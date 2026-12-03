@@ -126,6 +126,7 @@ class BrowserViewsTests : public QObject {
 
 private slots:
   static void slim_dropsTextThatRepeatsItsParent();
+  static void slim_prunesZeroChildBareWrappersAndDeepAncestorText();
   static void slim_foldsWrappersAroundOneLine();
   static void slim_indentsByShownAncestors();
   static void containers_carryRefs();
@@ -191,6 +192,45 @@ void BrowserViewsTests::slim_dropsTextThatRepeatsItsParent() {
   QCOMPARE(long_text.lines.size(), 2);
   QCOMPARE(long_text.lines[0].role, QStringLiteral("statictext"));
   QCOMPARE(long_text.lines[1].role, QStringLiteral("link"));
+}
+
+void BrowserViewsTests::slim_prunesZeroChildBareWrappersAndDeepAncestorText() {
+  const SnapshotView view = renderSnapshot(capture(QJsonArray{
+      // Nested empty bare wrappers disappear completely.
+      rec(1, QStringLiteral("generic"), QString(), 0),
+      rec(2, QStringLiteral("group"), QString(), 1),
+      // Repeated statictext inside a bare wrapper under a named link is
+      // dropped.
+      rec(3, QStringLiteral("link"), QStringLiteral("Settings"), 0, true),
+      rec(4, QStringLiteral("strong"), QString(), 1),
+      rec(5, QStringLiteral("statictext"), QStringLiteral("Settings"), 2),
+      // Unnamed list gets no [ref=eN], while named navigation still does.
+      rec(6, QStringLiteral("list"), QString(), 0),
+      rec(7, QStringLiteral("navigation"), QStringLiteral("Primary"), 0),
+      rec(8, QStringLiteral("link"), QStringLiteral("Home"), 1, true),
+      rec(9, QStringLiteral("link"), QStringLiteral("About"), 1, true)}));
+  QVERIFY2(!view.outline.contains(QStringLiteral("- generic")),
+           qPrintable(view.outline));
+  QVERIFY2(!view.outline.contains(QStringLiteral("- group")),
+           qPrintable(view.outline));
+  QVERIFY2(!view.outline.contains(QStringLiteral("- statictext \"Settings\"")),
+           qPrintable(view.outline));
+  QVERIFY2(!view.outline.contains(QStringLiteral("- list [ref=")),
+           qPrintable(view.outline));
+  QVERIFY2(
+      view.outline.contains(QStringLiteral("- navigation \"Primary\" [ref=")),
+      qPrintable(view.outline));
+
+  // Consecutive browser_find matches in the same container deduplicate `in:`.
+  FindQuery q;
+  QVERIFY(
+      findQueryFrom(
+          QJsonObject{{QStringLiteral("role"), QStringLiteral("link")},
+                      {QStringLiteral("regex"), QStringLiteral("Home|About")}},
+          &q)
+          .isEmpty());
+  const QString found = renderFind(view, q);
+  QCOMPARE(found.count(QStringLiteral("    in: navigation \"Primary\"")), 1);
 }
 
 void BrowserViewsTests::slim_foldsWrappersAroundOneLine() {

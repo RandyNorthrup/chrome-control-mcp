@@ -42,9 +42,18 @@ child.stdin.on("error", (error) => {
 
 const responses = [];
 const lines = readline.createInterface({ input: child.stdout });
+let onFirstResponse = null;
+const firstResponse = new Promise((resolve) => {
+  onFirstResponse = resolve;
+});
 lines.on("line", (line) => {
   try {
     responses.push(JSON.parse(line));
+    if (onFirstResponse) {
+      const wake = onFirstResponse;
+      onFirstResponse = null;
+      wake();
+    }
   } catch (error) {
     parseError ??= error;
   }
@@ -69,7 +78,24 @@ const requests = [
     params: { name: "browser_extension_status", arguments: {} },
   },
 ];
-for (const request of requests) {
+// Verify interactive stdio framing: initialize must be answered while stdin is still open
+// (guards against buffered reads such as fread() that block until EOF).
+child.stdin.write(`${JSON.stringify(requests[0])}\n`);
+await Promise.race([
+  firstResponse,
+  new Promise((_, reject) => {
+    setTimeout(
+      () =>
+        reject(
+          new Error(
+            "MCP server did not answer initialize while stdin stayed open",
+          ),
+        ),
+      10_000,
+    ).unref();
+  }),
+]);
+for (const request of requests.slice(1)) {
   child.stdin.write(`${JSON.stringify(request)}\n`);
 }
 child.stdin.end();

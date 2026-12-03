@@ -41,7 +41,9 @@
 #endif
 #include <windows.h>
 #else
+#include <cerrno>
 #include <csignal>
+#include <unistd.h>
 #endif
 
 namespace chrome_control_mcp {
@@ -56,12 +58,14 @@ constexpr int kJsonRpcParseError = -32'700;
 
 enum class LineRead : std::uint8_t { Ok, Eof, TooLong };
 
-// Buffered line reader over stdio using 64 KiB fread() blocks and memchr()
-// scans instead of byte-at-a-time std::cin.get(). Enforces the line ceiling
-// before the string can grow unboundedly.
+// Buffered line reader over stdio using unbuffered OS read()/_read() into a
+// 64 KiB buffer with memchr() scans. Unlike std::fread() -- which blocks until
+// all 64 KiB arrive or EOF, deadlocking interactive MCP clients that keep stdin
+// open -- OS read() returns immediately with whatever bytes are available on
+// the pipe while still avoiding byte-at-a-time syscalls.
 class BufferedLineReader {
 public:
-  explicit BufferedLineReader(FILE *stream) : stream_(stream) {}
+  explicit BufferedLineReader(FILE *stream) : fd_(filenoOf(stream)) {}
 
   LineRead readLine(std::string &line) {
     line.clear();
@@ -84,7 +88,7 @@ public:
         }
         pos_ = len_;
       }
-      len_ = std::fread(buffer_.data(), 1, buffer_.size(), stream_);
+      len_ = readChunk();
       pos_ = 0;
       if (len_ == 0) {
         return line.empty() ? LineRead::Eof : LineRead::Ok;
@@ -93,7 +97,34 @@ public:
   }
 
 private:
-  FILE *stream_{nullptr};
+  static int filenoOf(FILE *stream) {
+#ifdef Q_OS_WIN
+    return _fileno(stream);
+#else
+    return ::fileno(stream);
+#endif
+  }
+
+  std::size_t readChunk() {
+    if (fd_ < 0) {
+      return 0;
+    }
+#ifdef Q_OS_WIN
+    const int n =
+        _read(fd_, buffer_.data(), static_cast<unsigned int>(buffer_.size()));
+    return n > 0 ? static_cast<std::size_t>(n) : 0U;
+#else
+    while (true) {
+      const ssize_t n = ::read(fd_, buffer_.data(), buffer_.size());
+      if (n < 0 && errno == EINTR) {
+        continue;
+      }
+      return n > 0 ? static_cast<std::size_t>(n) : 0U;
+    }
+#endif
+  }
+
+  int fd_{-1};
   std::array<char, 65'536> buffer_{};
   std::size_t pos_{0};
   std::size_t len_{0};

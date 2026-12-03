@@ -130,8 +130,16 @@ export const FRAME_FORCING_SCREENCAST = {
 
 // A capture of a tab that IS on screen answers in milliseconds; this is the patience for one
 // before the frame-forcing path is tried instead, long enough that a large full-page raster on a
-// slow machine is not abandoned mid-way.
+// slow machine is not abandoned mid-way. When the Chrome window is NOT focused (e.g. sitting
+// occluded behind an IDE), desktop compositors routinely pause its frames; waiting only
+// UNFOCUSED_CAPTURE_DEADLINE_MS avoids stalling 4 seconds before switching to frame-forcing.
 export const ON_SCREEN_CAPTURE_DEADLINE_MS = 4000;
+export const UNFOCUSED_CAPTURE_DEADLINE_MS = 350;
+
+// How long a snapshot remains reusable when a live in-page probe confirms zero DOM mutations,
+// same URL, same scroll offset, same viewport size/scale, and same domEpoch. Eliminates redundant
+// 200-400 ms full AX + DOMSnapshot captures across back-to-back browser_find / snapshot calls.
+export const SNAPSHOT_CACHE_TTL_MS = 2000;
 
 // The bound on a forced capture. Every path here must end well inside the app's transport
 // deadline so a screenshot that cannot be taken is one failed tool call, not a dead bridge.
@@ -592,7 +600,10 @@ export const UPLOAD_TTL_MS = 10 * 60000;
 
 // How long to wait for that scrollend. A scroll that moves nothing -- an edge already reached,
 // nothing scrollable under the pointer -- never fires one, and that is the answer: it moved 0.
+// When scrollRoom(context, deltaY) is already 0 before dispatching the wheel, use the shorter
+// edge timeout so edge scrolls return in ~120 ms instead of sitting out the full 2,000 ms.
 export const SCROLL_END_TIMEOUT_MS = 2000;
+export const SCROLL_EDGE_TIMEOUT_MS = 120;
 
 // The page's own listener gives up later than that, so an end that arrives just after this race
 // was abandoned still clears the listener rather than leaving it on the page.
@@ -623,7 +634,7 @@ export const GROUP_COLORS = new Set([
 // How long a new window is watched for a compositor-granted focus. The window maps and the
 // compositor answers within roughly a frame or two; a focus that lands after this is attributed to
 // the user rather than to the window being opened.
-export const NEW_WINDOW_FOCUS_SETTLE_MS = 750;
+export const NEW_WINDOW_FOCUS_SETTLE_MS = 200;
 
 // -- site permissions (chrome.contentSettings) -------------------------------
 //

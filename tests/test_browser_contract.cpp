@@ -153,6 +153,7 @@ private slots:
   void buildCommand_hoverRefOrCoordinatesAndModifiers();
   void buildCommand_recordStartRejectsUnsafeFilename();
   void renderFind_rejectsReDoSVerbsAndBackreferences();
+  void buildCommand_batch5CompoundOptionsAndEnums();
 };
 
 void BrowserContractTests::
@@ -658,8 +659,9 @@ void BrowserContractTests::buildCommand_actionSnapshotOnEveryActionTool() {
       QStringLiteral("browser_set_value"), QStringLiteral("browser_hover"),
       QStringLiteral("browser_drag"),      QStringLiteral("browser_upload"),
       QStringLiteral("browser_scroll"),    QStringLiteral("browser_navigate"),
-      QStringLiteral("browser_back"),      QStringLiteral("browser_forward"),
-      QStringLiteral("browser_reload"),    QStringLiteral("browser_fill_form")};
+      QStringLiteral("browser_new_tab"),   QStringLiteral("browser_back"),
+      QStringLiteral("browser_forward"),   QStringLiteral("browser_reload"),
+      QStringLiteral("browser_fill_form")};
   QSet<QString> offered;
   for (const QJsonValue &tool : browserToolCatalog()) {
     const QJsonObject entry = tool.toObject();
@@ -2450,6 +2452,129 @@ void BrowserContractTests::renderFind_rejectsReDoSVerbsAndBackreferences() {
       QJsonObject{{QStringLiteral("regex"), QStringLiteral("sign\\s+in")}},
       &safe);
   QVERIFY2(ok_err.isEmpty(), qPrintable(ok_err));
+}
+
+void BrowserContractTests::buildCommand_batch5CompoundOptionsAndEnums() {
+  // wait_until on navigate & new_tab.
+  const ExtensionCommand nav = buildExtensionCommand(
+      QStringLiteral("browser_navigate"),
+      QJsonObject{
+          {QStringLiteral("url"), QStringLiteral("https://a.test/")},
+          {QStringLiteral("wait_until"), QStringLiteral("domcontentloaded")}},
+      {});
+  QVERIFY2(nav.ok, qPrintable(nav.error));
+  QCOMPARE(nav.command.value(QStringLiteral("wait_until")).toString(),
+           QStringLiteral("domcontentloaded"));
+  QVERIFY(!buildExtensionCommand(QStringLiteral("browser_navigate"),
+                                 QJsonObject{{QStringLiteral("url"),
+                                              QStringLiteral("https://a/")},
+                                             {QStringLiteral("wait_until"),
+                                              QStringLiteral("networkidle")}},
+                                 {})
+               .ok);
+
+  const ExtensionCommand new_tab = buildExtensionCommand(
+      QStringLiteral("browser_new_tab"),
+      QJsonObject{
+          {QStringLiteral("url"), QStringLiteral("https://a.test/")},
+          {QStringLiteral("wait_until"), QStringLiteral("commit")},
+          {QStringLiteral("snapshot"), true},
+          {QStringLiteral("snapshot_filter"), QStringLiteral("interactive")}},
+      {});
+  QVERIFY2(new_tab.ok, qPrintable(new_tab.error));
+  QCOMPARE(new_tab.command.value(QStringLiteral("wait_until")).toString(),
+           QStringLiteral("commit"));
+  QCOMPARE(new_tab.command.value(QStringLiteral("snapshot")).toBool(), true);
+  // snapshot_filter stays server-side so older extensions never see an unknown
+  // arg.
+  QVERIFY(!new_tab.command.contains(QStringLiteral("snapshot_filter")));
+
+  // browser_type clear.
+  const QJsonObject refs{{QStringLiteral("e1"), boundRef(10, 7)},
+                         {QStringLiteral("e2"), boundRef(20, 7)},
+                         {QStringLiteral("e3"), boundRef(30, 8)}};
+  const ExtensionCommand typed = buildExtensionCommand(
+      QStringLiteral("browser_type"),
+      QJsonObject{{QStringLiteral("ref"), QStringLiteral("e1")},
+                  {QStringLiteral("text"), QStringLiteral("new")},
+                  {QStringLiteral("clear"), true}},
+      refs);
+  QVERIFY2(typed.ok, qPrintable(typed.error));
+  QCOMPARE(typed.command.value(QStringLiteral("clear")).toBool(), true);
+
+  // browser_fill_form submit & submit_ref (same-tab binding enforced).
+  const QJsonArray one_field{
+      QJsonObject{{QStringLiteral("ref"), QStringLiteral("e1")},
+                  {QStringLiteral("value"), QStringLiteral("Ada")}}};
+  const ExtensionCommand form_submit = buildExtensionCommand(
+      QStringLiteral("browser_fill_form"),
+      QJsonObject{{QStringLiteral("fields"), one_field},
+                  {QStringLiteral("submit_ref"), QStringLiteral("e2")}},
+      refs);
+  QVERIFY2(form_submit.ok, qPrintable(form_submit.error));
+  QCOMPARE(
+      form_submit.command.value(QStringLiteral("submit_backendNodeId")).toInt(),
+      20);
+  QCOMPARE(form_submit.command.value(QStringLiteral("tab_id")).toInt(), 7);
+
+  // submit_ref on another tab is refused.
+  const ExtensionCommand cross_tab = buildExtensionCommand(
+      QStringLiteral("browser_fill_form"),
+      QJsonObject{{QStringLiteral("fields"), one_field},
+                  {QStringLiteral("submit_ref"), QStringLiteral("e3")}},
+      refs);
+  QVERIFY(!cross_tab.ok);
+
+  // submit and submit_ref together are refused.
+  QVERIFY(
+      !buildExtensionCommand(
+           QStringLiteral("browser_fill_form"),
+           QJsonObject{{QStringLiteral("fields"), one_field},
+                       {QStringLiteral("submit"), true},
+                       {QStringLiteral("submit_ref"), QStringLiteral("e2")}},
+           refs)
+           .ok);
+
+  // browser_screenshot format & quality.
+  const ExtensionCommand webp = buildExtensionCommand(
+      QStringLiteral("browser_screenshot"),
+      QJsonObject{{QStringLiteral("format"), QStringLiteral("webp")},
+                  {QStringLiteral("quality"), 75}},
+      {});
+  QVERIFY2(webp.ok, qPrintable(webp.error));
+  QCOMPARE(webp.command.value(QStringLiteral("format")).toString(),
+           QStringLiteral("webp"));
+  QCOMPARE(webp.command.value(QStringLiteral("quality")).toInt(), 75);
+
+  QVERIFY(!buildExtensionCommand(
+               QStringLiteral("browser_screenshot"),
+               QJsonObject{
+                   {QStringLiteral("purpose"), QStringLiteral("presentation")},
+                   {QStringLiteral("format"), QStringLiteral("jpeg")}},
+               {})
+               .ok);
+  QVERIFY(!buildExtensionCommand(
+               QStringLiteral("browser_screenshot"),
+               QJsonObject{{QStringLiteral("format"), QStringLiteral("jpeg")},
+                           {QStringLiteral("quality"), 101}},
+               {})
+               .ok);
+
+  // Catalog carries JSON-Schema enums for fixed-choice parameters.
+  int enum_props = 0;
+  for (const QJsonValue &tool : browserToolCatalog()) {
+    const QJsonObject props = tool.toObject()
+                                  .value(QStringLiteral("inputSchema"))
+                                  .toObject()
+                                  .value(QStringLiteral("properties"))
+                                  .toObject();
+    for (auto it = props.begin(); it != props.end(); ++it) {
+      if (it.value().toObject().contains(QStringLiteral("enum"))) {
+        ++enum_props;
+      }
+    }
+  }
+  QVERIFY2(enum_props >= 14, qPrintable(QString::number(enum_props)));
 }
 
 QTEST_MAIN(BrowserContractTests)

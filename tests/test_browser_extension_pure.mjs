@@ -114,7 +114,16 @@ const EXPORTED = [
   "keyDownEvent",
   "raceDeadline",
   "tabIsOnScreen",
+  "tabScreenState",
   "captureScreenshotWithFrames",
+  "UNFOCUSED_CAPTURE_DEADLINE_MS",
+  "SCROLL_EDGE_TIMEOUT_MS",
+  "NEW_WINDOW_FOCUS_SETTLE_MS",
+  "handleType",
+  "navigationWaitUntil",
+  "waitForNavigation",
+  "captureSnapshot",
+  "releaseCdpObjects",
   "FRAME_FORCING_SCREENCAST",
   "handleUploadChunk",
   "assembleUpload",
@@ -3808,4 +3817,312 @@ test("generatedProfileName produces a 6-hex-character CSPRNG suffix", () => {
     seen.add(name);
   }
   assert.ok(seen.size > 1);
+});
+
+test("screenshotRequest validates format and quality and refuses lossy presentation", () => {
+  const def = w.screenshotRequest({});
+  assert.equal(def.format, "png");
+  assert.equal(def.quality, 80);
+
+  const webp = w.screenshotRequest({ format: "webp", quality: 72 });
+  assert.equal(webp.format, "webp");
+  assert.equal(webp.quality, 72);
+
+  const jpeg = w.screenshotRequest({ format: "jpeg", quality: 90 });
+  assert.equal(jpeg.format, "jpeg");
+  assert.equal(jpeg.quality, 90);
+
+  assert.throws(
+    () => w.screenshotRequest({ format: "gif" }),
+    /png.*jpeg.*webp/,
+  );
+  assert.throws(
+    () => w.screenshotRequest({ purpose: "presentation", format: "webp" }),
+    /lossless format "png"/,
+  );
+  assert.throws(
+    () => w.screenshotRequest({ format: "jpeg", quality: 0 }),
+    /between 1 and 100/,
+  );
+  assert.throws(
+    () => w.screenshotRequest({ format: "jpeg", quality: 101 }),
+    /between 1 and 100/,
+  );
+});
+
+test("tabScreenState distinguishes focused vs unfocused on-screen windows", async () => {
+  const unfocused = captureHarness({
+    tab: { active: true, windowId: 7 },
+    window: { state: "normal", focused: false },
+    capture: () => ({ data: "ok" }),
+  });
+  const st = await unfocused.worker.tabScreenState(1);
+  assert.equal(st.onScreen, true);
+  assert.equal(st.focused, false);
+  assert.ok(w.UNFOCUSED_CAPTURE_DEADLINE_MS <= 500);
+  assert.ok(w.SCROLL_EDGE_TIMEOUT_MS <= 200);
+  assert.ok(w.NEW_WINDOW_FOCUS_SETTLE_MS <= 250);
+});
+
+test("handleType with clear selects existing contents and deletes before inserting text", async () => {
+  const cdpCalls = [];
+  const worker = loadWorker({
+    "runtime.getPlatformInfo": async () => ({ os: "win" }),
+    "debugger.sendCommand": async (_target, method, params) => {
+      cdpCalls.push({ method, params });
+      if (method === "Page.getLayoutMetrics") {
+        return { cssVisualViewport: { clientWidth: 1280, clientHeight: 720 } };
+      }
+      if (method === "DOM.getBoxModel") {
+        return { model: { content: [10, 10, 90, 10, 90, 30, 10, 30] } };
+      }
+      if (method === "DOM.resolveNode") {
+        return { object: { objectId: "obj-1" } };
+      }
+      if (method === "Runtime.callFunctionOn") {
+        return { result: { value: true } };
+      }
+      if (method === "Runtime.evaluate") {
+        if ((params.expression || "").includes("devicePixelRatio")) {
+          return {
+            result: {
+              value: {
+                dpr: 1,
+                sx: 0,
+                sy: 0,
+                href: "https://a.test/",
+                iw: 1280,
+                ih: 720,
+                vs: 1,
+                vl: 0,
+                vt: 0,
+              },
+            },
+          };
+        }
+        return { result: { value: true } };
+      }
+      return {};
+    },
+  });
+  const session = worker.makeSession();
+  const tab = worker.makeTabState(1, "opened");
+  tab.attached = true;
+  tab.lastSnapshotEpoch = tab.domEpoch;
+  session.tabs.set(1, tab);
+
+  const res = await worker.handleType(session, 1, {
+    backendNodeId: 11,
+    text: "replacement",
+    clear: true,
+    submit: true,
+  });
+  assert.equal(res.ok, true);
+  assert.equal(res.cleared, true);
+  assert.equal(res.submitted, true);
+  assert.equal(res.typed, "replacement".length);
+  const keys = cdpCalls
+    .filter(
+      (c) =>
+        c.method === "Input.dispatchKeyEvent" &&
+        (c.params.type === "rawKeyDown" || c.params.type === "keyDown"),
+    )
+    .map((c) => c.params.key);
+  assert.deepEqual(keys, ["Backspace", "Enter"]);
+  assert.ok(
+    cdpCalls.some(
+      (c) => c.method === "Input.insertText" && c.params.text === "replacement",
+    ),
+  );
+});
+
+test("handleFillForm supports submit:true after parallel node resolution", async () => {
+  const cdpCalls = [];
+  const worker = loadWorker({
+    "runtime.getPlatformInfo": async () => ({ os: "win" }),
+    "debugger.sendCommand": async (_target, method, params) => {
+      cdpCalls.push({ method, params });
+      if (method === "DOM.resolveNode") {
+        return { object: { objectId: "node-" + params.backendNodeId } };
+      }
+      if (method === "Runtime.callFunctionOn") {
+        return { result: { value: { ok: true, kind: "text" } } };
+      }
+      return {};
+    },
+  });
+  const session = worker.makeSession();
+  const tab = worker.makeTabState(1, "opened");
+  tab.attached = true;
+  tab.lastSnapshotEpoch = tab.domEpoch;
+  session.tabs.set(1, tab);
+
+  const res = await worker.handleFillForm(session, 1, {
+    fields: [
+      { ref: "e1", backendNodeId: 11, value: "Ada" },
+      { ref: "e2", backendNodeId: 12, value: "Lovelace" },
+    ],
+    submit: true,
+  });
+  assert.equal(res.ok, true);
+  assert.equal(res.filled, 2);
+  assert.equal(res.submitted, true);
+  assert.ok(
+    cdpCalls.some(
+      (c) =>
+        c.method === "Input.dispatchKeyEvent" &&
+        (c.params.type === "rawKeyDown" || c.params.type === "keyDown") &&
+        c.params.key === "Enter",
+    ),
+  );
+});
+
+test("waitForNavigation honors domcontentloaded and commit via webNavigation", async () => {
+  assert.equal(w.navigationWaitUntil({}), "load");
+  assert.equal(
+    w.navigationWaitUntil({ wait_until: "domcontentloaded" }),
+    "domcontentloaded",
+  );
+  assert.equal(w.navigationWaitUntil({ wait_until: "commit" }), "commit");
+  assert.throws(
+    () => w.navigationWaitUntil({ wait_until: "networkidle" }),
+    /wait_until must be/,
+  );
+
+  let dclListener = null;
+  const worker = loadWorker({
+    "tabs.get": async () => ({
+      id: 5,
+      status: "loading",
+      url: "https://a.test/",
+    }),
+    "webNavigation.onDOMContentLoaded.addListener": (fn) => {
+      dclListener = fn;
+    },
+    "webNavigation.onDOMContentLoaded.removeListener": () => {
+      dclListener = null;
+    },
+  });
+  const pending = worker.waitForNavigation(
+    5,
+    "https://old.test/",
+    "domcontentloaded",
+  );
+  await new Promise((r) => {
+    setTimeout(r, 10);
+  });
+  assert.equal(typeof dclListener, "function");
+  dclListener({ tabId: 5, frameId: 0 });
+  assert.equal(await pending, true);
+  assert.equal(dclListener, null, "listener cleaned up after firing");
+});
+
+test("captureSnapshot caches unchanged single-document captures and invalidates on mutation", async () => {
+  let fullCaptureCount = 0;
+  let domChangeCount = 3;
+  const worker = loadWorker({
+    "tabs.get": async () => ({
+      id: 1,
+      url: "https://a.test/",
+      title: "Page A",
+    }),
+    "debugger.sendCommand": async (_target, method, params) => {
+      if (method === "DOMSnapshot.captureSnapshot") {
+        fullCaptureCount += 1;
+        return { documents: [{}], strings: [] };
+      }
+      if (method === "Accessibility.getFullAXTree") {
+        return { nodes: [] };
+      }
+      if (method === "Page.getFrameTree") {
+        return { frameTree: { frame: { id: "1", url: "https://a.test/" } } };
+      }
+      if (method === "DOM.getDocument") {
+        return { root: { nodeId: 1 } };
+      }
+      if (method === "DOM.querySelectorAll") {
+        return { nodeIds: [] };
+      }
+      if (method === "Runtime.evaluate") {
+        const expr = params.expression || "";
+        if (expr.includes("ready:document.readyState")) {
+          return {
+            result: {
+              value: {
+                count: domChangeCount,
+                href: "https://a.test/",
+                sx: 0,
+                sy: 0,
+                iw: 1280,
+                ih: 720,
+                vs: 1,
+                ready: "complete",
+              },
+            },
+          };
+        }
+        if (expr.includes("__chrome_control_mcp_changes__")) {
+          return { result: { value: { count: domChangeCount, quietMs: 500 } } };
+        }
+        if (expr.includes("devicePixelRatio")) {
+          return {
+            result: {
+              value: {
+                dpr: 1,
+                sx: 0,
+                sy: 0,
+                href: "https://a.test/",
+                iw: 1280,
+                ih: 720,
+                vs: 1,
+                vl: 0,
+                vt: 0,
+              },
+            },
+          };
+        }
+        return { result: { value: null } };
+      }
+      return {};
+    },
+  });
+  const session = worker.makeSession();
+  const tab = worker.makeTabState(1, "opened");
+  tab.attached = true;
+  session.tabs.set(1, tab);
+
+  await worker.captureSnapshot(session, 1);
+  assert.equal(fullCaptureCount, 1);
+  // Second capture with identical mutation count hits the verified cache.
+  await worker.captureSnapshot(session, 1);
+  assert.equal(fullCaptureCount, 1);
+  // Any DOM mutation invalidates the cache immediately.
+  domChangeCount = 4;
+  await worker.captureSnapshot(session, 1);
+  assert.equal(fullCaptureCount, 2);
+});
+
+test("releaseCdpObjects skips CDP round-trip when no RemoteObjects were created", async () => {
+  const released = [];
+  const worker = loadWorker({
+    "debugger.sendCommand": async (_target, method, params) => {
+      if (method === "Runtime.releaseObjectGroup") {
+        released.push(params.objectGroup);
+      }
+      return {};
+    },
+  });
+  const session = worker.makeSession();
+  const tab = worker.makeTabState(1, "opened");
+  tab.attached = true;
+  session.tabs.set(1, tab);
+  session.actedTabId = 1;
+
+  await worker.releaseCdpObjects(session);
+  assert.equal(released.length, 0);
+
+  tab.dirtyObjectGroup = true;
+  await worker.releaseCdpObjects(session);
+  assert.equal(released.length, 1);
+  assert.equal(tab.dirtyObjectGroup, false);
 });

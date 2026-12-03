@@ -181,16 +181,30 @@ bool pngDimensions(const QByteArray &png, int &width, int &height) {
 }
 
 // The summary line for a screenshot, using the PNG's own IHDR dimensions when
-// they can be read from the already-decoded PNG bytes.
-QString screenshotSummary(const QByteArray &png) {
+// available and naming the image format and tab_id.
+QString screenshotSummary(const QByteArray &bytes, const QString &mime,
+                          qint64 tab_id) {
+  QString format = QStringLiteral("PNG");
+  if (mime == QLatin1String("image/jpeg")) {
+    format = QStringLiteral("JPEG");
+  } else if (mime == QLatin1String("image/webp")) {
+    format = QStringLiteral("WebP");
+  }
   int width = 0;
   int height = 0;
-  if (pngDimensions(png, width, height)) {
-    return QStringLiteral("Captured a %1x%2 PNG screenshot of the active tab.")
-        .arg(width)
-        .arg(height);
+  QString summary =
+      (mime == QLatin1String("image/png") &&
+       pngDimensions(bytes, width, height))
+          ? QStringLiteral("Captured a %1x%2 %3 screenshot of the active tab.")
+                .arg(width)
+                .arg(height)
+                .arg(format)
+          : QStringLiteral("Captured a %1 screenshot of the active tab.")
+                .arg(format);
+  if (tab_id > 0) {
+    summary += QStringLiteral(" tab_id: %1.").arg(tab_id);
   }
-  return QStringLiteral("Captured a PNG screenshot of the active tab.");
+  return summary;
 }
 
 // A full-page capture of a document past Chrome's raster limit holds only its
@@ -632,7 +646,7 @@ qint64 BrowserBridgeSession::fillResult(const QString &sent_cmd,
     return 0;
   }
   if (sent_cmd == QLatin1String("screenshot")) {
-    fillScreenshotResult(payload, sent_args, incoming);
+    fillScreenshotResult(payload, sent_args, replyTabId(frame), incoming);
     return 0;
   }
   if (sent_cmd == QLatin1String("print")) {
@@ -644,15 +658,15 @@ qint64 BrowserBridgeSession::fillResult(const QString &sent_cmd,
   // reply carrying a snapshot nobody asked for is shown as the JSON it is.
   if (sent_args.value(QStringLiteral("snapshot")).toBool() &&
       payload.value(QStringLiteral("snapshot")).isObject()) {
-    return fillActionSnapshotResult(sent_epoch, frame, incoming);
+    return fillActionSnapshotResult(sent_epoch, sent_args, frame, incoming);
   }
   fillGenericResult(frame, incoming);
   return 0;
 }
 
-qint64 BrowserBridgeSession::fillActionSnapshotResult(quint64 sent_epoch,
-                                                      const QJsonObject &frame,
-                                                      Incoming &incoming) {
+qint64 BrowserBridgeSession::fillActionSnapshotResult(
+    quint64 sent_epoch, const QJsonObject &sent_args, const QJsonObject &frame,
+    Incoming &incoming) {
   QJsonObject payload = frame.value(QStringLiteral("payload")).toObject();
   const QJsonObject capture =
       payload.take(QStringLiteral("snapshot")).toObject();
@@ -684,6 +698,27 @@ qint64 BrowserBridgeSession::fillActionSnapshotResult(quint64 sent_epoch,
   bool had_baseline = false;
   const SnapshotView view =
       installSnapshot(capture, tab, &known, &had_baseline);
+  OutlineOptions options;
+  const QString requested_filter =
+      sent_args.value(QStringLiteral("snapshot_filter")).toString();
+  if (requested_filter == QLatin1String("interactive") ||
+      requested_filter == QLatin1String("viewport")) {
+    options.filter = requested_filter;
+  }
+  // Cap action-embedded snapshots at 30,000 chars so clicking on a large page
+  // with snapshot:true never floods context or triggers file diversion.
+  constexpr int kDefaultActionSnapshotChars = 30'000;
+  if (view.outline.size() > kDefaultActionSnapshotChars || options.any()) {
+    options.max_chars = kDefaultActionSnapshotChars;
+  }
+  QString rendered;
+  if (options.any()) {
+    const Outline outline = renderOutline(view, options);
+    rendered = outline.error.isEmpty() ? formatOutline(view, tab, outline)
+                                       : formatSnapshot(view, tab);
+  } else {
+    rendered = formatSnapshot(view, tab);
+  }
   (void)recordSnapshot(tab, view.outline, view.element_count);
   TabRefState &state = trackTab(tab);
   state.last_shown_refs.clear();
@@ -691,7 +726,7 @@ qint64 BrowserBridgeSession::fillActionSnapshotResult(quint64 sent_epoch,
        ++it) {
     state.last_shown_refs.insert(it.key());
   }
-  incoming.text += QLatin1Char('\n') + formatSnapshot(view, tab);
+  incoming.text += QLatin1Char('\n') + rendered;
   return tab;
 }
 
@@ -860,6 +895,12 @@ void BrowserBridgeSession::fillReadResult(const QJsonObject &frame,
     incoming.error = error;
     return;
   }
+  if (!payload.value(QStringLiteral("iframesOmitted")).toBool(false) &&
+      payload.value(QStringLiteral("omittedFrames")).toArray().isEmpty()) {
+    payload.remove(QStringLiteral("iframesOmitted"));
+    payload.remove(QStringLiteral("omittedFrames"));
+    payload.remove(QStringLiteral("omittedFramesTruncated"));
+  }
   QJsonObject paged = frame;
   paged.insert(QStringLiteral("payload"), payload);
   fillGenericResult(paged, incoming);
@@ -1024,6 +1065,7 @@ void BrowserBridgeSession::dropGoneTabs(const QJsonObject &frame) {
 
 void BrowserBridgeSession::fillScreenshotResult(const QJsonObject &payload,
                                                 const QJsonObject &sent_args,
+                                                qint64 tab_id,
                                                 Incoming &incoming) {
   const QString data = payload.value(QStringLiteral("data")).toString();
   if (data.isEmpty()) {
@@ -1061,7 +1103,7 @@ void BrowserBridgeSession::fillScreenshotResult(const QJsonObject &payload,
   incoming.image_base64 = data;
   incoming.image_mime =
       sanitizedImageMime(payload.value(QStringLiteral("mimeType")).toString());
-  incoming.text = screenshotSummary(*decoded);
+  incoming.text = screenshotSummary(*decoded, incoming.image_mime, tab_id);
   // A zoom is a different image from the view whose pixels browser_click_at
   // reads: say which part of that view it shows, and at what magnification.
   const QJsonObject zoom = payload.value(QStringLiteral("zoom")).toObject();

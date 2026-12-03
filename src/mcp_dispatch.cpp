@@ -79,6 +79,18 @@ QJsonObject resultResponse(const QJsonValue &id, const QJsonObject &result) {
                      {QStringLiteral("result"), result}};
 }
 
+bool resolveCoreToolset(const QString &raw) {
+  const QString token = raw.trimmed().toLower();
+  if (token.isEmpty() || token == QLatin1String("full")) {
+    return false;
+  }
+  if (token == QLatin1String("core")) {
+    return true;
+  }
+  // Fail closed on typos to the narrower core toolset.
+  return true;
+}
+
 QJsonObject errorResponse(const QJsonValue &id, int code,
                           const QString &message) {
   return QJsonObject{{QStringLiteral("jsonrpc"), QStringLiteral("2.0")},
@@ -94,41 +106,26 @@ QJsonObject errorResponse(const QJsonValue &id, int code,
 // any MCP client, so it names no client and assumes nothing about one.
 QString serverInstructions() {
   return QStringLiteral(
-      "This server drives the user's real Chrome browser. Open your own tab "
-      "with browser_new_tab and pass its tab_id to every browser call: other "
-      "agents may share this server or the browser, and a call without tab_id "
-      "acts on whichever tab is current. When several agents share this "
-      "server, each should also pass its own short agent name to "
-      "browser_new_tab so its tabs get their own coloured tab group. Look at "
-      "a page the cheapest way that answers the question: browser_find for "
-      "an element you can name (its visible text, or a phrase such as "
-      "\"Send message button\") -- its refs work with every element tool; "
-      "browser_screenshot to see a page's layout (one to two thousand image "
-      "tokens); a whole browser_snapshot only when you need the full "
-      "structure. Every action's reply says what it changed (changes.dom "
-      "\"none\": nothing new to read); pass snapshot: true to get the page "
-      "back in the same call. Element refs from browser_find and "
-      "browser_snapshot are bound to the tab they came from. Tabs "
-      "you work in sit in an \"AI\" tab group and carry a frame in that "
-      "group's colour; a tab held by "
-      "another session is refused. Clicking a file input never opens a "
-      "dialog: the reply says a file chooser opened, then call browser_upload "
-      "with paths (ref optional). You have a clipboard of your own, separate "
-      "from the user's and other agents': copy, cut and paste keys and a "
-      "page's copy buttons in your tabs use it, never the system clipboard. "
-      "To paste prepared text, HTML or an image, put it there with "
-      "browser_clipboard rather than a shell clipboard command, which every "
-      "agent and the user share. When your task is done, call "
-      "browser_release (with your tab_id when other agents share the "
-      "server): tabs you opened are closed, tabs you borrowed are handed "
-      "back, not closed; pass keep_open:true to leave a page open for the "
-      "user. A reply may end with a note that the Chrome extension or this "
-      "server is out of date; tell the user what it says, since only they can "
-      "reload the extension or restart the server. The user may have several "
-      "Chrome profiles connected (browser_tabs names each tab's profile): "
-      "open your tab in the right one with browser_new_tab's profile, such as "
-      "\"work\", or it opens in the profile the user last used; every call "
-      "with your tab_id then goes to that profile.");
+      "Drives the user's real Chrome browser. Open your own tab with "
+      "browser_new_tab and pass its tab_id on every call (omitting tab_id hits "
+      "the shared current tab); pass a short agent name when sharing the "
+      "server so your tabs get their own coloured \"AI\" tab group. Tabs held "
+      "by another session are refused. Use browser_new_tab's profile (e.g. "
+      "\"work\") to target a specific Chrome profile (browser_tabs lists "
+      "profiles); calls with tab_id follow that profile. Inspect cheaply: use "
+      "browser_find to locate elements by text/query, browser_screenshot to "
+      "see layout, and a whole browser_snapshot only when full structure is "
+      "needed. Refs from browser_find/browser_snapshot are bound to the tab. "
+      "Actions return what changed (changes.dom \"none\" means no DOM change); "
+      "pass snapshot:true (plus optional snapshot_filter) to include a settled "
+      "snapshot in the same call. Clicking a file input never opens a dialog; "
+      "call browser_upload with paths (ref optional). Each agent has its own "
+      "isolated clipboard (never the system clipboard): copy/cut/paste keys "
+      "and page buttons use it; stage text, HTML or files with "
+      "browser_clipboard. Call browser_release (with your tab_id) when done: "
+      "opened tabs close (pass keep_open:true to keep them), borrowed tabs are "
+      "handed back, never closed. If a reply notes the extension or server is "
+      "out of date, tell the user what it says.");
 }
 
 QJsonObject initializeResult() {
@@ -172,17 +169,22 @@ QJsonArray fullToolCatalog(const BrowserControl *browser,
       tools.append(tool);
     }
   }
-  if (!policy.read_only_profile) {
+  if (!policy.read_only_profile && !policy.core_toolset) {
     return tools;
   }
-  QJsonArray read_only_tools;
+  QJsonArray filtered;
   for (const QJsonValue tool : tools) {
-    if (mcpToolIsReadOnly(
-            tool.toObject().value(QStringLiteral("name")).toString())) {
-      read_only_tools.append(tool);
+    const QString name =
+        tool.toObject().value(QStringLiteral("name")).toString();
+    if (policy.read_only_profile && !mcpToolIsReadOnly(name)) {
+      continue;
     }
+    if (policy.core_toolset && !mcpToolIsCore(name)) {
+      continue;
+    }
+    filtered.append(tool);
   }
-  return read_only_tools;
+  return filtered;
 }
 
 // Redact the text blocks of a tools/call result in place when the policy asks
@@ -338,6 +340,13 @@ std::optional<QJsonObject> handleToolsCall(const QJsonValue &id,
             "Tool '%1' is not permitted under the read-only security profile")
             .arg(name));
   }
+  if (policy.core_toolset && !mcpToolIsCore(name)) {
+    return errorResponse(
+        id, kInvalidParams,
+        QStringLiteral("Tool '%1' is not enabled in the core toolset "
+                       "(unset CHROME_CONTROL_MCP_TOOLSET for all tools)")
+            .arg(name));
+  }
   // A present-but-non-object `arguments` must be rejected, not coerced to {}:
   // coercion would let a command run with its destructive defaults (e.g.
   // browser_close_tab closing the active tab) off a malformed envelope. Absent
@@ -416,7 +425,37 @@ McpServerPolicy McpServerPolicy::fromEnvironment() {
       env.value(QStringLiteral("CHROME_CONTROL_MCP_SECURITY_PROFILE")));
   policy.redact_sensitive_output = resolveRedactSensitiveOutput(
       env.value(QStringLiteral("CHROME_CONTROL_MCP_REDACT_SENSITIVE_OUTPUT")));
+  policy.core_toolset = resolveCoreToolset(
+      env.value(QStringLiteral("CHROME_CONTROL_MCP_TOOLSET")));
   return policy;
+}
+
+bool mcpToolIsCore(const QString &tool_name) {
+  static const QSet<QString> kCore{
+      QStringLiteral("browser_back"),
+      QStringLiteral("browser_click"),
+      QStringLiteral("browser_click_at"),
+      QStringLiteral("browser_close_tab"),
+      QStringLiteral("browser_dialog"),
+      QStringLiteral("browser_fill_form"),
+      QStringLiteral("browser_find"),
+      QStringLiteral("browser_forward"),
+      QStringLiteral("browser_navigate"),
+      QStringLiteral("browser_new_tab"),
+      QStringLiteral("browser_press_key"),
+      QStringLiteral("browser_read"),
+      QStringLiteral("browser_release"),
+      QStringLiteral("browser_reload"),
+      QStringLiteral("browser_screenshot"),
+      QStringLiteral("browser_scroll"),
+      QStringLiteral("browser_select"),
+      QStringLiteral("browser_select_tab"),
+      QStringLiteral("browser_snapshot"),
+      QStringLiteral("browser_tabs"),
+      QStringLiteral("browser_type"),
+      QStringLiteral("browser_wait_for"),
+  };
+  return kCore.contains(tool_name.trimmed());
 }
 
 bool mcpToolIsReadOnly(const QString &tool_name) {

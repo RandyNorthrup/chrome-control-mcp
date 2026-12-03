@@ -48,15 +48,18 @@ import {
   RECORDING_SCREENCAST,
   SCROLLBAR_FADE_MS,
   SCROLLBAR_POLL_MS,
+  SCROLL_EDGE_TIMEOUT_MS,
   SCROLL_END_TIMEOUT_MS,
   SCROLL_SETTLE_POLLS,
   SCROLL_SETTLE_STEP_MS,
   SCROLL_START_GRACE_MS,
   SETTINGS_BY_PERMISSION,
+  SNAPSHOT_CACHE_TTL_MS,
   SNAPSHOT_QUIET_MS,
   SNAPSHOT_SETTLE_CAP_MS,
   SNAPSHOT_SETTLE_POLL_MS,
   STAGE_FOLD_BYTES,
+  UNFOCUSED_CAPTURE_DEADLINE_MS,
   UPLOAD_TTL_MS,
   VERSION_PATTERN,
 } from "./lib/constants.js";
@@ -448,6 +451,17 @@ function makeTabState(tabId, origin) {
     // construction -- it reads the marker off the REPLY, i.e. after the click already landed -- so
     // the generation is pinned here too and checked BEFORE dispatching.
     lastSnapshotEpoch: null,
+
+    // Cached snapshot result verified by domEpoch, TTL, single-document check, and an in-page
+    // probe confirming zero DOM mutations and identical URL/scroll/viewport.
+    lastCapture: null,
+
+    // True when a command resolved at least one CDP RemoteObject in CDP_OBJECT_GROUP on this tab.
+    dirtyObjectGroup: false,
+
+    // Last drawn control-presence fingerprint (domEpoch|rgb|label|x,y), avoiding redundant
+    // Runtime.evaluate(controlPresenceScript) + chrome.action IPC on back-to-back commands.
+    presenceKey: null,
 
     // Fingerprint of the render the most recent screenshot of this tab captured: {fullPage, dpr,
     // scale, offsetX, offsetY, scrollX, scrollY, href, epoch, ...}. A coordinate the model reads off
@@ -2377,13 +2391,16 @@ async function changeBaseline(session, tabId) {
 async function changesSince(session, tabId, before) {
   const tab = session.tabs.get(tabId);
   if (!tab) {
-    return {}; // the action let the tab go; nothing about it is the agent's to report
+    return { changes: {}, page: null }; // the action let the tab go; nothing about it is the agent's to report
   }
+  const navigated = tab.domEpoch !== before.epoch;
   const [info, page] = await Promise.all([
     tabInfo(tabId).catch(() => null),
-    readPageChanges(tabId, true),
+    // summarizeChanges returns immediately with dom: "new document" when domEpoch moved;
+    // skip the wasted Runtime.evaluate against the outgoing/incoming document.
+    navigated ? Promise.resolve(null) : readPageChanges(tabId, true),
   ]);
-  return summarizeChanges(before, {
+  const changes = summarizeChanges(before, {
     epoch: tab.domEpoch,
     url: info ? info.url : undefined,
     title: info ? info.title : undefined,
@@ -2392,6 +2409,7 @@ async function changesSince(session, tabId, before) {
     lastDialog: tab.lastDialogOpened,
     page,
   });
+  return { changes, page };
 }
 
 // The snapshot an action was asked to return: taken once the page has made no change for
@@ -2399,14 +2417,18 @@ async function changesSince(session, tabId, before) {
 // clock does the waiting -- a page's timers in a tab behind the user's run once a second. The
 // document generation rides along, so the server can tell a snapshot of a page that has since
 // been replaced from one it can bind refs to.
-async function settledSnapshot(session, tabId) {
+async function settledSnapshot(session, tabId, initialPage = null) {
   const tab = tabStateOf(session, tabId);
   const giveUp = Date.now() + SNAPSHOT_SETTLE_CAP_MS;
+  let page = initialPage;
   for (;;) {
-    const page = await readPageChanges(tabId, false);
+    if (!page) {
+      page = await readPageChanges(tabId, false);
+    }
     if (!page || page.quietMs >= SNAPSHOT_QUIET_MS || Date.now() >= giveUp) {
       break;
     }
+    page = null;
     await new Promise((resolve) => {
       setTimeout(resolve, SNAPSHOT_SETTLE_POLL_MS);
     });
@@ -2423,10 +2445,11 @@ async function withChanges(session, tabId, args, run) {
   if (!result || typeof result !== "object" || Array.isArray(result)) {
     return result;
   }
-  result.changes = await changesSince(session, tabId, before);
+  const after = await changesSince(session, tabId, before);
+  result.changes = after.changes;
   if (args && args.snapshot === true && session.tabs.has(tabId)) {
     try {
-      result.snapshot = await settledSnapshot(session, tabId);
+      result.snapshot = await settledSnapshot(session, tabId, after.page);
     } catch (error) {
       result.snapshot_error = String(
         error && error.message ? error.message : error,
@@ -2650,6 +2673,22 @@ async function dispatchCommand(session, cmd, args) {
   const opensClipboard = Boolean(tab) && CLIPBOARD_COMMANDS.has(cmd);
   if (opensClipboard) {
     tab.inputUntil = Infinity;
+  }
+  // Read-only commands that cannot mutate DOM state preserve the verified snapshot cache;
+  // every other tab-scoped command invalidates it immediately.
+  if (
+    tab &&
+    cmd !== "snapshot" &&
+    cmd !== "read" &&
+    cmd !== "console" &&
+    cmd !== "network" &&
+    cmd !== "getValue" &&
+    cmd !== "getAttribute" &&
+    cmd !== "box" &&
+    cmd !== "screenshot" &&
+    cmd !== "waitFor"
+  ) {
+    tab.lastCapture = null;
   }
   try {
     const run =
@@ -3051,7 +3090,7 @@ function holdTab(session, tab, origin, agent) {
   let state = session.tabs.get(tab.id);
   if (state && typeof agent === "string" && agent !== state.agent) {
     state.agent = agent;
-    void refreshControlPresence(tab.id); // its frame takes the new group's colour
+    void refreshControlPresence(tab.id, true); // its frame takes the new group's colour
   }
   if (!state) {
     state = makeTabState(tab.id, origin);
@@ -4792,7 +4831,23 @@ async function tabInfo(tabId) {
 
 // -- CDP attach lifecycle ----------------------------------------------------
 
+function markCdpObjectGroupDirty(tabId) {
+  for (const session of sessions) {
+    const state = session.tabs.get(tabId);
+    if (state) {
+      state.dirtyObjectGroup = true;
+    }
+  }
+}
+
 function sendCdp(tabId, method, params) {
+  if (
+    method !== "Runtime.releaseObjectGroup" &&
+    params &&
+    params.objectGroup === CDP_OBJECT_GROUP
+  ) {
+    markCdpObjectGroupDirty(tabId);
+  }
   return chrome.debugger.sendCommand({ tabId }, method, params || {});
 }
 
@@ -4811,9 +4866,10 @@ const CDP_OBJECT_GROUP = "chrome_control_mcp";
 async function releaseCdpObjects(session) {
   const state =
     session.actedTabId !== null ? session.tabs.get(session.actedTabId) : null;
-  if (!state || !state.attached) {
+  if (!state || !state.attached || !state.dirtyObjectGroup) {
     return;
   }
+  state.dirtyObjectGroup = false;
   await sendCdp(state.id, "Runtime.releaseObjectGroup", {
     objectGroup: CDP_OBJECT_GROUP,
   }).catch((e) => {
@@ -4997,6 +5053,9 @@ function releaseTabState(session, state) {
     }
   }
   state.lastSnapshotEpoch = null; // and its DOM generation no longer names a live document
+  state.lastCapture = null;
+  state.dirtyObjectGroup = false;
+  state.presenceKey = null;
   state.lastShot = null; // and any screenshot coordinates are against a dead render
   state.pendingDialogPolicy = null; // an armed dialog response does not carry across attachments
   state.dialogArmActive = false;
@@ -5148,7 +5207,9 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
   // has finished loading. Documents get the frame as they are created (enableSessionDomains), so
   // this is only for pages that remove it themselves.
   if (method === "Page.loadEventFired") {
-    void refreshControlPresence(source.tabId);
+    tab.lastCapture = null;
+    tab.presenceKey = null;
+    void refreshControlPresence(source.tabId, true);
     return;
   }
   // Network-activity tracking for browser_wait_for network_idle. A request starting records its
@@ -5402,6 +5463,8 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
     !params.frame.parentId;
   if (topFrameNav || method === "Page.navigatedWithinDocument") {
     tab.domEpoch++; // the document/route changed: any prior ref_index is stale
+    tab.lastCapture = null;
+    tab.presenceKey = null;
     tab.pendingDialogPolicy = null;
     if (topFrameNav) {
       // A new document: any in-flight request from the old page is moot -- reset so a request
@@ -5430,7 +5493,7 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
     }
     // An in-document route change keeps the document, but a framework re-rendering the page may
     // have taken the frame with it.
-    void refreshControlPresence(source.tabId);
+    void refreshControlPresence(source.tabId, true);
     return;
   }
   if (method !== "Page.javascriptDialogOpening") {
@@ -5688,6 +5751,20 @@ async function collectFileInputs(tabId, existing, rootNodeId = null) {
   return { nodes: out, truncated };
 }
 
+async function snapshotCacheProbe(tabId) {
+  const res = await sendCdp(tabId, "Runtime.evaluate", {
+    expression:
+      "(function(){var c=window.__chrome_control_mcp_changes__;" +
+      "var r=c?c.read(false):null;" +
+      "return {count:r&&Number.isFinite(r.count)?r.count:null," +
+      "href:location.href,sx:window.scrollX,sy:window.scrollY," +
+      "iw:window.innerWidth,ih:window.innerHeight," +
+      "vs:visualViewport?visualViewport.scale:1,ready:document.readyState};})()",
+    returnByValue: true,
+  }).catch(() => null);
+  return res && res.result && res.result.value ? res.result.value : null;
+}
+
 async function captureSnapshot(session, tabId) {
   const tab = tabStateOf(session, tabId);
   await ensureAttached(session, tabId);
@@ -5698,19 +5775,50 @@ async function captureSnapshot(session, tabId) {
   // The bridge treats a snapshot reply as a NEW baseline rather than a check, so it would adopt
   // that mixed capture as the ref_index of record: the comparison has to happen here.
   const startEpoch = tab.domEpoch;
-  // Wave 1: independent snapshot, AX tree, viewport, tab info, frame tree, and root document node.
-  const [snapshot, axTree, shown, info, frameTree, doc] = await Promise.all([
-    sendCdp(tabId, "DOMSnapshot.captureSnapshot", {
-      // cursor is what tells a styled div apart from scenery; it rides along with the geometry
-      // read rather than costing a call of its own.
-      computedStyles: ["cursor"],
-    }),
-    sendCdp(tabId, "Accessibility.getFullAXTree", {}),
-    viewportState(tabId),
-    tabInfo(tabId),
-    sendCdp(tabId, "Page.getFrameTree", {}).catch(() => null),
-    sendCdp(tabId, "DOM.getDocument", { depth: 0 }),
-  ]);
+  // Fast reuse path for back-to-back read-only snapshot/find calls on an unchanged single-document
+  // page: verify via one 2 ms in-page probe that zero DOM mutations, scrolls, resizes, pinches, or
+  // URL changes occurred since the cached capture.
+  const cached = tab.lastCapture;
+  if (
+    cached &&
+    cached.epoch === startEpoch &&
+    cached.changeCount !== null &&
+    cached.sameProcessDocs <= 1 &&
+    Date.now() - cached.at <= SNAPSHOT_CACHE_TTL_MS
+  ) {
+    const probe = await snapshotCacheProbe(tabId);
+    if (
+      probe &&
+      probe.ready === "complete" &&
+      probe.count === cached.changeCount &&
+      probe.href === cached.href &&
+      probe.sx === cached.scrollX &&
+      probe.sy === cached.scrollY &&
+      Math.round(probe.iw) === cached.width &&
+      Math.round(probe.ih) === cached.height &&
+      probe.vs === cached.scale &&
+      tab.domEpoch === startEpoch
+    ) {
+      tab.lastSnapshotEpoch = tab.domEpoch;
+      return { ...cached.result };
+    }
+  }
+  // Wave 1: independent snapshot, AX tree, viewport, tab info, frame tree, root document node,
+  // and mutation counter (used to validate cache hits on immediate follow-up reads).
+  const [snapshot, axTree, shown, info, frameTree, doc, pageChange] =
+    await Promise.all([
+      sendCdp(tabId, "DOMSnapshot.captureSnapshot", {
+        // cursor is what tells a styled div apart from scenery; it rides along with the geometry
+        // read rather than costing a call of its own.
+        computedStyles: ["cursor"],
+      }),
+      sendCdp(tabId, "Accessibility.getFullAXTree", {}),
+      viewportState(tabId),
+      tabInfo(tabId),
+      sendCdp(tabId, "Page.getFrameTree", {}).catch(() => null),
+      sendCdp(tabId, "DOM.getDocument", { depth: 0 }),
+      readPageChanges(tabId, false),
+    ]);
   const rootNodeId = doc && doc.root && doc.root.nodeId;
   const boundsByBackend = buildBoundsMap(snapshot);
   const wiredByBackend = buildActionableMap(snapshot);
@@ -5746,12 +5854,12 @@ async function captureSnapshot(session, tabId) {
   let iframesOmitted;
   let omittedFrames = [];
   let omittedFramesTruncated = false;
+  const sameProcessDocs = ((snapshot && snapshot.documents) || []).length;
   if (frameTree && frameTree.frameTree) {
     const cut = collectOmittedFrames(snapshot, frameTree.frameTree);
     omittedFrames = cut.frames;
     omittedFramesTruncated = cut.truncated;
     const totalFrames = countFrames(frameTree.frameTree);
-    const sameProcessDocs = ((snapshot && snapshot.documents) || []).length;
     // Flag omission from either signal: the named http(s) frames, or a frame-count excess
     // (covers non-http frames the URL list intentionally skips).
     iframesOmitted = omittedFrames.length > 0 || totalFrames > sameProcessDocs;
@@ -5768,7 +5876,7 @@ async function captureSnapshot(session, tabId) {
   // (DOMSnapshot/getFullAXTree/tabInfo) or the generation check just made leaves the stamp
   // untouched, so requireSnapshotTab keeps failing closed on refs the model never received.
   tab.lastSnapshotEpoch = tab.domEpoch; // refs are valid only against the generation captured
-  return {
+  const result = {
     url: info.url,
     title: info.title,
     nodes,
@@ -5788,6 +5896,23 @@ async function captureSnapshot(session, tabId) {
         }
       : {}),
   };
+  tab.lastCapture =
+    shown.ok && pageChange && Number.isFinite(pageChange.count)
+      ? {
+          epoch: tab.domEpoch,
+          at: Date.now(),
+          changeCount: pageChange.count,
+          sameProcessDocs,
+          href: shown.href,
+          scrollX: shown.scrollX,
+          scrollY: shown.scrollY,
+          width: shown.width,
+          height: shown.height,
+          scale: shown.scale,
+          result,
+        }
+      : null;
+  return { ...result };
 }
 
 // -- read --------------------------------------------------------------------
@@ -5844,15 +5969,17 @@ async function handleRead(session, tabId, args) {
     maxChars,
     PRESENCE_IDS,
   ];
-  const res =
+  const readPromise =
     scope === "ref"
-      ? await sendCdp(tabId, "Runtime.callFunctionOn", {
-          objectId: await resolveNodeObjectId(tabId, args.backendNodeId),
-          functionDeclaration: pageReadFn.toString(),
-          arguments: callArgs.map((value) => ({ value })),
-          returnByValue: true,
-        })
-      : await sendCdp(tabId, "Runtime.evaluate", {
+      ? resolveNodeObjectId(tabId, args.backendNodeId).then((objectId) =>
+          sendCdp(tabId, "Runtime.callFunctionOn", {
+            objectId,
+            functionDeclaration: pageReadFn.toString(),
+            arguments: callArgs.map((value) => ({ value })),
+            returnByValue: true,
+          }),
+        )
+      : sendCdp(tabId, "Runtime.evaluate", {
           expression:
             "(" +
             pageReadFn.toString() +
@@ -5861,6 +5988,12 @@ async function handleRead(session, tabId, args) {
             ")",
           returnByValue: true,
         });
+  // Overlap tabInfo and Page.getFrameTree with the page read so all three complete in 1 wave.
+  const [res, prefetchedInfo, frames] = await Promise.all([
+    readPromise,
+    tabInfo(tabId).catch(() => null),
+    readOmittedFrames(tabId),
+  ]);
   const value = res && res.result ? res.result.value : null;
   // An evaluation that threw (a page can redefine HTMLElement.prototype.innerText, or the read
   // can land while document.body is null) has established nothing about the page. Reporting it as
@@ -5884,13 +6017,15 @@ async function handleRead(session, tabId, args) {
       "Could not read the page content; take a fresh snapshot and try again.",
     );
   }
-  const info = await tabInfo(tabId);
-  const frames = await readOmittedFrames(tabId);
   if (scope === "ref" && tab.domEpoch !== startEpoch) {
     throw new Error(
       "The page navigated while reading the element; take a fresh snapshot and try again.",
     );
   }
+  const info =
+    prefetchedInfo && tab.domEpoch === startEpoch
+      ? prefetchedInfo
+      : await tabInfo(tabId);
   return {
     format,
     content: value.content,
@@ -6052,17 +6187,26 @@ async function withFrames(tabId, fn) {
   }
 }
 
+// Whether this tab is active in a non-minimized window and whether that window is focused.
+// Only a compositing tab answers a plain Page.captureScreenshot; an unfocused window sitting
+// occluded behind an IDE often pauses compositing, so it gets a short deadline before falling
+// back to frame-forcing.
+async function tabScreenState(tabId) {
+  const tab = await chrome.tabs.get(tabId).catch(() => null);
+  if (!tab || !tab.active) {
+    return { onScreen: false, focused: false };
+  }
+  const home = await chrome.windows.get(tab.windowId).catch(() => null);
+  const onScreen = Boolean(home) && home.state !== "minimized";
+  return { onScreen, focused: onScreen && home.focused !== false };
+}
+
 // Is this tab the one Chrome is actually drawing? Only the active tab of a window that is not
 // minimized composites, and only a compositing tab answers a plain capture. Unknowable state
 // (the tab or window is gone from under us) counts as not on screen: the forced path works
 // either way, where the plain one can wait forever.
-async function tabIsOnScreen(tabId) {
-  const tab = await chrome.tabs.get(tabId).catch(() => null);
-  if (!tab || !tab.active) {
-    return false;
-  }
-  const home = await chrome.windows.get(tab.windowId).catch(() => null);
-  return Boolean(home) && home.state !== "minimized";
+export async function tabIsOnScreen(tabId) {
+  return (await tabScreenState(tabId)).onScreen;
 }
 
 // Capture the tab, forcing the frames Chrome needs when it is not drawing the tab itself. An
@@ -6070,10 +6214,14 @@ async function tabIsOnScreen(tabId) {
 // fully covered by another, which stops its frames as surely as a background tab does, and
 // nothing in the extension can see that from here.
 async function captureScreenshotWithFrames(tabId, params) {
-  if (await tabIsOnScreen(tabId)) {
+  const screen = await tabScreenState(tabId);
+  if (screen.onScreen) {
+    const deadline = screen.focused
+      ? ON_SCREEN_CAPTURE_DEADLINE_MS
+      : UNFOCUSED_CAPTURE_DEADLINE_MS;
     const direct = await raceDeadline(
       sendCdp(tabId, "Page.captureScreenshot", params),
-      ON_SCREEN_CAPTURE_DEADLINE_MS,
+      deadline,
     );
     if (!direct.timedOut) {
       return direct.value;
@@ -6105,6 +6253,8 @@ async function handleScreenshot(session, tabId, args) {
   const startEpoch = tab.domEpoch;
   const request = screenshotRequest(args);
   const fullPage = request.fullPage;
+  const presentation = request.purpose === "presentation";
+  const outputMime = "image/" + request.format;
   const includeControlOverlay = Boolean(
     args && args.include_control_overlay === true,
   );
@@ -6120,88 +6270,106 @@ async function handleScreenshot(session, tabId, args) {
       );
     }
   }
-  const params = { format: "png", captureBeyondViewport: fullPage };
-  const metrics = fullPage
-    ? await sendCdp(tabId, "Page.getLayoutMetrics", {}).catch(() => null)
-    : null;
-  const state = await viewportState(tabId);
+  // Run independent pre-capture queries in parallel (layout metrics, viewport state, tab info,
+  // and hiding the control overlay) to eliminate 2-3 serial round-trips before rasterization.
+  const [metrics, state, hidden, prefetchedInfo] = await Promise.all([
+    fullPage
+      ? sendCdp(tabId, "Page.getLayoutMetrics", {}).catch(() => null)
+      : Promise.resolve(null),
+    viewportState(tabId),
+    includeControlOverlay
+      ? Promise.resolve(true)
+      : setPresenceVisible(tabId, false),
+    tabInfo(tabId).catch(() => null),
+  ]);
+  const directLossy =
+    !presentation &&
+    !zoomQuad &&
+    !request.zoomRegion &&
+    !fullPage &&
+    request.format !== "png" &&
+    state.ok &&
+    viewFactor(state) >= 1;
+  const params = {
+    format: directLossy ? request.format : "png",
+    captureBeyondViewport: fullPage,
+    ...(presentation ? {} : { optimizeForSpeed: true }),
+    ...(directLossy ? { quality: request.quality } : {}),
+  };
   const clipped = { applied: false };
-  if (fullPage) {
-    // The document's size in CSS px. cssContentSize is TRUNCATED to whole pixels (Chrome reports
-    // 1876 for a 1876.8px document), which cuts the last device row off a page whose height is
-    // fractional; the device-pixel contentSize over the page's dpr is the exact size (measured
-    // equal to the root element's getBoundingClientRect at 1.25x, 2x at 110%, 1.5x at 67%, and 1x
-    // at 33%). Without the metrics there is no document-sized clip, and the capture would silently
-    // fall back to captureBeyondViewport with no bounds -- a different image than the full page
-    // that was asked for, returned as though it were it.
-    const device = metrics && metrics.contentSize;
-    const zoom =
-      metrics && metrics.cssVisualViewport && metrics.cssVisualViewport.zoom;
-    if (
-      !state.ok ||
-      !device ||
-      !(device.width > 0) ||
-      !(device.height > 0) ||
-      !(zoom > 0)
-    ) {
-      throw new Error(
-        "Cannot capture the full page: the browser did not report the document's layout metrics.",
-      );
-    }
-    // Capturing beyond the viewport relays the page out at its full size and back, and a pinch
-    // does not survive it: Chrome returns the page at 1x with the pinch's vertical offset folded
-    // into the scroll and its horizontal offset gone (measured: 1.7x at (123.6, 82.2) came back
-    // 1x, scrolled 82px further). Nothing puts the pinch's offset back, so on a tab the user has
-    // pinched this would undo their zoom and move their page. A desktop pinch never goes below
-    // 1x; the thousandth is float noise.
-    if (Math.abs(state.scale - 1) > 0.001) {
-      throw new Error(
-        "The page is pinch-zoomed (" +
-          state.scale.toFixed(2) +
-          "x), and a full-page screenshot would reset that zoom and move the page. Take a " +
-          "viewport screenshot (full_page: false) instead.",
-      );
-    }
-    const contentWidth = device.width / state.dpr;
-    const contentHeight = device.height / state.dpr;
-    // Chrome reads the clip in DIPs -- CSS px times the browser zoom -- not CSS px: a clip of the
-    // document's CSS size captured twice the document at 50% zoom and cut it short at 110%. It
-    // also truncates the clip to whole DIPs before scaling it (a 1876.8 clip captured 1876), so
-    // round UP: the image holds the whole document and less than one DIP of the page's background
-    // past its end. The thousandth absorbs the float noise of a dpr like 2.200000047683716, which
-    // would otherwise round an exact size up a whole pixel.
-    const wholeDips = (css) => Math.ceil(css * zoom - 0.001);
-    // Bound the clip so the DEVICE raster (DIPs x the display's scale) stays within Skia's 16384
-    // cap; a plain clamp would let a tall page overflow the surface and fail the capture on any
-    // scaled display (Windows scaling, Retina).
-    const displayScale = state.dpr / zoom;
-    const maxDipEdge = Math.max(1, Math.floor(MAX_SHOT_EDGE_PX / displayScale));
-    params.clip = {
-      x: 0,
-      y: 0,
-      width: Math.min(wholeDips(contentWidth), maxDipEdge),
-      height: Math.min(wholeDips(contentHeight), maxDipEdge),
-      scale: 1,
-    };
-    // A document taller (or wider) than Skia's raster cap is CLIPPED, and the image then shows
-    // the top slice of a long page. Say so: the model otherwise reasons about "the full page"
-    // from a fraction of it. The sizes are the document's and the capture's, in CSS px.
-    clipped.applied =
-      wholeDips(contentWidth) > maxDipEdge ||
-      wholeDips(contentHeight) > maxDipEdge;
-    clipped.content_width = Math.round(contentWidth);
-    clipped.content_height = Math.round(contentHeight);
-    clipped.captured_width = Math.round(params.clip.width / zoom);
-    clipped.captured_height = Math.round(params.clip.height / zoom);
-  }
-  // Model-facing screenshots hide control presence by default so it never obscures page media.
-  // Documentation captures can opt in to the exact frame, badge, and cursor the user sees.
-  let hidden = true;
-  if (!includeControlOverlay) {
-    hidden = await setPresenceVisible(tabId, false);
-  }
   let res;
   try {
+    if (fullPage) {
+      // The document's size in CSS px. cssContentSize is TRUNCATED to whole pixels (Chrome reports
+      // 1876 for a 1876.8px document), which cuts the last device row off a page whose height is
+      // fractional; the device-pixel contentSize over the page's dpr is the exact size (measured
+      // equal to the root element's getBoundingClientRect at 1.25x, 2x at 110%, 1.5x at 67%, and 1x
+      // at 33%). Without the metrics there is no document-sized clip, and the capture would silently
+      // fall back to captureBeyondViewport with no bounds -- a different image than the full page
+      // that was asked for, returned as though it were it.
+      const device = metrics && metrics.contentSize;
+      const zoom =
+        metrics && metrics.cssVisualViewport && metrics.cssVisualViewport.zoom;
+      if (
+        !state.ok ||
+        !device ||
+        !(device.width > 0) ||
+        !(device.height > 0) ||
+        !(zoom > 0)
+      ) {
+        throw new Error(
+          "Cannot capture the full page: the browser did not report the document's layout metrics.",
+        );
+      }
+      // Capturing beyond the viewport relays the page out at its full size and back, and a pinch
+      // does not survive it: Chrome returns the page at 1x with the pinch's vertical offset folded
+      // into the scroll and its horizontal offset gone (measured: 1.7x at (123.6, 82.2) came back
+      // 1x, scrolled 82px further). Nothing puts the pinch's offset back, so on a tab the user has
+      // pinched this would undo their zoom and move their page. A desktop pinch never goes below
+      // 1x; the thousandth is float noise.
+      if (Math.abs(state.scale - 1) > 0.001) {
+        throw new Error(
+          "The page is pinch-zoomed (" +
+            state.scale.toFixed(2) +
+            "x), and a full-page screenshot would reset that zoom and move the page. Take a " +
+            "viewport screenshot (full_page: false) instead.",
+        );
+      }
+      const contentWidth = device.width / state.dpr;
+      const contentHeight = device.height / state.dpr;
+      // Chrome reads the clip in DIPs -- CSS px times the browser zoom -- not CSS px: a clip of the
+      // document's CSS size captured twice the document at 50% zoom and cut it short at 110%. It
+      // also truncates the clip to whole DIPs before scaling it (a 1876.8 clip captured 1876), so
+      // round UP: the image holds the whole document and less than one DIP of the page's background
+      // past its end. The thousandth absorbs the float noise of a dpr like 2.200000047683716, which
+      // would otherwise round an exact size up a whole pixel.
+      const wholeDips = (css) => Math.ceil(css * zoom - 0.001);
+      // Bound the clip so the DEVICE raster (DIPs x the display's scale) stays within Skia's 16384
+      // cap; a plain clamp would let a tall page overflow the surface and fail the capture on any
+      // scaled display (Windows scaling, Retina).
+      const displayScale = state.dpr / zoom;
+      const maxDipEdge = Math.max(
+        1,
+        Math.floor(MAX_SHOT_EDGE_PX / displayScale),
+      );
+      params.clip = {
+        x: 0,
+        y: 0,
+        width: Math.min(wholeDips(contentWidth), maxDipEdge),
+        height: Math.min(wholeDips(contentHeight), maxDipEdge),
+        scale: 1,
+      };
+      // A document taller (or wider) than Skia's raster cap is CLIPPED, and the image then shows
+      // the top slice of a long page. Say so: the model otherwise reasons about "the full page"
+      // from a fraction of it. The sizes are the document's and the capture's, in CSS px.
+      clipped.applied =
+        wholeDips(contentWidth) > maxDipEdge ||
+        wholeDips(contentHeight) > maxDipEdge;
+      clipped.content_width = Math.round(contentWidth);
+      clipped.content_height = Math.round(contentHeight);
+      clipped.captured_width = Math.round(params.clip.width / zoom);
+      clipped.captured_height = Math.round(params.clip.height / zoom);
+    }
     res = await captureScreenshotWithFrames(tabId, params);
   } finally {
     if (!includeControlOverlay) {
@@ -6212,83 +6380,101 @@ async function handleScreenshot(session, tabId, args) {
   if (!captured) {
     throw new Error("Screenshot capture returned no image data.");
   }
-  const capturedSize = pngSize(base64ToBytes(captured.slice(0, 64)));
-  if (!capturedSize) {
-    throw new Error("Screenshot capture returned an image that is not a PNG.");
-  }
   // Shaped for its purpose: a view at one image pixel per CSS pixel within its cap, a zoom at up
   // to the device's pixels, a presentation untouched. factor is the view's image pixels per
   // device pixel, which browser_click_at reads coordinates back through.
   let shaped;
   let factor = 1;
   let zoom = null;
-  const presentation = request.purpose === "presentation";
-  if (zoomQuad || request.zoomRegion) {
-    if (!state.ok) {
-      throw new Error(
-        "Cannot zoom the screenshot: the browser did not report the page's viewport geometry.",
-      );
-    }
-    const k = viewFactor(state);
-    let region = request.zoomRegion;
-    if (zoomQuad) {
-      // The element's box, from visual-viewport CSS px into view-screenshot px.
-      const per = state.dpr * state.scale * k;
-      const xs = [zoomQuad[0], zoomQuad[2], zoomQuad[4], zoomQuad[6]];
-      const ys = [zoomQuad[1], zoomQuad[3], zoomQuad[5], zoomQuad[7]];
-      const left = Math.min(...xs) * per;
-      const top = Math.min(...ys) * per;
-      region = {
-        x: left,
-        y: top,
-        width: Math.max(...xs) * per - left,
-        height: Math.max(...ys) * per - top,
-      };
-    }
-    const crop = zoomCrop(region, k, capturedSize.width, capturedSize.height);
-    if (!crop && zoomQuad) {
-      throw new Error(
-        "The element is off screen; bring it into view (browser_reveal or browser_scroll) " +
-          "and zoom again.",
-      );
-    }
-    if (!crop) {
-      throw new Error(
-        "The zoom region (" +
-          [region.x, region.y, region.width, region.height]
-            .map((n) => Math.round(n))
-            .join(", ") +
-          ") is outside the " +
-          Math.round(capturedSize.width * k) +
-          "x" +
-          Math.round(capturedSize.height * k) +
-          " screenshot.",
-      );
-    }
-    shaped = await reshapePng(
-      captured,
-      crop,
-      presentation ? 1 : zoomFactor(crop),
-    );
-    zoom = {
-      x: Math.round(crop.x * k),
-      y: Math.round(crop.y * k),
-      width: Math.round(crop.width * k),
-      height: Math.round(crop.height * k),
-      pixels_per_screenshot_pixel:
-        Math.round((shaped.width / (crop.width * k)) * 100) / 100,
-    };
-  } else if (presentation) {
+  if (directLossy) {
+    factor = viewFactor(state);
     shaped = {
       data: captured,
-      width: capturedSize.width,
-      height: capturedSize.height,
+      width: Math.round(state.width * state.dpr),
+      height: Math.round(state.height * state.dpr),
     };
   } else {
-    factor = fullPage
-      ? fullPageViewFactor(state.dpr, capturedSize.width, capturedSize.height)
-      : viewFactor(state);
-    shaped = await reshapePng(captured, null, factor);
+    const capturedSize = pngSize(base64ToBytes(captured.slice(0, 64)));
+    if (!capturedSize) {
+      throw new Error(
+        "Screenshot capture returned an image that is not a PNG.",
+      );
+    }
+    if (zoomQuad || request.zoomRegion) {
+      if (!state.ok) {
+        throw new Error(
+          "Cannot zoom the screenshot: the browser did not report the page's viewport geometry.",
+        );
+      }
+      const k = viewFactor(state);
+      let region = request.zoomRegion;
+      if (zoomQuad) {
+        // The element's box, from visual-viewport CSS px into view-screenshot px.
+        const per = state.dpr * state.scale * k;
+        const xs = [zoomQuad[0], zoomQuad[2], zoomQuad[4], zoomQuad[6]];
+        const ys = [zoomQuad[1], zoomQuad[3], zoomQuad[5], zoomQuad[7]];
+        const left = Math.min(...xs) * per;
+        const top = Math.min(...ys) * per;
+        region = {
+          x: left,
+          y: top,
+          width: Math.max(...xs) * per - left,
+          height: Math.max(...ys) * per - top,
+        };
+      }
+      const crop = zoomCrop(region, k, capturedSize.width, capturedSize.height);
+      if (!crop && zoomQuad) {
+        throw new Error(
+          "The element is off screen; bring it into view (browser_reveal or browser_scroll) " +
+            "and zoom again.",
+        );
+      }
+      if (!crop) {
+        throw new Error(
+          "The zoom region (" +
+            [region.x, region.y, region.width, region.height]
+              .map((n) => Math.round(n))
+              .join(", ") +
+            ") is outside the " +
+            Math.round(capturedSize.width * k) +
+            "x" +
+            Math.round(capturedSize.height * k) +
+            " screenshot.",
+        );
+      }
+      shaped = await reshapePng(
+        captured,
+        crop,
+        presentation ? 1 : zoomFactor(crop),
+        outputMime,
+        request.quality / 100,
+      );
+      zoom = {
+        x: Math.round(crop.x * k),
+        y: Math.round(crop.y * k),
+        width: Math.round(crop.width * k),
+        height: Math.round(crop.height * k),
+        pixels_per_screenshot_pixel:
+          Math.round((shaped.width / (crop.width * k)) * 100) / 100,
+      };
+    } else if (presentation) {
+      shaped = {
+        data: captured,
+        width: capturedSize.width,
+        height: capturedSize.height,
+      };
+    } else {
+      factor = fullPage
+        ? fullPageViewFactor(state.dpr, capturedSize.width, capturedSize.height)
+        : viewFactor(state);
+      shaped = await reshapePng(
+        captured,
+        null,
+        factor,
+        outputMime,
+        request.quality / 100,
+      );
+    }
   }
   const data = shaped.data;
   if (data.length > MAX_SHOT_BASE64) {
@@ -6323,14 +6509,17 @@ async function handleScreenshot(session, tabId, args) {
           }
         : null;
   }
-  const info = await tabInfo(tabId);
+  const info =
+    prefetchedInfo && tab.domEpoch === startEpoch
+      ? prefetchedInfo
+      : await tabInfo(tabId);
   // Dimensions are read authoritatively from the PNG header on the bridge side, so they
   // reflect the real device pixels regardless of dpr/clip. What the header cannot show is that a
   // full-page capture was CUT to the raster cap -- the image looks whole -- so the document's own
   // size rides along whenever the clamp bit.
   const payload = {
     data,
-    mimeType: "image/png",
+    mimeType: outputMime,
     url: info.url,
     title: info.title,
     // What the image HOLDS, not what was asked for: a hide that did not take leaves the frame,
@@ -6603,8 +6792,13 @@ function presenceOnNewDocumentScript(tabId) {
   );
 }
 
+function presenceStateKey(tab, x, y, look) {
+  return tab.domEpoch + "|" + look.rgb + "|" + look.label + "|" + x + "," + y;
+}
+
 async function moveAgentCursor(tabId, x, y) {
   const held = holderOf(tabId);
+  const look = presenceLook(tabId);
   if (held) {
     held.tab.cursor = { x, y };
   }
@@ -6617,26 +6811,47 @@ async function moveAgentCursor(tabId, x, y) {
     returnByValue: true,
   }).catch(() => null);
   if (nudged && nudged.result && nudged.result.value === true) {
+    if (held) {
+      held.tab.presenceKey = presenceStateKey(held.tab, x, y, look);
+    }
     return;
   }
   await sendCdp(tabId, "Runtime.evaluate", {
-    expression: controlPresenceScript(x, y, presenceLook(tabId)),
+    expression: controlPresenceScript(x, y, look),
   }).catch(() => {});
+  if (held) {
+    held.tab.presenceKey = presenceStateKey(held.tab, x, y, look);
+  }
 }
 
 // Ensure the control presence (frame + badge + parked cursor) is on the page and mark the tab in
 // the toolbar with an "AI" badge. Called on attach, on every command, and when a page finishes
-// loading; idempotent and cheap.
-async function refreshControlPresence(tabId) {
-  const cursor = cursorOf(tabId);
+// loading; skips redundant CDP + badge IPC when the tab's epoch, colour/label, and cursor match.
+async function refreshControlPresence(tabId, force = false) {
+  const held = holderOf(tabId);
+  const cursor = held ? held.tab.cursor : PARKED_CURSOR;
+  const look = presenceLook(tabId);
+  const key = held
+    ? presenceStateKey(held.tab, cursor.x, cursor.y, look)
+    : null;
+  if (!force && held && key !== null && held.tab.presenceKey === key) {
+    return;
+  }
   await sendCdp(tabId, "Runtime.evaluate", {
-    expression: controlPresenceScript(cursor.x, cursor.y, presenceLook(tabId)),
+    expression: controlPresenceScript(cursor.x, cursor.y, look),
   }).catch(() => {});
   setTabControlBadge(tabId, true);
+  if (held) {
+    held.tab.presenceKey = key;
+  }
 }
 
 // Remove the on-page overlay and clear the toolbar badge when control of the tab ends.
 async function removeControlPresence(tabId) {
+  const held = holderOf(tabId);
+  if (held) {
+    held.tab.presenceKey = null;
+  }
   await sendCdp(tabId, "Runtime.evaluate", {
     expression: REMOVE_PRESENCE_SCRIPT,
   }).catch(() => {});
@@ -6674,6 +6889,12 @@ async function removeControlPresenceWithoutDebugger(tabId) {
 }
 
 async function setPresenceVisible(tabId, visible) {
+  if (!visible) {
+    const held = holderOf(tabId);
+    if (held) {
+      held.tab.presenceKey = null;
+    }
+  }
   const res = await sendCdp(tabId, "Runtime.evaluate", {
     expression: presenceVisibilityScript(visible),
   }).catch(() => null);
@@ -6867,7 +7088,13 @@ async function reachablePoint(tabId, backendNodeId) {
         return { occlusion: occ }; // no hit test could be taken: no other point is proven either
       }
     }
-    if (!onlyRoot || Date.now() >= deadline) {
+    // Overlay scrollbars that transiently cover content and fade out are a macOS behavior;
+    // on Windows/Linux a root hit means non-interactive/occluded right away rather than fading.
+    if (
+      !onlyRoot ||
+      Date.now() >= deadline ||
+      !(await isMacPlatform().catch(() => false))
+    ) {
       return { occlusion: centre, onlyRoot };
     }
     await pageDelay(tabId, SCROLLBAR_POLL_MS);
@@ -7260,11 +7487,57 @@ async function handleType(session, tabId, args) {
         "type into the element that is focused.",
     );
   }
-  await sendCdp(tabId, "Input.insertText", { text });
+  if (args.clear === true) {
+    const objectId = await resolveNodeObjectId(tabId, args.backendNodeId);
+    const selectAllFn = function () {
+      const el = this;
+      if (!el) {
+        return false;
+      }
+      if (typeof el.select === "function") {
+        el.select();
+        return true;
+      }
+      if (typeof el.setSelectionRange === "function" && "value" in el) {
+        try {
+          el.setSelectionRange(0, String(el.value || "").length);
+          return true;
+        } catch (_e) {
+          // Some input types (email/number) disallow setSelectionRange; fall through.
+        }
+      }
+      if (el.isContentEditable) {
+        const range = document.createRange();
+        range.selectNodeContents(el);
+        const sel = window.getSelection();
+        if (sel) {
+          sel.removeAllRanges();
+          sel.addRange(range);
+        }
+        return true;
+      }
+      return false;
+    };
+    const selected = await callOnNode(tabId, objectId, selectAllFn, []);
+    if (selected) {
+      await dispatchKey(tabId, KEY_DEFS.backspace, 0);
+    }
+  }
+  if (text.length > 0) {
+    await sendCdp(tabId, "Input.insertText", { text });
+  }
   if (args.submit === true) {
     await dispatchKey(tabId, KEY_DEFS.enter, 0);
   }
-  return { ok: true, typed: text.length, submitted: args.submit === true };
+  const reply = {
+    ok: true,
+    typed: text.length,
+    submitted: args.submit === true,
+  };
+  if (args.clear === true) {
+    reply.cleared = true;
+  }
+  return reply;
 }
 
 // Select an <option> in a <select> by value, visible label, or index. The matching runs
@@ -7444,23 +7717,26 @@ async function handleFillForm(session, tabId, args) {
   if (fields.length === 0) {
     throw new Error("browser_fill_form needs at least one field.");
   }
+  // Resolve all target DOM nodes concurrently in 1 CDP wave, then apply values strictly in order
+  // so partial-failure diagnostics and side-effect ordering remain deterministic.
+  const resolved = await Promise.allSettled(
+    fields.map((field) => resolveNodeObjectId(tabId, field.backendNodeId)),
+  );
   const filled = [];
   for (let index = 0; index < fields.length; index += 1) {
     const field = fields[index];
     const label =
       "field " + (index + 1) + (field.ref ? " (" + field.ref + ")" : "");
-    let objectId;
-    try {
-      objectId = await resolveNodeObjectId(tabId, field.backendNodeId);
-    } catch (error) {
+    const outcome = resolved[index];
+    if (outcome.status !== "fulfilled") {
       throw new Error(
         label +
           ": the element is gone; take a fresh snapshot." +
           filledSoFar(filled),
-        { cause: error },
+        { cause: outcome.reason },
       );
     }
-    const r = await callOnNode(tabId, objectId, fillFieldFn, [
+    const r = await callOnNode(tabId, outcome.value, fillFieldFn, [
       String(field.value),
     ]);
     if (!r || !r.ok) {
@@ -7474,7 +7750,21 @@ async function handleFillForm(session, tabId, args) {
     }
     filled.push({ ref: field.ref, kind: r.kind });
   }
-  return { ok: true, filled: filled.length, fields: filled };
+  let submitted = false;
+  if (typeof args.submit_backendNodeId === "number") {
+    await withFrames(tabId, () =>
+      handleClick(session, tabId, { backendNodeId: args.submit_backendNodeId }),
+    );
+    submitted = true;
+  } else if (args.submit === true) {
+    await withFrames(tabId, () => dispatchKey(tabId, KEY_DEFS.enter, 0));
+    submitted = true;
+  }
+  const reply = { ok: true, filled: filled.length, fields: filled };
+  if (submitted) {
+    reply.submitted = true;
+  }
+  return reply;
 }
 
 // Control an <audio>/<video> element: play/pause/mute/unmute/seek/volume/rate. Returns the
@@ -7635,13 +7925,15 @@ async function selectorPresent(tabId, selector) {
   return val.matched === true;
 }
 
-// The page's visible text. A read that FAILED is not empty text: with `absent` set, "" satisfies
-// the wait, so swallowing an "execution context was destroyed" would report a spinner as gone
-// having never seen the page. The failure is the answer, and the caller can re-issue the wait.
-async function bodyText(tabId) {
+// Check whether the page's visible text contains `needle` inside the renderer, returning only a
+// boolean over CDP rather than serializing the full document innerText every poll. A failed read
+// throws transientReadError so `absent` never treats an unreadable page as satisfied.
+async function bodyContainsText(tabId, needle) {
   const res = await sendCdp(tabId, "Runtime.evaluate", {
     expression: presenceFreeReadScript(
-      "document.body ? document.body.innerText : ''",
+      "(document.body ? document.body.innerText : '').includes(" +
+        JSON.stringify(needle) +
+        ")",
     ),
     returnByValue: true,
   });
@@ -7649,7 +7941,7 @@ async function bodyText(tabId) {
     !res ||
     res.exceptionDetails ||
     !res.result ||
-    typeof res.result.value !== "string"
+    typeof res.result.value !== "boolean"
   ) {
     throw transientReadError(
       "Could not read the page text; it may be navigating.",
@@ -7657,6 +7949,8 @@ async function bodyText(tabId) {
   }
   return res.result.value;
 }
+
+const WAIT_POLL_BACKOFF_MS = [50, 100, 150, 200];
 
 // Poll until a page condition holds or the timeout elapses. Read-only: it reads text/URL or
 // checks element presence, never mutating the page. Exactly one of text / url_contains /
@@ -7718,7 +8012,7 @@ async function handleWaitFor(session, tabId, args) {
     let hit;
     try {
       if (text) {
-        hit = (await bodyText(tabId)).includes(text);
+        hit = await bodyContainsText(tabId, text);
       } else if (urlSub) {
         hit = (await tabInfo(tabId)).url.includes(urlSub);
       } else {
@@ -7740,6 +8034,7 @@ async function handleWaitFor(session, tabId, args) {
   };
   const started = Date.now();
   let untimed = 0;
+  let pollAttempt = 0;
   for (;;) {
     if (gen !== session.commandGeneration) {
       throw new Error(
@@ -7749,19 +8044,25 @@ async function handleWaitFor(session, tabId, args) {
     if (await holds()) {
       return { ok: true, satisfied: true, waited_ms: Date.now() - started };
     }
-    if (Date.now() - started >= timeout) {
+    const elapsed = Date.now() - started;
+    if (elapsed >= timeout) {
       return {
         ok: true,
         satisfied: false,
         timed_out: true,
-        waited_ms: Date.now() - started,
+        waited_ms: elapsed,
       };
     }
     // A navigation destroys the context this delay is timed in, and the next check runs at once.
     // A page that cannot time anything would turn this into a spin, so only a few in a row are
     // tolerated -- past that the wait fails with the page's own error.
+    const step =
+      WAIT_POLL_BACKOFF_MS[
+        Math.min(pollAttempt, WAIT_POLL_BACKOFF_MS.length - 1)
+      ];
+    pollAttempt += 1;
     try {
-      await pageDelay(tabId, 250);
+      await pageDelay(tabId, Math.min(step, Math.max(10, timeout - elapsed)));
       untimed = 0;
     } catch (error) {
       untimed += 1;
@@ -8902,8 +9203,10 @@ async function handleScroll(session, tabId, args) {
   }
   const before = await scrollOffsets(tabId, point.x, point.y);
   // Read before the wheel: afterwards the room has already been spent and cannot say what the
-  // wheel had to work with.
+  // wheel had to work with. Also tells us upfront whether an edge is already reached so we do not
+  // burn 2,000 ms waiting for a scrollend event that can never fire.
   const context = await scrollContext(tabId, point.x, point.y);
+  const room = scrollRoom(context, deltaY);
   await moveAgentCursor(tabId, point.x, point.y);
   // Armed before the wheel so the listener is in place when the scroll starts: the debugger
   // delivers commands in the order they are sent.
@@ -8915,13 +9218,15 @@ async function handleScroll(session, tabId, args) {
   const started = Date.now();
   const rested = await Promise.race([
     ended,
-    pageDelay(tabId, SCROLL_END_TIMEOUT_MS).then(
+    pageDelay(
+      tabId,
+      room > 0 ? SCROLL_END_TIMEOUT_MS : SCROLL_EDGE_TIMEOUT_MS,
+    ).then(
       () => null,
       () => null,
     ),
   ]);
   // Rested where the page said, or wherever it is now if no end came.
-  const room = scrollRoom(context, deltaY);
   let after = rested || (await scrollOffsets(tabId, point.x, point.y));
   // Matched name by name, as scrollDistance and the in-page watcher are: the chain under the point
   // changes composition as content moves, and an entry appearing or leaving is not movement.
@@ -9156,6 +9461,107 @@ function waitForComplete(tabId, priorUrl) {
   });
 }
 
+function navigationWaitUntil(args) {
+  if (!args || args.wait_until === undefined || args.wait_until === null) {
+    return "load";
+  }
+  const mode = String(args.wait_until).toLowerCase();
+  if (mode !== "load" && mode !== "domcontentloaded" && mode !== "commit") {
+    throw new Error(
+      'wait_until must be "load", "domcontentloaded", or "commit".',
+    );
+  }
+  return mode;
+}
+
+// Wait for a navigation to reach waitUntil ("load", "domcontentloaded", or "commit").
+// "load" uses waitForComplete verbatim; "domcontentloaded" and "commit" listen on
+// chrome.webNavigation (falling back to tabs.onUpdated when unavailable) so slow third-party
+// images/trackers do not stall interactive automation.
+function waitForNavigation(tabId, priorUrl, waitUntil) {
+  if (!waitUntil || waitUntil === "load") {
+    return waitForComplete(tabId, priorUrl);
+  }
+  return new Promise((resolve, reject) => {
+    let done = false;
+    let timer = null;
+    const webNav = chrome.webNavigation;
+    const navEvent =
+      waitUntil === "commit"
+        ? webNav && webNav.onCommitted
+        : webNav && webNav.onDOMContentLoaded;
+    const hasNavEvent = Boolean(
+      navEvent &&
+      typeof navEvent.addListener === "function" &&
+      typeof navEvent.removeListener === "function",
+    );
+    const settle = (fn, value) => {
+      if (done) {
+        return;
+      }
+      done = true;
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      chrome.tabs.onUpdated.removeListener(onUpdated);
+      chrome.tabs.onRemoved.removeListener(onRemoved);
+      if (hasNavEvent) {
+        navEvent.removeListener(onNavEvent);
+      }
+      fn(value);
+    };
+    const finish = (completed) => settle(resolve, completed);
+    const onNavEvent = (details) => {
+      if (details && details.tabId === tabId && details.frameId === 0) {
+        finish(true);
+      }
+    };
+    const onUpdated = (id, info) => {
+      if (id !== tabId) {
+        return;
+      }
+      if (info.status === "complete") {
+        finish(true);
+      } else if (
+        waitUntil === "commit" &&
+        info.url &&
+        info.url !== priorUrl &&
+        info.url !== "about:blank"
+      ) {
+        finish(true);
+      }
+    };
+    const onRemoved = (id) => {
+      if (id === tabId) {
+        settle(reject, new Error("The tab closed while navigating."));
+      }
+    };
+    chrome.tabs.onUpdated.addListener(onUpdated);
+    chrome.tabs.onRemoved.addListener(onRemoved);
+    if (hasNavEvent) {
+      navEvent.addListener(onNavEvent);
+    }
+    timer = setTimeout(() => finish(false), NAV_TIMEOUT_MS);
+    chrome.tabs.get(tabId).then(
+      (tab) => {
+        if (tabSettledAt(tab, priorUrl)) {
+          finish(true);
+        } else if (
+          waitUntil === "commit" &&
+          tab &&
+          tab.url &&
+          tab.url !== priorUrl &&
+          tab.url !== "about:blank"
+        ) {
+          finish(true);
+        }
+      },
+      (e) => settle(reject, e instanceof Error ? e : new Error(String(e))),
+    );
+  });
+}
+
 // Takes the session it is acting for like every other handler, even though it
 // needs nothing from it: dispatchCommand passes it positionally, so a handler
 // that omits it receives the session as its tabId and the tab id as its args.
@@ -9168,6 +9574,7 @@ async function handleNavigate(_session, tabId, args) {
       "navigate takes an http(s) URL; javascript:, data: and file: URLs are refused.",
     );
   }
+  const waitUntil = navigationWaitUntil(args);
   // Read the outgoing document before asking for the new one, so the wait can tell "the new page
   // is already up" from "the old page is still up because the navigation has not started".
   const before = await chrome.tabs.get(tabId);
@@ -9175,7 +9582,7 @@ async function handleNavigate(_session, tabId, args) {
   // load_complete carries whether the page actually finished loading. Without it a hung or very
   // slow navigation is indistinguishable from a completed one, and the model reads a partial
   // page as the final one.
-  const loaded = await waitForComplete(tabId, before.url);
+  const loaded = await waitForNavigation(tabId, before.url, waitUntil);
   const info = await tabInfo(tabId);
   return { ok: true, url: info.url, title: info.title, load_complete: loaded };
 }
@@ -9461,6 +9868,7 @@ async function handleNewTab(session, args) {
   if (args && args.url && !url) {
     throw new Error("newTab url must be http(s).");
   }
+  const waitUntil = navigationWaitUntil(args);
   // Open it in the session's window, in the BACKGROUND, and make it the session's tab. The tab
   // the user is looking at stays in front; the session drives this one over the debugger
   // protocol without it ever being shown. Creating it without a window would put it in whichever
@@ -9487,16 +9895,16 @@ async function handleNewTab(session, args) {
   let loaded = true;
   if (url) {
     // null: a tab created for this navigation has no previous document, so any settled url is
-    // this load having landed. waitForComplete re-reads the tab after attaching its listener,
+    // this load having landed. waitForNavigation re-reads the tab after attaching its listener,
     // which is what makes a load that finished before the wait began report as complete instead
     // of sitting out the navigation timeout and then denying it loaded.
-    loaded = await waitForComplete(tab.id, null);
+    loaded = await waitForNavigation(tab.id, null, waitUntil);
   }
   // The tab is in its agent's group, under its name, before the reply says it is open: grouping
   // can also move it, so its index is read after.
   await groupsSettled();
   const now = await chrome.tabs.get(tab.id);
-  return {
+  const reply = {
     ok: true,
     tab_id: tab.id,
     index: await shownIndex(session, now),
@@ -9504,6 +9912,16 @@ async function handleNewTab(session, args) {
     title: now.title || "",
     load_complete: loaded,
   };
+  if (args && args.snapshot === true && session.tabs.has(tab.id)) {
+    try {
+      reply.snapshot = await settledSnapshot(session, tab.id);
+    } catch (error) {
+      reply.snapshot_error = String(
+        error && error.message ? error.message : error,
+      );
+    }
+  }
+  return reply;
 }
 
 // Close the tab named by tab_id (one this session holds), by index (from the last listing), or the
@@ -10436,20 +10854,60 @@ async function handleCookies(session, args) {
 // outside the browser's download tree. Poll to completion under a bounded timeout.
 async function pollDownload(session, tabId, id, timeoutMs, gen) {
   const deadline = Date.now() + timeoutMs;
+  const onChanged =
+    chrome.downloads &&
+    chrome.downloads.onChanged &&
+    typeof chrome.downloads.onChanged.addListener === "function"
+      ? chrome.downloads.onChanged
+      : null;
+  let wakeup = null;
+  const listener = (delta) => {
+    if (
+      delta &&
+      delta.id === id &&
+      delta.state &&
+      delta.state.current !== "in_progress" &&
+      wakeup
+    ) {
+      const fn = wakeup;
+      wakeup = null;
+      fn();
+    }
+  };
+  if (onChanged) {
+    onChanged.addListener(listener);
+  }
   let item = null;
-  while (Date.now() < deadline) {
-    // The command this poll belongs to is retired the moment a newer frame arrives, the host
-    // cancels, or the session is torn down. Polling on past that keeps working for a reply
-    // nothing is waiting for, and finally posts it into a relay that has already been reset.
-    if (gen !== session.commandGeneration) {
-      throw new Error("The download wait was superseded by a newer command.");
+  try {
+    while (Date.now() < deadline) {
+      // The command this poll belongs to is retired the moment a newer frame arrives, the host
+      // cancels, or the session is torn down. Polling on past that keeps working for a reply
+      // nothing is waiting for, and finally posts it into a relay that has already been reset.
+      if (gen !== session.commandGeneration) {
+        throw new Error("The download wait was superseded by a newer command.");
+      }
+      const found = await chrome.downloads.search({ id });
+      item = found && found[0];
+      if (item && item.state !== "in_progress") {
+        return item;
+      }
+      const step = Math.min(250, Math.max(10, deadline - Date.now()));
+      if (onChanged) {
+        await Promise.race([
+          new Promise((resolve) => {
+            wakeup = resolve;
+          }),
+          pageDelay(tabId, step).catch(() => {}),
+        ]);
+        wakeup = null;
+      } else {
+        await pageDelay(tabId, step);
+      }
     }
-    const found = await chrome.downloads.search({ id });
-    item = found && found[0];
-    if (item && item.state !== "in_progress") {
-      return item;
+  } finally {
+    if (onChanged) {
+      onChanged.removeListener(listener);
     }
-    await pageDelay(tabId, 250);
   }
   return item;
 }
