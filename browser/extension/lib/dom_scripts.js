@@ -1,0 +1,1619 @@
+// Copyright (c) 2026 Randy Northrup. All rights reserved.
+// SPDX-License-Identifier: MIT
+// In-page serialized DOM helpers and script builders for changes, clipboard, forms, scroll, and presence.
+
+import {
+  AGENT_CURSOR_ID,
+  CLIPBOARD_BINDING,
+  CLIPBOARD_PAGE_CALL_MS,
+  CLIPBOARD_STATE_KEY,
+  CONTROL_BADGE_ID,
+  CONTROL_FRAME_ID,
+  DOM_MANY_MIN,
+  DOM_MANY_SHARE,
+  MAX_FOCUS_NAME_CHARS,
+  MODIFIER_BITS,
+  PICKER_ABANDON_MS,
+  PICKER_BINDING,
+  PICKER_STATE_KEY,
+  PRESENCE_IDS,
+  SCROLL_END_PAGE_TIMEOUT_MS,
+} from "./constants.js";
+
+// The page's change counter, installed in every document the tab loads: a MutationObserver that
+// counts nodes added and removed, text changed and attributes changed, and remembers when it last
+// counted. It skips the extension's own frame, badge and cursor, and `style` attributes, which an
+// animation rewrites every frame without the page changing. It also gives each element that takes
+// focus a number, so a reply can tell focus moved without holding a reference to the element.
+// Counts only -- no mutation record is kept. It lives in the page's world, so a page can lie to it;
+// what it costs a lying page is an inaccurate hint about its own changes, nothing more.
+export function domChangesFn() {
+  const KEY = "__chrome_control_mcp_changes__";
+  if (window[KEY]) {
+    return;
+  }
+  const OURS = "__chrome_control_mcp_";
+  const isOurs = (node) => {
+    for (let n = node; n; n = n.parentNode || n.host || null) {
+      if (n.id && String(n.id).startsWith(OURS)) {
+        return true;
+      }
+    }
+    return false;
+  };
+  const state = { count: 0, last: performance.now() };
+  const observer = new MutationObserver((records) => {
+    for (const record of records) {
+      if (record.type === "attributes" && record.attributeName === "style") {
+        continue;
+      }
+      if (isOurs(record.target)) {
+        continue;
+      }
+      let counted = 1;
+      if (record.type === "childList") {
+        counted = 0;
+        for (const node of record.addedNodes) {
+          counted += node.id && String(node.id).startsWith(OURS) ? 0 : 1;
+        }
+        for (const node of record.removedNodes) {
+          counted += node.id && String(node.id).startsWith(OURS) ? 0 : 1;
+        }
+      }
+      if (counted > 0) {
+        state.count += counted;
+        state.last = performance.now();
+      }
+    }
+  });
+  observer.observe(document, {
+    subtree: true,
+    childList: true,
+    attributes: true,
+    characterData: true,
+  });
+  const focusIds = new WeakMap();
+  let nextFocusId = 1;
+  const focused = () => {
+    let el = document.activeElement;
+    while (el && el.shadowRoot && el.shadowRoot.activeElement) {
+      el = el.shadowRoot.activeElement;
+    }
+    return el && el !== document.body && el !== document.documentElement
+      ? el
+      : null;
+  };
+  const roleOf = (el) => {
+    const explicit = el.getAttribute("role");
+    if (explicit) {
+      return explicit.split(/\s+/)[0];
+    }
+    const tag = el.tagName.toLowerCase();
+    const type = String(el.type || "").toLowerCase();
+    if (tag === "a" && el.hasAttribute("href")) {
+      return "link";
+    }
+    if (tag === "button") {
+      return "button";
+    }
+    if (tag === "select") {
+      return el.multiple ? "listbox" : "combobox";
+    }
+    if (tag === "textarea") {
+      return "textbox";
+    }
+    if (tag === "input") {
+      if (type === "checkbox" || type === "radio") {
+        return type;
+      }
+      if (["button", "submit", "reset", "image"].includes(type)) {
+        return "button";
+      }
+      if (type === "range") {
+        return "slider";
+      }
+      return type === "search" ? "searchbox" : "textbox";
+    }
+    if (el.isContentEditable) {
+      return "textbox";
+    }
+    return tag;
+  };
+  const nameOf = (el) => {
+    const byIds = (ids) =>
+      ids
+        .split(/\s+/)
+        .map((id) => document.getElementById(id))
+        .filter(Boolean)
+        .map((n) => n.textContent)
+        .join(" ");
+    const labelled = el.getAttribute("aria-labelledby");
+    const candidates = [
+      el.getAttribute("aria-label"),
+      labelled ? byIds(labelled) : "",
+      el.labels && el.labels.length ? el.labels[0].textContent : "",
+      el.getAttribute("placeholder"),
+      el.getAttribute("title"),
+      el.getAttribute("alt"),
+      ["button", "submit", "reset"].includes(String(el.type || ""))
+        ? el.value
+        : "",
+      el.tagName === "INPUT" ||
+      el.tagName === "TEXTAREA" ||
+      el.tagName === "SELECT"
+        ? ""
+        : el.textContent,
+    ];
+    for (const candidate of candidates) {
+      const text = String(candidate || "")
+        .replace(/\s+/g, " ")
+        .trim();
+      if (text) {
+        return text.slice(0, 80);
+      }
+    }
+    return "";
+  };
+  Object.defineProperty(window, KEY, {
+    value: Object.freeze({
+      read(describe) {
+        const el = focused();
+        let focusId = 0;
+        if (el) {
+          if (!focusIds.has(el)) {
+            focusIds.set(el, nextFocusId++);
+          }
+          focusId = focusIds.get(el);
+        }
+        return {
+          count: state.count,
+          quietMs: Math.round(performance.now() - state.last),
+          elements: describe ? document.getElementsByTagName("*").length : 0,
+          focusId,
+          focus: describe && el ? { role: roleOf(el), name: nameOf(el) } : null,
+        };
+      },
+    }),
+    enumerable: false,
+  });
+}
+
+export const DOM_CHANGES_SCRIPT = "(" + domChangesFn.toString() + ")();";
+
+export function domChangesScript() {
+  return DOM_CHANGES_SCRIPT;
+}
+
+// How much a change of `delta` counted changes is, on a page of `elements` elements.
+export function domChangeLevel(delta, elements) {
+  if (!(delta > 0)) {
+    return "none";
+  }
+  const many = Math.max(DOM_MANY_MIN, (Number(elements) || 0) * DOM_MANY_SHARE);
+  return delta >= many ? "many" : "some";
+}
+
+// The focused element as a reply line says it: its role, and its name in quotes when it has one.
+export function describeFocus(focus) {
+  const role = String(focus.role || "").slice(0, 32) || "element";
+  const name = String(focus.name || "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, MAX_FOCUS_NAME_CHARS);
+  return name ? role + ' "' + name + '"' : role;
+}
+
+// The `changes` an action reports, from what was read before it and after it. Each key is there
+// only when its change happened, except `dom`, which says "none" too -- that is the answer an
+// agent most often needs. A tab whose document was replaced says "new document" and nothing about
+// focus, which belonged to the old one.
+export function summarizeChanges(before, after) {
+  const changes = {};
+  if (
+    after.url !== undefined &&
+    before.url !== undefined &&
+    after.url !== before.url
+  ) {
+    changes.url = after.url;
+  }
+  if (
+    after.title !== undefined &&
+    before.title !== undefined &&
+    after.title !== before.title
+  ) {
+    changes.title = after.title;
+  }
+  if (after.dialogs > before.dialogs) {
+    changes.dialog = after.lastDialog
+      ? {
+          type: after.lastDialog.type,
+          message: after.lastDialog.message,
+          accepted: after.lastDialog.accepted,
+        }
+      : { opened: after.dialogs - before.dialogs };
+  }
+  if (after.errors > before.errors) {
+    changes.console_errors = after.errors - before.errors;
+  }
+  if (after.epoch !== before.epoch) {
+    changes.dom = "new document";
+    return changes;
+  }
+  if (before.page && after.page) {
+    changes.dom = domChangeLevel(
+      after.page.count - before.page.count,
+      after.page.elements,
+    );
+    if (after.page.focus && after.page.focusId !== before.page.focusId) {
+      changes.focus = describeFocus(after.page.focus);
+    }
+  }
+  return changes;
+}
+
+// The stand-in for showOpenFilePicker. Runs in the page; closes over nothing. While disarmed it is
+// the browser's own picker, untouched.
+export const FILE_PICKER_SHIM_SCRIPT =
+  "(function(){var K=" +
+  JSON.stringify(PICKER_STATE_KEY) +
+  ",B=" +
+  JSON.stringify(PICKER_BINDING) +
+  ";if(window[K]||typeof window.showOpenFilePicker!=='function'){return;}" +
+  "var nativePicker=window.showOpenFilePicker;" +
+  "var state={armed:false,pending:null,restore:function(){" +
+  "state.armed=false;" +
+  "if(state.pending){var p=state.pending;state.pending=null;" +
+  "p.reject(new DOMException('The user aborted a request.','AbortError'));}" +
+  "window.showOpenFilePicker=nativePicker;}};" +
+  "Object.defineProperty(window,K,{value:state});" +
+  "window.showOpenFilePicker=function showOpenFilePicker(options){" +
+  "if(!state.armed){return nativePicker.apply(this,arguments);}" +
+  "var multiple=Boolean(options&&options.multiple);" +
+  "return new Promise(function(resolve,reject){" +
+  "if(state.pending){state.pending.reject(new DOMException('The user aborted a request.','AbortError'));}" +
+  "var entry={resolve:resolve,reject:reject,multiple:multiple};state.pending=entry;" +
+  "setTimeout(function(){if(state.pending===entry){state.pending=null;" +
+  "reject(new DOMException('The user aborted a request.','AbortError'));}}," +
+  PICKER_ABANDON_MS +
+  ");try{window[B](JSON.stringify({multiple:multiple}));}catch(e){}});};})();";
+
+export function filePickerShimScript() {
+  return FILE_PICKER_SHIM_SCRIPT;
+}
+
+export const FILE_PICKER_ARM_TRUE =
+  "(function(){var s=window[" +
+  JSON.stringify(PICKER_STATE_KEY) +
+  "];if(s){s.armed=true;}})()";
+
+export const FILE_PICKER_ARM_FALSE =
+  "(function(){var s=window[" +
+  JSON.stringify(PICKER_STATE_KEY) +
+  "];if(s){s.armed=false;}})()";
+
+export const FILE_PICKER_RESTORE_SCRIPT =
+  "(function(){var s=window[" +
+  JSON.stringify(PICKER_STATE_KEY) +
+  "];if(s&&typeof s.restore==='function'){s.restore();}})()";
+
+export function filePickerArmScript(armed) {
+  return armed ? FILE_PICKER_ARM_TRUE : FILE_PICKER_ARM_FALSE;
+}
+
+export function filePickerRestoreScript() {
+  return FILE_PICKER_RESTORE_SCRIPT;
+}
+
+// The clipboard operation a chord performs, or null for any other chord. Copy, cut and paste with
+// Control or Command on every platform -- an agent rarely knows which one the browser runs on, and
+// either is what it means -- plus Insert and Delete's own clipboard chords, and the two ways of
+// asking for a paste without formatting.
+export function clipboardChord(def, modifiers) {
+  const { shift, control, alt, meta } = MODIFIER_BITS;
+  const primary = modifiers === control || modifiers === meta;
+  const primaryShift =
+    modifiers === (control | shift) || modifiers === (meta | shift);
+  switch (def.code) {
+    case "KeyC":
+      return primary ? "copy" : null;
+    case "KeyX":
+      return primary ? "cut" : null;
+    case "KeyV":
+      if (primary) {
+        return "paste";
+      }
+      return primaryShift || modifiers === (meta | shift | alt)
+        ? "pastePlain"
+        : null;
+    case "Insert":
+      if (modifiers === control) {
+        return "copy";
+      }
+      return modifiers === shift ? "paste" : null;
+    case "Delete":
+      return modifiers === shift ? "cut" : null;
+    default:
+      return null;
+  }
+}
+
+// Runs in the page. Where a copy or paste lands: the focused element, followed through open shadow
+// roots and into the frames this document can reach. Focus inside a frame from another site is
+// reported rather than guessed past -- no script here can reach into it.
+export function clipboardTargetFn() {
+  let doc = document;
+  let el = doc.activeElement;
+  for (let guard = 0; guard < 32 && el; guard += 1) {
+    if (el.shadowRoot && el.shadowRoot.activeElement) {
+      el = el.shadowRoot.activeElement;
+      continue;
+    }
+    if (el.tagName === "IFRAME" || el.tagName === "FRAME") {
+      let inner;
+      try {
+        inner = el.contentDocument;
+      } catch (_e) {
+        inner = null;
+      }
+      if (!inner) {
+        return { doc, el, crossFrame: true };
+      }
+      doc = inner;
+      el = inner.activeElement;
+      continue;
+    }
+    break;
+  }
+  return { doc, el: el || doc.body || doc.documentElement, crossFrame: false };
+}
+
+// Runs in the page, and inside the page's stand-in for execCommand. What a real copy (or cut) of
+// @p el in @p doc gives the clipboard. The page is asked first, exactly as a browser asks it: a copy
+// event carrying an empty DataTransfer, fired where the selection is. What the page put there is
+// believed when it cancelled the event -- that is how a page says "copy this instead". Otherwise the
+// selection is taken: the selected part of a text field, or the document's selection as text and
+// markup. A password field gives nothing, as it does to a real copy.
+export function clipboardCaptureFn(doc, el, cut) {
+  const win = doc.defaultView;
+  const isField = (node) =>
+    Boolean(node) &&
+    (node.tagName === "TEXTAREA" ||
+      (node.tagName === "INPUT" &&
+        /^(text|search|url|tel|email|password|number)?$/i.test(
+          node.type || "",
+        )));
+  const selection = win.getSelection();
+  const anchor =
+    selection && selection.rangeCount > 0 ? selection.anchorNode : null;
+  const anchorEl = anchor
+    ? anchor.nodeType === 1
+      ? anchor
+      : anchor.parentElement
+    : null;
+  // The field whose text is selected. Usually the focused one; but the copy button every site
+  // builds -- a scratch textarea, select(), execCommand('copy') -- selects a field it never focuses,
+  // and the document selection then sits at that field, by itself or as a child of its parent.
+  let field = isField(el) ? el : null;
+  if (!field && isField(anchor)) {
+    field = anchor;
+  } else if (!field && anchorEl === anchor && anchor) {
+    const child = anchor.childNodes[selection.anchorOffset];
+    field = isField(child) ? child : null;
+  }
+  const target = field || anchorEl || el || doc.body;
+  const transfer = new win.DataTransfer();
+  const event = new win.ClipboardEvent(cut ? "cut" : "copy", {
+    clipboardData: transfer,
+    bubbles: true,
+    cancelable: true,
+    composed: true,
+  });
+  target.dispatchEvent(event);
+  if (event.defaultPrevented) {
+    return {
+      text: transfer.getData("text/plain"),
+      html: transfer.getData("text/html"),
+      from: "page",
+      editable: false,
+    };
+  }
+  if (field) {
+    if (String(field.type).toLowerCase() === "password") {
+      return { text: "", html: "", from: "selection", password: true };
+    }
+    const start = field.selectionStart;
+    const end = field.selectionEnd;
+    const picked =
+      typeof start === "number" && typeof end === "number" && end > start
+        ? field.value.slice(start, end)
+        : "";
+    return {
+      text: picked,
+      html: "",
+      from: "selection",
+      editable: !field.readOnly && !field.disabled,
+    };
+  }
+  if (!selection || selection.rangeCount === 0 || selection.isCollapsed) {
+    return { text: "", html: "", from: "selection", editable: false };
+  }
+  const box = doc.createElement("div");
+  for (let i = 0; i < selection.rangeCount; i += 1) {
+    box.appendChild(selection.getRangeAt(i).cloneContents());
+  }
+  return {
+    text: selection.toString(),
+    html: box.innerHTML,
+    from: "selection",
+    editable: Boolean(anchorEl && anchorEl.isContentEditable),
+  };
+}
+
+// Runs in the page: the agent's copy or cut, from wherever focus is.
+export function agentCopyFn(findTarget, capture, cut, maxText, maxHtml) {
+  const spot = findTarget();
+  if (spot.crossFrame) {
+    return { crossFrame: true };
+  }
+  const got = capture(spot.doc, spot.el, cut);
+  if (got.text.length > maxText || got.html.length > maxHtml) {
+    return { tooLarge: true };
+  }
+  return got;
+}
+
+// Runs in the page. A real paste of @p clip into whatever has focus: a paste event carrying it --
+// where nearly every editor and every "paste an image anywhere" page reads a paste -- and then,
+// for an editable region whose page did not take the paste event, a beforeinput of type
+// insertFromPaste with the same data, which is where some editors read it instead. Text the page
+// took from neither is inserted by the caller with a trusted Input.insertText. Markup is only ever
+// offered to the page's own handlers, which sanitize it as they would a real paste; nothing here
+// inserts it.
+export function agentPasteFn(findTarget, clip) {
+  const spot = findTarget();
+  if (spot.crossFrame) {
+    return { handled: "none", crossFrame: true, editable: true, field: true };
+  }
+  const { doc, el } = spot;
+  const win = doc.defaultView;
+  const transfer = new win.DataTransfer();
+  if (clip.text) {
+    transfer.setData("text/plain", clip.text);
+  }
+  if (clip.html) {
+    transfer.setData("text/html", clip.html);
+  }
+  for (const file of clip.files) {
+    const binary = win.atob(file.data);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i += 1) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    transfer.items.add(new win.File([bytes], file.name, { type: file.type }));
+  }
+  const target = {
+    tag: String(el.tagName || "")
+      .toLowerCase()
+      .slice(0, 40),
+    id: String(el.id || "").slice(0, 120),
+  };
+  const paste = new win.ClipboardEvent("paste", {
+    clipboardData: transfer,
+    bubbles: true,
+    cancelable: true,
+    composed: true,
+  });
+  el.dispatchEvent(paste);
+  if (paste.defaultPrevented) {
+    return { handled: "page", via: "paste", target };
+  }
+  const field =
+    el.tagName === "TEXTAREA" ||
+    (el.tagName === "INPUT" &&
+      /^(text|search|url|tel|email|password|number)?$/i.test(el.type || ""));
+  if (field) {
+    return {
+      handled: "none",
+      editable: !el.readOnly && !el.disabled,
+      field: true,
+      target,
+    };
+  }
+  if (!el.isContentEditable) {
+    return { handled: "none", editable: false, target };
+  }
+  const before = new win.InputEvent("beforeinput", {
+    inputType: "insertFromPaste",
+    dataTransfer: transfer,
+    bubbles: true,
+    cancelable: true,
+    composed: true,
+  });
+  el.dispatchEvent(before);
+  if (before.defaultPrevented) {
+    return { handled: "page", via: "beforeinput", target };
+  }
+  return { handled: "none", editable: true, field: false, target };
+}
+
+// Runs in the page, in every document of a held tab and in each frame of it the page can reach.
+// The page's clipboard API, answered by this worker through the binding -- so a page's copy or
+// paste button in an agent's tab uses that agent's clipboard and never the system's. Installed on
+// the prototypes, so Clipboard.prototype.writeText.call(...) cannot step around it. Its restore()
+// puts the browser's own functions back when the tab is handed back, and arm() reinstates these
+// when it is held again.
+export function clipboardStandInFn(KEY, BINDING, capture, CALL_MS) {
+  const build = (win) => {
+    // Capture intrinsics at install time so page scripts cannot tamper with
+    // Promise/Map/JSON/atob/ClipboardItem/setTimeout after installation.
+    const WinPromise = win.Promise;
+    const WinFileReader = win.FileReader;
+    const WinMap = win.Map;
+    const WinDOMException = win.DOMException;
+    const WinUint8Array = win.Uint8Array;
+    const WinBlob = win.Blob;
+    const WinClipboardItem = win.ClipboardItem;
+    const winAtob = win.atob.bind(win);
+    const winSetTimeout = win.setTimeout.bind(win);
+    const winClearTimeout = win.clearTimeout.bind(win);
+    const jsonStringify = win.JSON.stringify;
+    const defineProperty = win.Object.defineProperty;
+    const objectAssign = win.Object.assign;
+    const objectKeys = win.Object.keys;
+    const objectFreeze = win.Object.freeze;
+    const arrayFrom = win.Array.from;
+    const clipProto = win.Clipboard && win.Clipboard.prototype;
+    const docProto = win.Document && win.Document.prototype;
+    const originals = {};
+    const owners = {};
+    for (const name of ["writeText", "write", "readText", "read"]) {
+      if (clipProto && typeof clipProto[name] === "function") {
+        originals[name] = clipProto[name];
+        owners[name] = clipProto;
+      }
+    }
+    if (docProto && typeof docProto.execCommand === "function") {
+      originals.execCommand = docProto.execCommand;
+      owners.execCommand = docProto;
+    }
+    const pending = new WinMap();
+    let seq = 0;
+    const refusal = () =>
+      new WinDOMException(
+        "Clipboard access is not allowed here.",
+        "NotAllowedError",
+      );
+    const ask = (payload) =>
+      new WinPromise((resolve, reject) => {
+        seq += 1;
+        const id = seq;
+        const timer = winSetTimeout(() => {
+          if (pending.delete(id)) {
+            reject(refusal());
+          }
+        }, CALL_MS);
+        pending.set(id, { resolve, reject, timer });
+        try {
+          win[BINDING](jsonStringify(objectAssign({ id }, payload)));
+        } catch (_e) {
+          pending.delete(id);
+          winClearTimeout(timer);
+          reject(refusal());
+        }
+      });
+    const toBase64 = (blob) =>
+      new WinPromise((resolve, reject) => {
+        const reader = new WinFileReader();
+        reader.onload = () =>
+          resolve(String(reader.result).replace(/^data:[^,]*,/, ""));
+        reader.onerror = () => reject(reader.error);
+        reader.readAsDataURL(blob);
+      });
+    const fromBase64 = (data) => {
+      const binary = winAtob(data);
+      const bytes = new WinUint8Array(binary.length);
+      for (let i = 0; i < binary.length; i += 1) {
+        bytes[i] = binary.charCodeAt(i);
+      }
+      return bytes;
+    };
+    const replacements = {
+      writeText(text) {
+        return ask({ op: "write", text: String(text) }).then(() => undefined);
+      },
+      write(items) {
+        const payload = { op: "write", text: "", html: "", files: [] };
+        const reads = [];
+        for (const item of arrayFrom(items || [])) {
+          for (const type of arrayFrom(item.types || [])) {
+            reads.push(
+              item.getType(type).then((blob) => {
+                if (type === "text/plain") {
+                  return blob.text().then((value) => {
+                    payload.text = value;
+                  });
+                }
+                if (type === "text/html") {
+                  return blob.text().then((value) => {
+                    payload.html = value;
+                  });
+                }
+                return toBase64(blob).then((data) => {
+                  payload.files.push({
+                    type,
+                    name: "clipboard." + (type.split("/")[1] || "bin"),
+                    data,
+                  });
+                });
+              }),
+            );
+          }
+        }
+        return WinPromise.all(reads)
+          .then(() => ask(payload))
+          .then(() => undefined);
+      },
+      readText() {
+        return ask({ op: "read" }).then((clip) => (clip && clip.text) || "");
+      },
+      read() {
+        return ask({ op: "read" }).then((clip) => {
+          const items = [];
+          const parts = {};
+          if (clip && clip.text) {
+            parts["text/plain"] = new WinBlob([clip.text], {
+              type: "text/plain",
+            });
+          }
+          if (clip && clip.html) {
+            parts["text/html"] = new WinBlob([clip.html], {
+              type: "text/html",
+            });
+          }
+          if (objectKeys(parts).length > 0) {
+            try {
+              items.push(new WinClipboardItem(parts));
+            } catch (_e) {
+              // Ignore unsupported ClipboardItem representation.
+            }
+          }
+          for (const file of (clip && clip.files) || []) {
+            try {
+              items.push(
+                new WinClipboardItem({
+                  [file.type]: new WinBlob([fromBase64(file.data)], {
+                    type: file.type,
+                  }),
+                }),
+              );
+            } catch (_e) {
+              // Skip MIME types ClipboardItem rejects instead of failing the whole read.
+            }
+          }
+          return items;
+        });
+      },
+      execCommand(command, ...rest) {
+        const name = String(command).toLowerCase();
+        if (name !== "copy" && name !== "cut") {
+          return originals.execCommand.call(this, command, ...rest);
+        }
+        // Synchronous, as the browser's own is: the page's copy handlers run now, and what they or
+        // the selection give is sent on. Whether the agent's clipboard takes it is decided by the
+        // worker, which refuses it outside the agent's own commands.
+        const doc = this;
+        let el = doc.activeElement;
+        while (el && el.shadowRoot && el.shadowRoot.activeElement) {
+          el = el.shadowRoot.activeElement;
+        }
+        const got = capture(doc, el || doc.body, name === "cut");
+        if (!got.text && !got.html) {
+          return false;
+        }
+        if (name === "cut" && got.editable && got.from === "selection") {
+          originals.execCommand.call(doc, "delete");
+        }
+        ask({ op: "write", text: got.text, html: got.html }).catch(() => {});
+        return true;
+      },
+    };
+    const apply = (on) => {
+      for (const name of objectKeys(originals)) {
+        defineProperty(owners[name], name, {
+          value: on ? replacements[name] : originals[name],
+          writable: true,
+          enumerable: true,
+          configurable: true,
+        });
+      }
+    };
+    const state = objectFreeze({
+      settle(id, ok, value) {
+        const entry = pending.get(id);
+        if (!entry) {
+          return;
+        }
+        pending.delete(id);
+        winClearTimeout(entry.timer);
+        if (ok) {
+          entry.resolve(value);
+        } else {
+          entry.reject(refusal());
+        }
+      },
+      restore() {
+        apply(false);
+        for (const entry of pending.values()) {
+          winClearTimeout(entry.timer);
+          entry.reject(refusal());
+        }
+        pending.clear();
+      },
+      arm() {
+        apply(true);
+      },
+    });
+    defineProperty(win, KEY, { value: state });
+    apply(true);
+  };
+  const install = (win) => {
+    try {
+      if (win[KEY]) {
+        win[KEY].arm();
+      } else {
+        build(win);
+      }
+    } catch (_e) {
+      // A frame from another site, or one being torn down: nothing here can reach it.
+    }
+    try {
+      for (let i = 0; i < win.frames.length; i += 1) {
+        install(win.frames[i]);
+      }
+    } catch (_e) {
+      // The frame list of a window going away.
+    }
+  };
+  install(window);
+}
+
+export const CLIPBOARD_STAND_IN_SCRIPT =
+  "(" +
+  clipboardStandInFn.toString() +
+  ")(" +
+  JSON.stringify(CLIPBOARD_STATE_KEY) +
+  "," +
+  JSON.stringify(CLIPBOARD_BINDING) +
+  "," +
+  clipboardCaptureFn.toString() +
+  "," +
+  CLIPBOARD_PAGE_CALL_MS +
+  ")";
+
+export function clipboardStandInScript() {
+  return CLIPBOARD_STAND_IN_SCRIPT;
+}
+
+// Runs in the page: the browser's own clipboard functions back, in this document and in every
+// frame of it the page can reach.
+export function clipboardRestoreFn(KEY) {
+  const restore = (win) => {
+    try {
+      if (win[KEY]) {
+        win[KEY].restore();
+      }
+    } catch (_e) {
+      // A frame from another site never had the stand-in.
+    }
+    try {
+      for (let i = 0; i < win.frames.length; i += 1) {
+        restore(win.frames[i]);
+      }
+    } catch (_e) {
+      // The frame list of a window going away.
+    }
+  };
+  restore(window);
+}
+
+// Runs in the page, as a fixed function: the selector and the window are arguments, never source.
+// Takes the scope's text (or html), returns the window asked for and the whole text's length -- so
+// a long page crosses the debugger a page at a time rather than whole. The control overlay is
+// lifted out around the read, as every read here does, so its labels never read as page text.
+// `this` is the element for a read by ref.
+export function pageReadFn(
+  format,
+  scope,
+  selector,
+  offset,
+  maxChars,
+  presenceIds,
+) {
+  const lifted = [];
+  for (const id of presenceIds) {
+    const node = document.getElementById(id);
+    if (node && node.parentNode) {
+      lifted.push([node, node.parentNode, node.nextSibling]);
+      node.parentNode.removeChild(node);
+    }
+  }
+  try {
+    let element = null;
+    if (scope === "ref") {
+      element = this;
+    } else if (scope === "selector") {
+      element = document.querySelector(selector);
+      if (!element) {
+        return { missing: true };
+      }
+    } else if (scope === "main") {
+      let longest = -1;
+      for (const candidate of document.querySelectorAll(
+        "main, [role=main], article",
+      )) {
+        const length = (candidate.innerText || "").length;
+        if (length > longest) {
+          element = candidate;
+          longest = length;
+        }
+      }
+    }
+    const root = document.body || document.documentElement;
+    let text = "";
+    if (format === "html") {
+      const source = element || document.documentElement;
+      text = source ? source.outerHTML : "";
+    } else {
+      const source = element || root;
+      text = source ? source.innerText || "" : "";
+    }
+    return {
+      total: text.length,
+      content: text.slice(offset, offset + maxChars),
+    };
+  } finally {
+    for (let i = lifted.length - 1; i >= 0; i--) {
+      const [node, parent, next] = lifted[i];
+      parent.insertBefore(
+        node,
+        next && next.parentNode === parent ? next : null,
+      );
+    }
+  }
+}
+
+// Whether the element's whole box is visible as the page stands, so bringing it into view would
+// move nothing: inside the viewport, and inside every scrolling container around it. Only in the
+// top document (an element in a frame is in view only if the frame is, which this cannot see) and
+// on a page that is not pinch-zoomed (where the layout viewport the box is measured in and the
+// visual viewport the user sees differ). Anything else says no, and the element is scrolled and
+// settled as before.
+export function whollyInViewFn() {
+  if (window !== window.top) {
+    return false;
+  }
+  const v = window.visualViewport;
+  if (v && (v.scale !== 1 || v.offsetLeft !== 0 || v.offsetTop !== 0)) {
+    return false;
+  }
+  const r = this.getBoundingClientRect();
+  const width = document.documentElement.clientWidth || window.innerWidth;
+  const height = document.documentElement.clientHeight || window.innerHeight;
+  const inside = (outer) =>
+    r.left >= outer.left &&
+    r.top >= outer.top &&
+    r.right <= outer.right &&
+    r.bottom <= outer.bottom;
+  if (
+    !(r.width > 0 && r.height > 0) ||
+    !inside({ left: 0, top: 0, right: width, bottom: height })
+  ) {
+    return false;
+  }
+  // Every container that clips: a scroller whose own box would hide part of the element is the
+  // case scrollIntoViewIfNeeded exists for. Across shadow roots to their hosts.
+  let node = this;
+  for (let guard = 0; guard < 256; guard += 1) {
+    const root = node.getRootNode ? node.getRootNode() : null;
+    node = node.parentElement || (root && root.host) || null;
+    if (!node || node === document.documentElement || node === document.body) {
+      return true;
+    }
+    const style = getComputedStyle(node);
+    if (style.overflowX !== "visible" || style.overflowY !== "visible") {
+      if (!inside(node.getBoundingClientRect())) {
+        return false;
+      }
+    }
+  }
+  return false;
+}
+
+// Move a cursor that is ALREADY there, and say so if it is not.
+//
+// controlPresenceScript rebuilds the whole overlay: three getElementById lookups, a stylesheet
+// check, two cssText assignments and an innerHTML that reparses an SVG. That is the right thing
+// once. A drag calls this on every step -- up to 60 of them -- and each one shipped ~2 KB of
+// script to be parsed and re-executed against the page for the sake of two numbers. On a loaded
+// runner a drag has come within the bridge's 30 s reply budget and failed the whole suite with
+// "browser did not reply"; this is the per-step cost that was in it.
+//
+// Only x and y are interpolated, and both are coerced to finite integers, exactly as the full
+// script does -- nothing page- or model-controlled is ever injected as code.
+export function cursorNudgeScript(x, y) {
+  // The same tip offset the full build uses; the two MUST agree or the cursor jumps by a couple
+  // of pixels depending on which path drew it.
+  const px = (Number.isFinite(x) ? Math.round(x) : 0) - 2;
+  const py = (Number.isFinite(y) ? Math.round(y) : 0) - 1;
+  return (
+    "(function(){var c=document.getElementById('" +
+    AGENT_CURSOR_ID +
+    "');if(!c){return false;}var v=window.visualViewport||{offsetLeft:0,offsetTop:0};" +
+    "c.style.transform='translate('+(" +
+    px +
+    "+v.offsetLeft)+'px,'+(" +
+    py +
+    "+v.offsetTop)+'px)';return true;})()"
+  );
+}
+
+// Toggle the presence overlay's visibility without removing it (used to hide it for the duration
+// of a screenshot capture so it never appears in the image / over page media).
+export function presenceVisibilityScript(visible) {
+  const disp = visible ? "" : "none";
+  return (
+    "(function(){['" +
+    CONTROL_FRAME_ID +
+    "','" +
+    CONTROL_BADGE_ID +
+    "','" +
+    AGENT_CURSOR_ID +
+    "'].forEach(function(id){var e=document.getElementById(id);if(e){e.style.display='" +
+    disp +
+    "';}});})();"
+  );
+}
+
+// The script that takes the presence off a page, whichever way it gets there.
+export const REMOVE_PRESENCE_SCRIPT =
+  "(function(){['" +
+  PRESENCE_IDS.join("','") +
+  "'].forEach(function(id){var e=document.getElementById(id);if(e){e.remove();}});})();";
+
+// Wrap a page-content read so the presence overlay is not part of the answer. innerText is
+// RENDERED text and outerHTML is the live tree, so an overlay left in place makes the badge's
+// literal "AI CONTROL" and the frame/cursor markup part of what the model is told the PAGE
+// contains -- and browser_wait_for {text:"AI CONTROL"} is then satisfied by our own furniture on
+// any attached tab. The nodes are detached and restored INSIDE one evaluate: the whole sequence is
+// a single task, so no frame is ever painted without the presence and control is never visually
+// unmarked -- and the restore rides in a finally, so a read that throws still puts it back.
+// `readExpr` is a constant from this file; nothing page- or model-controlled is interpolated here.
+// The restore runs BACKWARDS: the overlay nodes are siblings, so the node one of them was recorded
+// in front of is usually the next overlay node, which is still detached while the list is walked
+// forwards -- and insertBefore throws when its reference is not a child of the parent. Reverse
+// order puts each node back only after the sibling it names is already home, and a reference that
+// moved anyway is dropped so the node lands under its own parent instead of failing the read (it
+// is position:fixed furniture; where it sits among its siblings is not a fact about the page).
+export function presenceFreeReadScript(readExpr) {
+  return (
+    "(function(){var slots=[];['" +
+    PRESENCE_IDS.join("','") +
+    "'].forEach(function(id){" +
+    "var e=document.getElementById(id);" +
+    "if(e&&e.parentNode){slots.push([e,e.parentNode,e.nextSibling]);e.parentNode.removeChild(e);}" +
+    "});try{return " +
+    readExpr +
+    ";}" +
+    "finally{for(var i=slots.length-1;i>=0;i--){var s=slots[i];" +
+    "s[1].insertBefore(s[0],s[2]&&s[2].parentNode===s[1]?s[2]:null);}}})()"
+  );
+}
+
+// One CONSTANT function body covers single (value/label/index) and multi (values) selection;
+// all match criteria arrive as CDP argument VALUES, never interpolated into code. It runs in the
+// PAGE, serialized by source, so it closes over nothing here -- everything it needs is a
+// parameter. Kept at module scope for that reason: nesting it would imply a closure it cannot have.
+export const selectOptionFn = function (mode, value, label, index, values) {
+  // Option text as a human reads it. A page that writes &nbsp; between words -- which plenty do
+  // for alignment -- puts U+00A0 in option.text, while the snapshot the caller copied the label
+  // out of shows an ordinary space. Comparing those with === means "Los Angeles" never matches
+  // the option literally called "Los Angeles". Collapse whitespace on BOTH sides, so a label
+  // read off the snapshot selects the option it names.
+  const sameLabel = (a, b) => {
+    if (typeof a !== "string" || typeof b !== "string") {
+      return false;
+    }
+    const flat = (t) => t.replace(/\s+/g, " ").trim();
+    return flat(a) === flat(b);
+  };
+  const el = this;
+  if (!el || el.tagName !== "SELECT") {
+    return { ok: false, error: "the ref is not a <select> element" };
+  }
+  if (mode === "values") {
+    if (!el.multiple) {
+      return {
+        ok: false,
+        error: "the <select> is not a multiple-select; use value/label/index",
+      };
+    }
+    // A keyed object literal inherits Object.prototype, so want["toString"] / want["constructor"]
+    // / want["valueOf"] read back truthy for options that were never requested -- and option
+    // values and labels are page-controlled data, so a page could have any of them selected by
+    // any call. Match against the requested list itself: only what was asked for can hit.
+    const want = [];
+    const hit = [];
+    let k;
+    for (k = 0; k < values.length; k++) {
+      want[k] = String(values[k]);
+      hit[k] = false;
+    }
+    // Resolve every requested value BEFORE touching the control: a value naming an option this
+    // <select> does not have was not honored, and half-applying the request would leave a
+    // selection the caller never asked for while reporting a clean success.
+    const take = [];
+    let j;
+    for (j = 0; j < el.options.length; j++) {
+      const o = el.options[j];
+      let at = -1;
+      for (let w = 0; w < want.length; w++) {
+        if (want[w] === o.value || sameLabel(want[w], o.text)) {
+          at = w;
+          break;
+        }
+      }
+      if (at >= 0) {
+        hit[at] = true;
+      }
+      take[j] = at >= 0;
+    }
+    let missing = "";
+    for (k = 0; k < want.length; k++) {
+      if (!hit[k]) {
+        missing = missing ? missing + ", " + want[k] : want[k];
+      }
+    }
+    if (missing) {
+      return { ok: false, error: "no option matched: " + missing };
+    }
+    const picked = [];
+    for (j = 0; j < el.options.length; j++) {
+      el.options[j].selected = take[j];
+      if (take[j]) {
+        picked.push({ value: el.options[j].value, label: el.options[j].text });
+      }
+    }
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+    el.dispatchEvent(new Event("change", { bubbles: true }));
+    return { ok: true, multiple: true, selected: picked };
+  }
+  let chosen = -1;
+  for (let i = 0; i < el.options.length; i++) {
+    const opt = el.options[i];
+    if (mode === "value" && opt.value === value) {
+      chosen = i;
+      break;
+    }
+    if (
+      mode === "label" &&
+      (sameLabel(opt.label, label) || sameLabel(opt.text, label))
+    ) {
+      chosen = i;
+      break;
+    }
+    if (mode === "index" && i === index) {
+      chosen = i;
+      break;
+    }
+  }
+  if (chosen < 0) {
+    return { ok: false, error: "no option matched" };
+  }
+  el.selectedIndex = chosen;
+  el.dispatchEvent(new Event("input", { bubbles: true }));
+  el.dispatchEvent(new Event("change", { bubbles: true }));
+  return {
+    ok: true,
+    selectedIndex: chosen,
+    value: el.value,
+    label: el.options[chosen].text,
+  };
+};
+
+// The CDP argument values for selectOptionFn: the match mode plus one slot per criterion.
+// Exactly one criterion, as the tool documents. Picking one by precedence would silently
+// resolve a contradictory call (value:"a" with index:3) to whichever branch happens to win, and
+// act on an option the caller did not unambiguously name.
+// One row per criterion: present() tests whether the caller named it, row() is the CDP
+// argument tuple when it is the chosen one. Table-driven so selectCallArgs stays a flat
+// "exactly one must match" check instead of a chain of parallel ternaries (CCN gate).
+export const SELECT_CRITERIA = [
+  {
+    present: (a) => typeof a.value === "string" && a.value.length > 0,
+    row: (a) => ["value", a.value, "", -1, []],
+  },
+  {
+    present: (a) => typeof a.label === "string" && a.label.length > 0,
+    row: (a) => ["label", "", a.label, -1, []],
+  },
+  {
+    present: (a) => Number.isInteger(a.index),
+    row: (a) => ["index", "", "", a.index, []],
+  },
+  {
+    present: (a) => Array.isArray(a.values) && a.values.length > 0,
+    row: (a) => ["values", "", "", -1, a.values.map(String)],
+  },
+];
+
+export function selectCallArgs(args) {
+  const matched = SELECT_CRITERIA.filter((c) => c.present(args));
+  if (matched.length === 0) {
+    throw new Error(
+      "browser_select needs one of value, label, index, or values.",
+    );
+  }
+  if (matched.length > 1) {
+    throw new Error(
+      "browser_select takes exactly one of value, label, index, or values.",
+    );
+  }
+  return matched[0].row(args);
+}
+
+export function filledSoFar(filled) {
+  return filled.length === 0
+    ? " Nothing before it was filled."
+    : " The " +
+        filled.length +
+        " field" +
+        (filled.length === 1 ? "" : "s") +
+        " before it " +
+        (filled.length === 1 ? "was" : "were") +
+        " filled.";
+}
+
+// One field, in the page, with the element as `this`. Self-contained: it is stringified into the
+// page, so it can reach nothing outside itself.
+export function fillFieldFn(value) {
+  const el = this;
+  if (!el || el.nodeType !== 1) {
+    return { ok: false, error: "the element is gone" };
+  }
+  if (el.disabled) {
+    return { ok: false, error: "it is disabled" };
+  }
+  const tag = el.tagName;
+  const type = String(el.type || "").toLowerCase();
+  const fire = (name) => el.dispatchEvent(new Event(name, { bubbles: true }));
+  const words = (text) => String(text).replace(/\s+/g, " ").trim();
+  if (tag === "SELECT") {
+    const wanted = words(value);
+    const options = Array.from(el.options);
+    const match =
+      options.find((o) => words(o.label || o.text) === wanted) ||
+      options.find((o) => o.value === value);
+    if (!match) {
+      return {
+        ok: false,
+        error: "it has no option " + JSON.stringify(wanted.slice(0, 80)),
+      };
+    }
+    if (match.disabled) {
+      return { ok: false, error: "that option is disabled" };
+    }
+    for (const option of options) {
+      option.selected = option === match;
+    }
+    fire("input");
+    fire("change");
+    return { ok: true, kind: "select" };
+  }
+  if (tag === "INPUT" && (type === "checkbox" || type === "radio")) {
+    const on = /^(true|on|yes|checked|1)$/i.test(value);
+    const off = /^(false|off|no|unchecked|0)$/i.test(value);
+    if (!on && !off) {
+      return { ok: false, error: "a " + type + ' takes "true" or "false"' };
+    }
+    if (type === "radio" && off) {
+      return {
+        ok: false,
+        error: "a radio is cleared by choosing another in its group",
+      };
+    }
+    if (el.checked !== on) {
+      el.click();
+    }
+    if (el.checked !== on) {
+      return {
+        ok: false,
+        error: "the page kept it " + (el.checked ? "checked" : "unchecked"),
+      };
+    }
+    return { ok: true, kind: type };
+  }
+  const notText = ["file", "button", "submit", "reset", "image", "hidden"];
+  if ((tag === "INPUT" && !notText.includes(type)) || tag === "TEXTAREA") {
+    if (el.readOnly) {
+      return { ok: false, error: "it is read-only" };
+    }
+    const proto =
+      tag === "TEXTAREA"
+        ? HTMLTextAreaElement.prototype
+        : HTMLInputElement.prototype;
+    Object.getOwnPropertyDescriptor(proto, "value").set.call(el, value);
+    fire("input");
+    fire("change");
+    if (el.value !== value) {
+      return {
+        ok: false,
+        error:
+          "it took " +
+          JSON.stringify(String(el.value).slice(0, 80)) +
+          " instead (its type is " +
+          (type || "text") +
+          ")",
+      };
+    }
+    return { ok: true, kind: "text" };
+  }
+  if (el.isContentEditable) {
+    el.focus();
+    el.textContent = value;
+    fire("input");
+    return { ok: true, kind: "text" };
+  }
+  return {
+    ok: false,
+    error: "it is not a text field, select, checkbox or radio",
+  };
+}
+
+// Runs in the page, on the staged object: decode one piece, and fold what has gathered into the
+// Blob once there is enough of it. Closes over nothing.
+export function stageAppendFn(piece, foldBytes) {
+  const binary = atob(piece);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  this.pending.push(bytes);
+  this.pendingBytes += bytes.length;
+  this.bytes += bytes.length;
+  if (this.pendingBytes >= foldBytes) {
+    this.blob = new Blob([this.blob, ...this.pending]);
+    this.pending = [];
+    this.pendingBytes = 0;
+  }
+  return this.bytes;
+}
+
+// The file input behind a control, or why there is none. Returns {input} or {error}.
+//
+// The input a page shows is almost never the one it uses. The pattern is universal: the real
+// `<input type="file">` is hidden and a styled button, label, or menu item is put in front of it.
+// A hidden input has no box and no accessibility node, so a ref may well name the visible control
+// instead -- and a tool that insisted on the input itself could not be used on any ordinary page.
+// So the search runs outward from whatever was named: the element itself, the input a label
+// points at, one inside it, the input of an enclosing label, and finally the single file input of
+// the nearest ancestor that has exactly one.
+//
+// Exactly one, at every step: a scope holding several is ambiguous, and taking the first in
+// document order would attach the caller's file to an input they never named. Ambiguity is
+// reported, never guessed at.
+//
+// It runs in the PAGE (its source is inlined into the call), so it closes over nothing, uses no
+// worker state, and touches only the element it is given and that element's own document.
+export function resolveFileInputFrom(start) {
+  if (!start) {
+    return { error: "no element" };
+  }
+  const isFileInput = (node) =>
+    Boolean(node) &&
+    node.tagName === "INPUT" &&
+    (node.type || "").toLowerCase() === "file";
+  if (isFileInput(start)) {
+    return { input: start };
+  }
+  if (isFileInput(start.control)) {
+    return { input: start.control }; // a <label> whose control is the input
+  }
+  if (start.htmlFor && start.ownerDocument) {
+    const byId = start.ownerDocument.getElementById(start.htmlFor);
+    if (isFileInput(byId)) {
+      return { input: byId };
+    }
+  }
+  if (typeof start.querySelectorAll === "function") {
+    const inside = start.querySelectorAll('input[type="file"]');
+    if (inside.length > 1) {
+      return {
+        error:
+          "that control has several file inputs near it; name the input itself",
+      };
+    }
+    if (inside.length === 1) {
+      return { input: inside[0] };
+    }
+  } else if (typeof start.querySelector === "function") {
+    const inside = start.querySelector('input[type="file"]');
+    if (inside) {
+      return { input: inside };
+    }
+  }
+  if (typeof start.closest === "function") {
+    const label = start.closest("label");
+    if (label && isFileInput(label.control)) {
+      return { input: label.control };
+    }
+  }
+  let scope = start.parentElement;
+  while (scope) {
+    const found =
+      typeof scope.querySelectorAll === "function"
+        ? scope.querySelectorAll('input[type="file"]')
+        : [];
+    if (found.length > 1) {
+      return {
+        error:
+          "that control has several file inputs near it; name the input itself",
+      };
+    }
+    if (found.length === 1) {
+      return { input: found[0] };
+    }
+    scope = scope.parentElement;
+  }
+  // `none` separates "there is no input here at all" -- which the caller may still answer by
+  // dropping the files on the element, as on a drop zone -- from the ambiguity above, which it
+  // must not guess its way past.
+  return {
+    error:
+      "that element is not a file input and does not open one; upload needs " +
+      "<input type=file> or the control that opens it",
+    none: true,
+  };
+}
+
+// A wheel scroll is animated: the page is still moving when the event is acknowledged (measured:
+// 400px still to go on the reply, there 250ms later), so a screenshot or snapshot taken on the
+// reply would catch it mid-flight. The page says when it has stopped: scrollend fires on whichever
+// scroller moved once its offset settles, and a capture listener on the window sees it wherever it
+// fires. Polling instead would answer the question far slower than the scroll itself takes -- a
+// background tab answers this worker's timers and object calls in seconds, while the scroll it is
+// watching is over in a fifth of one.
+// Resolves with the scroll offsets once a scroll comes to rest somewhere other than where it
+// started. The scrollend event alone is not enough: scrolling the element into view moments earlier
+// ends with one of its own, which arrives late enough to answer for the wheel's (measured: in 1 ms,
+// before the wheel had moved anything). Comparing against the offsets read before the wheel tells
+// them apart in the page, where no end can be missed between one listener and the next -- waiting
+// for the following end instead lost the real one and reported a finished scroll as unsettled. It
+// clears its own listener and gives up on its own, so a page is never left carrying it.
+export const scrollEndScript = (x, y, before) =>
+  `new Promise(function(done){` +
+  SCROLLER_PATH_SOURCE +
+  SCROLL_MOVED_SOURCE +
+  `var read=${scrollOffsetsFn.toString()};` +
+  `var before=${JSON.stringify(before)};` +
+  `var timer=null;` +
+  `function clear(){removeEventListener('scrollend',onEnd,true);` +
+  `if(timer!==null&&typeof clearTimeout==='function'){clearTimeout(timer);timer=null;}}` +
+  `function onEnd(){var now=read(${Number(x)}, ${Number(y)});` +
+  `if(!scrollMovedFn(before,now)){return;}clear();done(now);}` +
+  `addEventListener('scrollend',onEnd,true);` +
+  `timer=setTimeout(function(){timer=null;clear();done(null);},${SCROLL_END_PAGE_TIMEOUT_MS});})`;
+
+// The offsets of every scroller a wheel at (x, y) can move, and of the visual viewport a pinched
+// page's wheel pans first, in one call.
+// A scroller's identity, stable across two reads of the same page.
+//
+// The name these reads are matched by USED to count ancestors up from whatever element the point
+// happened to land on ("scroller-2:DIV"). That number is a property of the content under the
+// point, not of the scroller: scroll the content and the point lands somewhere else in the same
+// container -- on its padding, on a taller row, on a child one level deeper -- and the scroller
+// that just moved comes back under a different name. scrollDistance matches by name, finds no
+// entry from before, and reports 0 for a scroll it had performed; the in-page scrollend watcher
+// compares the whole list and sees a change that was only the renaming. Both were measured inside
+// a nested scroll container on a real page.
+//
+// A path from the root names the ELEMENT. What is under the point may change; where the container
+// sits in the document does not. An id short-circuits the sibling count (unique within its tree,
+// and the path keeps climbing past it so two trees cannot collide); the guard bounds a DOM deep
+// enough, or a getRootNode cycle odd enough, to make this walk expensive.
+export function scrollerPathFn(el) {
+  const parts = [];
+  let node = el;
+  let guard = 0;
+  while (node && guard < 64) {
+    guard += 1;
+    const parent = node.parentElement;
+    if (!parent) {
+      const root = node.getRootNode();
+      const host = root && root.host;
+      if (!host) {
+        parts.push(node.tagName || "#document");
+        break;
+      }
+      parts.push("shadow"); // crossed a shadow boundary: the segments above are the host's
+      node = host;
+      continue;
+    }
+    if (node.id) {
+      parts.push(node.tagName + "#" + node.id);
+    } else {
+      let index = 0;
+      for (
+        let sib = parent.firstElementChild;
+        sib && sib !== node;
+        sib = sib.nextElementSibling
+      ) {
+        index += 1;
+      }
+      parts.push(node.tagName + "[" + index + "]");
+    }
+    node = parent;
+  }
+  return parts.reverse().join("/");
+}
+
+export function scrollOffsetsFn(x, y) {
+  const vv = window.visualViewport || { offsetLeft: 0, offsetTop: 0 };
+  const seen = [];
+  const offsets = [["visual-viewport", vv.offsetLeft, vv.offsetTop]];
+  // The page's own scroller keeps its plain name wherever it is found. It reaches `add` by two
+  // routes -- climbed to as an ancestor of the point, or appended at the end -- and naming it by
+  // path on the first route and "page" on the second would be the same mismatch by another name.
+  const page = document.scrollingElement;
+  const add = (e) => {
+    if (seen.indexOf(e) >= 0) {
+      return; // one entry per scroller: the page's own scroller is often in the chain as well
+    }
+    seen.push(e);
+    offsets.push([
+      e === page ? "page" : scrollerPathFn(e),
+      e.scrollLeft,
+      e.scrollTop,
+    ]);
+  };
+  let e = document.elementFromPoint(x + vv.offsetLeft, y + vv.offsetTop);
+  while (e) {
+    const style = getComputedStyle(e);
+    if (
+      /(auto|scroll|overlay)/.test(style.overflowX + " " + style.overflowY) &&
+      (e.scrollHeight > e.clientHeight || e.scrollWidth > e.clientWidth)
+    ) {
+      add(e);
+    }
+    const root = e.getRootNode();
+    e = e.parentElement || (root && root.host) || null;
+  }
+  if (page) {
+    add(page);
+  }
+  return offsets;
+}
+
+// Whether any scroller present in BOTH reads has moved.
+//
+// The same rule scrollDistance measures by, and for the same reason: the chain under the point
+// changes composition as the content moves, so an entry appearing or disappearing is not movement
+// and must not be read as any. The in-page rest detector used to compare the whole serialized
+// list, which made exactly that mistake -- it answered "at rest" for a wheel that had not moved
+// anything yet, while scrollDistance correctly reported 0, and the page went on moving after the
+// reply had been sent.
+export function scrollMovedFn(before, now) {
+  const was = new Map(before.map((entry) => [entry[0], entry]));
+  for (const [name, left, top] of now) {
+    const previous = was.get(name);
+    if (previous && (previous[1] !== left || previous[2] !== top)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Both readers are stringified into the page, and an injected function cannot call one that stayed
+// in the worker: whatever they use has to travel with them. Declared under their own names so the
+// same source works unchanged in the worker's scope, where the tests call them directly.
+export const SCROLLER_PATH_SOURCE = `var scrollerPathFn=${scrollerPathFn.toString()};`;
+
+export const SCROLL_MOVED_SOURCE = `var scrollMovedFn=${scrollMovedFn.toString()};`;
+
+// The hit test itself, run in the page with the target element as `this`.
+//
+// Two things it must get right, both learned the hard way. document.elementFromPoint reports the
+// HOST for any point inside a shadow tree, and Node.contains stops at a shadow boundary -- so a
+// plain contains() test reads every element in a shadow root as "missed". Climbing through
+// .host as well as .parentNode is what makes the shadow button in the E2E fixture scrollable.
+export function pointLandsOnFn(x, y) {
+  const v = window.visualViewport || { offsetLeft: 0, offsetTop: 0 };
+  const name = (e) => (e ? e.tagName + (e.id ? "#" + e.id : "") : null);
+  const climbs = (from, to) => {
+    let e = from;
+    while (e) {
+      if (e === to) {
+        return true;
+      }
+      e = e.parentNode || e.host || null;
+    }
+    return false;
+  };
+  const hit = document.elementFromPoint(x + v.offsetLeft, y + v.offsetTop);
+  if (!hit) {
+    return { hit: null, target: name(this), onTarget: false };
+  }
+  return {
+    hit: name(hit),
+    target: name(this),
+    onTarget: hit === this || climbs(hit, this) || climbs(this, hit),
+  };
+}
+
+// Where the wheel will actually land, and how far the scrollers under that point can still
+// travel. A scroll that moves nothing is either an edge already reached or a wheel that never
+// reached the scroller at all, and those want opposite fixes -- without the room left, the reply
+// says "scrolled 0" for both and a model cannot tell which it got.
+export function scrollContextFn(x, y) {
+  const vv = window.visualViewport || { offsetLeft: 0, offsetTop: 0 };
+  const target = document.elementFromPoint(x + vv.offsetLeft, y + vv.offsetTop);
+  const name = (e) => (e ? e.tagName + (e.id ? "#" + e.id : "") : null);
+  const seen = [];
+  const scrollers = [];
+  const page = document.scrollingElement;
+  // Named exactly as scrollOffsetsFn names them, so a reply's `room` and its `scrolled` are
+  // talking about the same containers under the same labels.
+  const add = (e) => {
+    if (seen.indexOf(e) >= 0) {
+      return; // one entry per scroller, as scrollOffsetsFn does
+    }
+    seen.push(e);
+    scrollers.push([
+      e === page ? "page" : scrollerPathFn(e),
+      e.scrollTop,
+      e.scrollHeight - e.clientHeight,
+    ]);
+  };
+  let e = target;
+  while (e) {
+    const style = getComputedStyle(e);
+    if (
+      /(auto|scroll|overlay)/.test(style.overflowX + " " + style.overflowY) &&
+      (e.scrollHeight > e.clientHeight || e.scrollWidth > e.clientWidth)
+    ) {
+      add(e);
+    }
+    const root = e.getRootNode();
+    e = e.parentElement || (root && root.host) || null;
+  }
+  if (page) {
+    add(page);
+  }
+  return { hit: name(target), scrollers };
+}
+
+// How far the chain under the point can still travel the way the wheel is about to push it.
+export function scrollRoom(context, deltaY) {
+  return context.scrollers.reduce(
+    (total, [, top, max]) =>
+      total + (deltaY > 0 ? Math.max(0, max - top) : Math.max(0, top)),
+    0,
+  );
+}
+
+// How far the offsets moved in total: the scroller that took the wheel is the one that changed,
+// and a chain that handed the scroll on (an inner scroller at its end) moved the outer one. Matched
+// by name, never by position: the chain under the point can change as the page moves, and
+// subtracting position by position would then subtract one scroller's offset from another's.
+export function scrollDistance(before, after) {
+  const was = new Map(before.map(([name, left, top]) => [name, [left, top]]));
+  let x = 0;
+  let y = 0;
+  for (const [name, left, top] of after) {
+    const previous = was.get(name);
+    if (previous) {
+      x += left - previous[0];
+      y += top - previous[1];
+    }
+  }
+  return { x: Math.round(x), y: Math.round(y) };
+}

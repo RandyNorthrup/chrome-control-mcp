@@ -1,3 +1,185 @@
+import {
+  AGENT_CURSOR_ID,
+  CLICK_SAMPLES,
+  CLIPBOARD_BINDING,
+  CLIPBOARD_STATE_KEY,
+  CONTROL_BADGE_ID,
+  CONTROL_FRAME_ID,
+  CONTROL_STYLE_ID,
+  FORCED_CAPTURE_DEADLINE_MS,
+  FRAME_FORCING_SCREENCAST,
+  KEY_DEFS,
+  MAX_CAPTURE_NODES,
+  MAX_CONSOLE_ENTRIES,
+  MAX_ENTRY_TEXT_CHARS,
+  MAX_ENTRY_URL_CHARS,
+  MAX_FILE_INPUT_NODES,
+  MAX_LIST_TABS,
+  MAX_MEDIA_NODES,
+  MAX_NETWORK_ENTRIES,
+  MAX_PDF_BASE64,
+  MAX_PENDING_REQUESTS,
+  MAX_SHOT_BASE64,
+  MAX_SHOT_EDGE_PX,
+  MAX_STAGED_UPLOAD_BYTES,
+  MAX_STAGE_PIECE_BASE64,
+  MAX_STORAGE_KEYS,
+  MAX_STORAGE_KEY_CHARS,
+  MAX_STORAGE_VALUE_CHARS,
+  MAX_TAB_TITLE_CHARS,
+  MAX_TAB_URL_CHARS,
+  MAX_TIMELINE_ENTRIES,
+  MAX_UNTIMED_POLLS,
+  MAX_UPLOADS_IN_FLIGHT,
+  MAX_UPLOAD_BASE64,
+  MAX_UPLOAD_CHUNKS,
+  MODIFIER_BITS,
+  MOUSE_BUTTONS,
+  NAV_TIMEOUT_MS,
+  NEW_WINDOW_FOCUS_SETTLE_MS,
+  ON_SCREEN_CAPTURE_DEADLINE_MS,
+  PAGE_DELAY_GRACE_MS,
+  PARKED_CURSOR,
+  PERMISSION_SETTINGS,
+  PERMISSION_TYPES,
+  PICKER_BINDING,
+  PICKER_STATE_KEY,
+  PRESENCE_IDS,
+  RECORDING_SCREENCAST,
+  SCROLLBAR_FADE_MS,
+  SCROLLBAR_POLL_MS,
+  SCROLL_END_TIMEOUT_MS,
+  SCROLL_SETTLE_POLLS,
+  SCROLL_SETTLE_STEP_MS,
+  SCROLL_START_GRACE_MS,
+  SETTINGS_BY_PERMISSION,
+  SNAPSHOT_QUIET_MS,
+  SNAPSHOT_SETTLE_CAP_MS,
+  SNAPSHOT_SETTLE_POLL_MS,
+  STAGE_FOLD_BYTES,
+  UPLOAD_TTL_MS,
+  VERSION_PATTERN,
+} from "./lib/constants.js";
+import {
+  REMOVE_PRESENCE_SCRIPT,
+  SCROLLER_PATH_SOURCE,
+  agentCopyFn,
+  agentPasteFn,
+  clipboardCaptureFn,
+  clipboardChord,
+  clipboardRestoreFn,
+  clipboardStandInScript,
+  clipboardTargetFn,
+  cursorNudgeScript,
+  domChangesScript,
+  filePickerArmScript,
+  filePickerRestoreScript,
+  filePickerShimScript,
+  fillFieldFn,
+  filledSoFar,
+  pageReadFn,
+  pointLandsOnFn,
+  presenceFreeReadScript,
+  presenceVisibilityScript,
+  resolveFileInputFrom,
+  scrollContextFn,
+  scrollDistance,
+  scrollEndScript,
+  scrollMovedFn,
+  scrollOffsetsFn,
+  scrollRoom,
+  selectCallArgs,
+  selectOptionFn,
+  stageAppendFn,
+  summarizeChanges,
+  whollyInViewFn,
+} from "./lib/dom_scripts.js";
+import {
+  boundedCount,
+  boundedMs,
+  clickCountOf,
+  documentHitPoint,
+  keyDownEvent,
+  keyEventBase,
+  mouseButton,
+  parseChord,
+  parseModifiers,
+  quadCenter,
+  quadPoint,
+  quadRect,
+  scrollAmountPx,
+  scrollDirection,
+} from "./lib/input_keys.js";
+import {
+  base64ToBytes,
+  bytesToBase64,
+  fullPageViewFactor,
+  pngSize,
+  reshapePng,
+  screenshotRequest,
+  viewFactor,
+  zoomCrop,
+  zoomFactor,
+} from "./lib/png.js";
+import {
+  buildActionableMap,
+  buildBoundsMap,
+  buildNodes,
+  capFrameUrls,
+  collectFrameUrls,
+  collectOmittedFrames,
+  countFrames,
+  mainDocumentBackends,
+  markOffscreen,
+  visibleRect,
+} from "./lib/snapshot_tree.js";
+import {
+  agentArg,
+  base64ByteLength,
+  boundedTail,
+  boundedText,
+  capField,
+  cleanProfileName,
+  compareVersions,
+  consoleArgText,
+  cookieDetails,
+  cookieReachesAny,
+  cookieView,
+  defaultDialogAccept,
+  dialogSourceMatches,
+  generatedProfileName,
+  groupUpdateFrom,
+  hostOf,
+  isInlineRequestUrl,
+  normalizeUrl,
+  originOf,
+  originPattern,
+  originsMatch,
+  popupUrlsMatch,
+  printPageOptions,
+  pushBounded,
+  raceDeadline,
+  randomHex,
+  readFormat,
+  readScope,
+  readWindow,
+  recordingFrame,
+  recordingResolution,
+  relatedHosts,
+  relativeName,
+  shotMatchesRender,
+  storageIdFor,
+  storedPairs,
+  suppliedNumber,
+  tabSettledAt,
+  tabStripText,
+  topFrameOf,
+  transientReadError,
+  validateDeviceMetrics,
+  validateRelativeDownloadFilename,
+  waitDurationMs,
+} from "./lib/utils.js";
+
 // Copyright (c) 2026 Randy Northrup. All rights reserved.
 // SPDX-License-Identifier: MIT
 //
@@ -41,472 +223,6 @@ const HOST_NAME = "com.chromecontrolmcp.browser";
 // current tab was -- the wrong page, silently -- which is why this is a version and not a field.
 const BRIDGE_PROTOCOL = 2;
 
-// The CDP roles we treat as actionable (get a ref the model can act on). Kept lower-cased
-// for a case-insensitive match against the accessibility tree's role values.
-const INTERACTABLE_ROLES = new Set([
-  "button",
-  "link",
-  "textbox",
-  "searchbox",
-  "checkbox",
-  "radio",
-  "combobox",
-  "listbox",
-  "menuitem",
-  "menuitemcheckbox",
-  "menuitemradio",
-  "option",
-  "tab",
-  "switch",
-  "slider",
-  "spinbutton",
-  "treeitem",
-  "gridcell",
-  "scrollbar",
-  // Media elements. browser_media exists to drive these, and without a ref it cannot be aimed at
-  // one: a <video> whose controls the page draws itself is not focusable and carries no AX value,
-  // so it was emitted as scenery the model could see and not touch. Measured on a direct .mp4 in
-  // Chrome's own viewer and on one of two videos on the same page -- the other happened to be
-  // focusable, which is why this looked arbitrary.
-  "video",
-  "audio",
-]);
-
-// Inline handler attributes that say the page wired this element to the pointer itself.
-//
-// Chrome's own DOMSnapshot isClickable covers click, and covers it properly: measured against a
-// real Chrome, it flags a div with an inline onclick AND one wired with addEventListener, which
-// no attribute scan could see. What it does not flag is hover -- an element with only
-// onmouseenter comes back false -- and browser_hover has to be able to reach what it is aimed at.
-// mousedown/pointerdown are here for the same reason: custom controls are routinely built on them
-// and never fire a click listener for Chrome to notice.
-const POINTER_HANDLER_ATTRS = new Set([
-  "onmouseenter",
-  "onmouseover",
-  "onmousedown",
-  "onmouseup",
-  "onpointerenter",
-  "onpointerover",
-  "onpointerdown",
-  "onpointerup",
-]);
-
-// Roles that are pure structure -- not interactable on their own even when focusable.
-const STRUCTURAL_ROLES = new Set([
-  "generic",
-  "none",
-  "presentation",
-  "group",
-  "genericcontainer",
-]);
-
-// Hard caps so a hostile or enormous page cannot blow up the worker or the frame.
-const MAX_CAPTURE_NODES = 2000;
-const MAX_READ_CHARS = 200000;
-// What one read returns when the caller names no size: a page at a time, under the size at
-// which clients stop showing a reply inline.
-const DEFAULT_READ_CHARS = 30000;
-const NAV_TIMEOUT_MS = 15000;
-const DEFAULT_SCROLL_PX = 400;
-// How many omitted cross-origin frame URLs a reply LISTS; a hostile page could otherwise spawn
-// thousands of iframes. A page hiding fifty frames must not read as one hiding twenty, so when the
-// cap bites the reply carries omittedFramesTruncated alongside the list. That flag is what the
-// renderer reports, rather than inferring truncation from the array's length: a length convention
-// silently couples this constant to the renderer's own cap, and raising either one alone would
-// turn a cut list back into an apparently complete one.
-const MAX_OMITTED_FRAMES = 20;
-// How much of a control's live value the accessibility capture carries. A value longer than
-// this is cut and flagged with value_truncated rather than silently shortened, so a clipped
-// entry is never mistaken for the control's full contents.
-const AX_VALUE_MAX_CHARS = 80;
-// Skia caps a single raster surface at 16384 DEVICE px per edge; a full-page clip past
-// that fails the capture. Chrome reads the clip in DIPs and rasterizes it at the display's
-// scale, so the clip is clamped to this cap divided by that scale (below).
-const MAX_SHOT_EDGE_PX = 16384;
-// The largest base64 image/PDF payload a reply may carry. These mirror kMaxScreenshotBase64 and
-// kMaxPdfBase64 on the bridge side: past them the bridge refuses the payload, and past the
-// relay's own frame cap the frame does not parse at all and the connection is torn down -- the
-// caller then sees a transport reset rather than a size error it could act on. Refusing here
-// keeps an oversized capture an honest, recoverable error.
-const MAX_SHOT_BASE64 = 16 * 1024 * 1024;
-const MAX_PDF_BASE64 = 24 * 1024 * 1024;
-
-// What an agent is shown. A model is billed for an image by its pixels, and Claude scales any
-// image whose long edge passes 1,568 px down to it anyway, so a view screenshot is taken at one
-// image pixel per CSS pixel and no larger than that: about a thousand image tokens for a desktop
-// viewport, where a 2x display's device pixels are four times the bytes for detail that is shrunk
-// away before the model sees it. A zoom (ref, or a region) gives detail where it is wanted, up to the device's own
-// pixels. A full-page view keeps one pixel per CSS pixel and fits both edges within 8,000 px, the
-// largest image the API accepts. purpose "presentation" is untouched: the device's own pixels,
-// lossless, saved to a file for people rather than shown to the model.
-const VIEW_MAX_EDGE_PX = 1568;
-const FULL_PAGE_VIEW_MAX_EDGE_PX = 8000;
-
-// How much a view screenshot of the viewport shrinks the device-pixel capture: to one image pixel
-// per CSS pixel, and further if the long edge would pass the cap. Never enlarged. browser_click_at
-// and browser_box's screenshot_center use the same factor, so a pixel read off the image is where
-// the click lands. The page reports its viewport in whole CSS pixels and Chrome captures a
-// fractional one rounded up, up to a CSS pixel past it (measured: a 1706-pixel viewport at 2.25
-// captured 3840 device pixels, not 3838.5), so the cap allows for that pixel.
-function viewFactor(vp) {
-  const longEdge = Math.max(
-    (vp.width + 1) * vp.dpr,
-    (vp.height + 1) * vp.dpr,
-    1,
-  );
-  return Math.min(1, 1 / vp.dpr, VIEW_MAX_EDGE_PX / longEdge);
-}
-
-// The same for a full-page view, from the size of the capture itself.
-function fullPageViewFactor(dpr, width, height) {
-  return Math.min(
-    1,
-    1 / dpr,
-    FULL_PAGE_VIEW_MAX_EDGE_PX / Math.max(width, height, 1),
-  );
-}
-
-// A zoom's crop in device pixels of the viewport capture, from a region given in view-screenshot
-// pixels (factor k), clamped to the image. Null when nothing of it is on the image.
-function zoomCrop(region, k, imageWidth, imageHeight) {
-  const left = Math.max(0, Math.floor(region.x / k));
-  const top = Math.max(0, Math.floor(region.y / k));
-  const right = Math.min(imageWidth, Math.ceil((region.x + region.width) / k));
-  const bottom = Math.min(
-    imageHeight,
-    Math.ceil((region.y + region.height) / k),
-  );
-  if (right - left < 1 || bottom - top < 1) {
-    return null;
-  }
-  return { x: left, y: top, width: right - left, height: bottom - top };
-}
-
-// The output size of a zoom: the crop's own pixels, shrunk only if its long edge passes the cap.
-function zoomFactor(crop) {
-  return Math.min(1, VIEW_MAX_EDGE_PX / Math.max(crop.width, crop.height, 1));
-}
-
-// Chrome answers Page.captureScreenshot only once the tab produces a compositor frame, and a tab
-// that is not the front tab of an on-screen window produces none: the capture then never returns.
-// The session works in a tab of its own, beside the user's, so that is the ORDINARY case here --
-// left alone the wait runs out the app's whole transport deadline, which resets the bridge and
-// ends the session over one screenshot. A screencast makes Chrome composite a tab that is not on
-// screen, so the capture is taken with one running; its frames are bounded to a single pixel
-// because nothing reads them, and it is always stopped again.
-const FRAME_FORCING_SCREENCAST = {
-  format: "jpeg",
-  quality: 1,
-  maxWidth: 1,
-  maxHeight: 1,
-  everyNthFrame: 1,
-};
-// A capture of a tab that IS on screen answers in milliseconds; this is the patience for one
-// before the frame-forcing path is tried instead, long enough that a large full-page raster on a
-// slow machine is not abandoned mid-way.
-const ON_SCREEN_CAPTURE_DEADLINE_MS = 4000;
-// The bound on a forced capture. Every path here must end well inside the app's transport
-// deadline so a screenshot that cannot be taken is one failed tool call, not a dead bridge.
-const FORCED_CAPTURE_DEADLINE_MS = 15000;
-
-// CDP Input.dispatchKeyEvent modifier bitmask (Alt=1, Control=2, Meta=4, Shift=8).
-// These tables are indexed by a caller-supplied token, so they carry NO prototype: a plain object
-// literal answers "constructor"/"toString"/"valueOf" with an inherited member, and a lookup that
-// treats a truthy hit as a real definition would accept a modifier or key that was never declared.
-const MODIFIER_BITS = Object.assign(Object.create(null), {
-  alt: 1,
-  control: 2,
-  ctrl: 2,
-  meta: 4,
-  command: 4,
-  cmd: 4,
-  shift: 8,
-});
-// Named non-printable keys the model may press, mapped to their DOM code + legacy
-// keyCode (needed so browser shortcuts like Control+A actually register).
-const KEY_DEFS = Object.assign(Object.create(null), {
-  enter: { key: "Enter", code: "Enter", keyCode: 13, text: "\r" },
-  tab: { key: "Tab", code: "Tab", keyCode: 9 },
-  escape: { key: "Escape", code: "Escape", keyCode: 27 },
-  esc: { key: "Escape", code: "Escape", keyCode: 27 },
-  backspace: { key: "Backspace", code: "Backspace", keyCode: 8 },
-  delete: { key: "Delete", code: "Delete", keyCode: 46 },
-  insert: { key: "Insert", code: "Insert", keyCode: 45 },
-  space: { key: " ", code: "Space", keyCode: 32, text: " " },
-  arrowup: { key: "ArrowUp", code: "ArrowUp", keyCode: 38 },
-  arrowdown: { key: "ArrowDown", code: "ArrowDown", keyCode: 40 },
-  arrowleft: { key: "ArrowLeft", code: "ArrowLeft", keyCode: 37 },
-  arrowright: { key: "ArrowRight", code: "ArrowRight", keyCode: 39 },
-  home: { key: "Home", code: "Home", keyCode: 36 },
-  end: { key: "End", code: "End", keyCode: 35 },
-  pageup: { key: "PageUp", code: "PageUp", keyCode: 33 },
-  pagedown: { key: "PageDown", code: "PageDown", keyCode: 34 },
-});
-// OEM punctuation -> [DOM code, Windows virtual key code]. ASCII charCodeAt is NOT the
-// virtual key (e.g. '.' is 46 = VK_DELETE), so a chord like Control+/ needs the real VK.
-const OEM_KEYS = Object.assign(Object.create(null), {
-  ";": ["Semicolon", 186],
-  ":": ["Semicolon", 186],
-  "=": ["Equal", 187],
-  "+": ["Equal", 187],
-  ",": ["Comma", 188],
-  "<": ["Comma", 188],
-  "-": ["Minus", 189],
-  _: ["Minus", 189],
-  ".": ["Period", 190],
-  ">": ["Period", 190],
-  "/": ["Slash", 191],
-  "?": ["Slash", 191],
-  "`": ["Backquote", 192],
-  "~": ["Backquote", 192],
-  "[": ["BracketLeft", 219],
-  "{": ["BracketLeft", 219],
-  "\\": ["Backslash", 220],
-  "|": ["Backslash", 220],
-  "]": ["BracketRight", 221],
-  "}": ["BracketRight", 221],
-  "'": ["Quote", 222],
-  '"': ["Quote", 222],
-});
-// The character a printable key produces while Shift is HELD (US layout). A chord dispatches the
-// unshifted token as its `text` otherwise, so "Shift+1" would insert "1" where the caller asked
-// for "!" -- the wrong character, reported as the chord that was sent.
-const SHIFTED_KEYS = Object.assign(Object.create(null), {
-  1: "!",
-  2: "@",
-  3: "#",
-  4: "$",
-  5: "%",
-  6: "^",
-  7: "&",
-  8: "*",
-  9: "(",
-  0: ")",
-  ";": ":",
-  "=": "+",
-  ",": "<",
-  "-": "_",
-  ".": ">",
-  "/": "?",
-  "`": "~",
-  "[": "{",
-  "\\": "|",
-  "]": "}",
-  "'": '"',
-});
-// macOS: the editing command each key chord means there. On Windows and Linux Chrome's own
-// renderer turns Control+A into Select All; on macOS those bindings live in the operating
-// system's key-binding table (Cocoa's NSStandardKeyBindingResponding), which a DevTools
-// Input.dispatchKeyEvent never passes through -- so a synthetic Command+A, Backspace or
-// Option+ArrowLeft reaches the page and edits nothing. The keyDown must carry the command
-// itself, in Input.dispatchKeyEvent's `commands` field.
-//
-// Keyed by the modifiers in the fixed order Shift, Control, Alt, Meta, then the DOM `code`.
-// Ported entry for entry from Playwright's macEditingCommands.ts (microsoft/playwright,
-// packages/playwright-core/src/server/macEditingCommands.ts; Copyright 2017 Google Inc.,
-// modifications copyright Microsoft Corporation; Apache License 2.0 -- see
-// THIRD_PARTY_NOTICES.md), which transcribes Chromium's default macOS key bindings. Values keep
-// the Cocoa selector spelling (trailing ':'); macEditingCommands() turns them into Chromium
-// command names.
-const MAC_EDITING_COMMANDS = Object.assign(Object.create(null), {
-  Backspace: "deleteBackward:",
-  Enter: "insertNewline:",
-  NumpadEnter: "insertNewline:",
-  Escape: "cancelOperation:",
-  ArrowUp: "moveUp:",
-  ArrowDown: "moveDown:",
-  ArrowLeft: "moveLeft:",
-  ArrowRight: "moveRight:",
-  F5: "complete:",
-  Delete: "deleteForward:",
-  Home: "scrollToBeginningOfDocument:",
-  End: "scrollToEndOfDocument:",
-  PageUp: "scrollPageUp:",
-  PageDown: "scrollPageDown:",
-  "Shift+Backspace": "deleteBackward:",
-  "Shift+Enter": "insertNewline:",
-  "Shift+NumpadEnter": "insertNewline:",
-  "Shift+Escape": "cancelOperation:",
-  "Shift+ArrowUp": "moveUpAndModifySelection:",
-  "Shift+ArrowDown": "moveDownAndModifySelection:",
-  "Shift+ArrowLeft": "moveLeftAndModifySelection:",
-  "Shift+ArrowRight": "moveRightAndModifySelection:",
-  "Shift+F5": "complete:",
-  "Shift+Delete": "deleteForward:",
-  "Shift+Home": "moveToBeginningOfDocumentAndModifySelection:",
-  "Shift+End": "moveToEndOfDocumentAndModifySelection:",
-  "Shift+PageUp": "pageUpAndModifySelection:",
-  "Shift+PageDown": "pageDownAndModifySelection:",
-  "Shift+Numpad5": "delete:",
-  "Control+Tab": "selectNextKeyView:",
-  "Control+Enter": "insertLineBreak:",
-  "Control+NumpadEnter": "insertLineBreak:",
-  "Control+Quote": "insertSingleQuoteIgnoringSubstitution:",
-  "Control+KeyA": "moveToBeginningOfParagraph:",
-  "Control+KeyB": "moveBackward:",
-  "Control+KeyD": "deleteForward:",
-  "Control+KeyE": "moveToEndOfParagraph:",
-  "Control+KeyF": "moveForward:",
-  "Control+KeyH": "deleteBackward:",
-  "Control+KeyK": "deleteToEndOfParagraph:",
-  "Control+KeyL": "centerSelectionInVisibleArea:",
-  "Control+KeyN": "moveDown:",
-  "Control+KeyO": ["insertNewlineIgnoringFieldEditor:", "moveBackward:"],
-  "Control+KeyP": "moveUp:",
-  "Control+KeyT": "transpose:",
-  "Control+KeyV": "pageDown:",
-  "Control+KeyY": "yank:",
-  "Control+Backspace": "deleteBackwardByDecomposingPreviousCharacter:",
-  "Control+ArrowUp": "scrollPageUp:",
-  "Control+ArrowDown": "scrollPageDown:",
-  "Control+ArrowLeft": "moveToLeftEndOfLine:",
-  "Control+ArrowRight": "moveToRightEndOfLine:",
-  "Shift+Control+Enter": "insertLineBreak:",
-  "Shift+Control+NumpadEnter": "insertLineBreak:",
-  "Shift+Control+Tab": "selectPreviousKeyView:",
-  "Shift+Control+Quote": "insertDoubleQuoteIgnoringSubstitution:",
-  "Shift+Control+KeyA": "moveToBeginningOfParagraphAndModifySelection:",
-  "Shift+Control+KeyB": "moveBackwardAndModifySelection:",
-  "Shift+Control+KeyE": "moveToEndOfParagraphAndModifySelection:",
-  "Shift+Control+KeyF": "moveForwardAndModifySelection:",
-  "Shift+Control+KeyN": "moveDownAndModifySelection:",
-  "Shift+Control+KeyP": "moveUpAndModifySelection:",
-  "Shift+Control+KeyV": "pageDownAndModifySelection:",
-  "Shift+Control+Backspace": "deleteBackwardByDecomposingPreviousCharacter:",
-  "Shift+Control+ArrowUp": "scrollPageUp:",
-  "Shift+Control+ArrowDown": "scrollPageDown:",
-  "Shift+Control+ArrowLeft": "moveToLeftEndOfLineAndModifySelection:",
-  "Shift+Control+ArrowRight": "moveToRightEndOfLineAndModifySelection:",
-  "Alt+Backspace": "deleteWordBackward:",
-  "Alt+Enter": "insertNewlineIgnoringFieldEditor:",
-  "Alt+NumpadEnter": "insertNewlineIgnoringFieldEditor:",
-  "Alt+Escape": "complete:",
-  "Alt+ArrowUp": ["moveBackward:", "moveToBeginningOfParagraph:"],
-  "Alt+ArrowDown": ["moveForward:", "moveToEndOfParagraph:"],
-  "Alt+ArrowLeft": "moveWordLeft:",
-  "Alt+ArrowRight": "moveWordRight:",
-  "Alt+Delete": "deleteWordForward:",
-  "Alt+PageUp": "pageUp:",
-  "Alt+PageDown": "pageDown:",
-  "Shift+Alt+Backspace": "deleteWordBackward:",
-  "Shift+Alt+Enter": "insertNewlineIgnoringFieldEditor:",
-  "Shift+Alt+NumpadEnter": "insertNewlineIgnoringFieldEditor:",
-  "Shift+Alt+Escape": "complete:",
-  "Shift+Alt+ArrowUp": "moveParagraphBackwardAndModifySelection:",
-  "Shift+Alt+ArrowDown": "moveParagraphForwardAndModifySelection:",
-  "Shift+Alt+ArrowLeft": "moveWordLeftAndModifySelection:",
-  "Shift+Alt+ArrowRight": "moveWordRightAndModifySelection:",
-  "Shift+Alt+Delete": "deleteWordForward:",
-  "Shift+Alt+PageUp": "pageUp:",
-  "Shift+Alt+PageDown": "pageDown:",
-  "Control+Alt+KeyB": "moveWordBackward:",
-  "Control+Alt+KeyF": "moveWordForward:",
-  "Control+Alt+Backspace": "deleteWordBackward:",
-  "Shift+Control+Alt+KeyB": "moveWordBackwardAndModifySelection:",
-  "Shift+Control+Alt+KeyF": "moveWordForwardAndModifySelection:",
-  "Shift+Control+Alt+Backspace": "deleteWordBackward:",
-  "Meta+NumpadSubtract": "cancel:",
-  "Meta+Backspace": "deleteToBeginningOfLine:",
-  "Meta+ArrowUp": "moveToBeginningOfDocument:",
-  "Meta+ArrowDown": "moveToEndOfDocument:",
-  "Meta+ArrowLeft": "moveToLeftEndOfLine:",
-  "Meta+ArrowRight": "moveToRightEndOfLine:",
-  "Shift+Meta+NumpadSubtract": "cancel:",
-  "Shift+Meta+Backspace": "deleteToBeginningOfLine:",
-  "Shift+Meta+ArrowUp": "moveToBeginningOfDocumentAndModifySelection:",
-  "Shift+Meta+ArrowDown": "moveToEndOfDocumentAndModifySelection:",
-  "Shift+Meta+ArrowLeft": "moveToLeftEndOfLineAndModifySelection:",
-  "Shift+Meta+ArrowRight": "moveToRightEndOfLineAndModifySelection:",
-  "Meta+KeyA": "selectAll:",
-  "Meta+KeyC": "copy:",
-  "Meta+KeyX": "cut:",
-  "Meta+KeyV": "paste:",
-  "Meta+KeyZ": "undo:",
-  "Shift+Meta+KeyZ": "redo:",
-});
-// The assistant's on-page CONTROL PRESENCE: a page-injected overlay so the user SEES that the
-// assistant is driving this tab and where its pointer is -- distinct from their untouched OS
-// cursor. It is a prominent neon-pink pointer (with a pulsing halo), a viewport frame, and an
-// "AI CONTROL" badge. Cosmetic only (never a security boundary): a hostile page can hide it but
-// cannot use it to drive input. It is auto-hidden while a screenshot is captured so it never
-// bleeds into the image the model reads (and does not obscure page media in a capture).
-// How much of what the page says is kept, and how much of any one thing it says.
-//
-// Both are page-controlled: the text of a console message and the URL of a request are written by
-// the site, not by us. A cap on each entry keeps one enormous string from filling a reply, and a
-// cap on the ring keeps a page that logs in a loop from growing the worker without bound.
-const MAX_CONSOLE_ENTRIES = 200;
-const MAX_NETWORK_ENTRIES = 200;
-const MAX_PENDING_REQUESTS = 500;
-const MAX_ENTRY_TEXT_CHARS = 512;
-const MAX_ENTRY_URL_CHARS = 512;
-
-// Page text, bounded and flattened. Truncation is MARKED: a message that was cut and a message
-// that happened to end there must not read the same.
-function boundedText(value, limit) {
-  const text = value === undefined || value === null ? "" : String(value);
-  const flat = text.replace(/\s+/g, " ").trim();
-  return flat.length > limit ? flat.slice(0, limit) + "\u2026" : flat;
-}
-
-// Push onto a ring, returning 1 if something had to be dropped to make room.
-function pushBounded(ring, entry, limit) {
-  ring.push(entry);
-  if (ring.length <= limit) {
-    return 0;
-  }
-  ring.shift();
-  return 1;
-}
-
-// One console argument as text. CDP gives a RemoteObject: a primitive carries `value`, and
-// anything else carries a `description` or at least a type. Rendering an object as "[object
-// Object]" would throw away the only useful part, so the description is preferred where there is
-// one -- that is where a thrown Error's message and class live.
-function consoleArgText(argument) {
-  if (!argument || typeof argument !== "object") {
-    return "";
-  }
-  if (Object.prototype.hasOwnProperty.call(argument, "value")) {
-    return String(argument.value);
-  }
-  if (typeof argument.description === "string") {
-    return argument.description;
-  }
-  if (typeof argument.unserializableValue === "string") {
-    return argument.unserializableValue;
-  }
-  return argument.type ? "[" + argument.type + "]" : "";
-}
-
-// Where a message came from, when CDP says. The top frame is the useful one; the rest is noise in
-// a reply a model has to read.
-function topFrameOf(stackTrace) {
-  const frames =
-    stackTrace && Array.isArray(stackTrace.callFrames)
-      ? stackTrace.callFrames
-      : [];
-  const frame = frames.length > 0 ? frames[0] : null;
-  if (!frame || !frame.url) {
-    return null;
-  }
-  return (
-    boundedText(frame.url, MAX_ENTRY_URL_CHARS) +
-    ":" +
-    ((Number(frame.lineNumber) || 0) + 1)
-  );
-}
-
-// Is this URL inline content rather than something fetched over the network?
-//
-// A data: or blob: URL is bytes the page already had: no connection, no server, no status worth
-// reporting. They are also numerous -- the media element's own controls load dozens of data:
-// icons for their buttons -- and logging them filled the ring and pushed out every request the
-// page actually made. Measured in the live suite: a network log that was nothing but base64 SVG.
-function isInlineRequestUrl(url) {
-  return /^(data|blob):/i.test(String(url || ""));
-}
-
 function recordConsole(tab, entry) {
   if (entry && entry.level === "error") {
     tab.consoleErrors += 1;
@@ -525,20 +241,6 @@ function recordNetwork(tab, entry) {
     MAX_NETWORK_ENTRIES,
   );
 }
-
-const AGENT_CURSOR_ID = "__chrome_control_mcp_agent_cursor__";
-const CONTROL_STYLE_ID = "__chrome_control_mcp_control_style__";
-const CONTROL_FRAME_ID = "__chrome_control_mcp_control_frame__";
-const CONTROL_BADGE_ID = "__chrome_control_mcp_control_badge__";
-// The ids the presence overlay owns, for bulk hide/remove.
-const PRESENCE_IDS = [
-  CONTROL_STYLE_ID,
-  CONTROL_FRAME_ID,
-  CONTROL_BADGE_ID,
-  AGENT_CURSOR_ID,
-];
-// Where a tab's agent cursor is parked until the first real pointer action moves it.
-const PARKED_CURSOR = Object.freeze({ x: 24, y: 24 });
 
 // Everything one assistant session owns that is not about one particular page.
 //
@@ -1038,38 +740,6 @@ function requireUnleasedTab(session, tab) {
           : "") +
         ". Choose a different tab, or open one with browser_new_tab.",
     );
-  }
-}
-
-// True when two origins are the same scheme://host:port. Both inputs are normalized through URL
-// so "https://host" and "https://host:443" compare equal; opaque origins ("null", e.g. file:,
-// data:, about:blank) never match each other. Falls back to strict string equality only when
-// either input is not a parseable URL.
-function originsMatch(a, b) {
-  if (!a || !b || a === "null" || b === "null") {
-    return false;
-  }
-  try {
-    const oa = new URL(a).origin;
-    const ob = new URL(b).origin;
-    if (!oa || oa === "null" || !ob || ob === "null") {
-      return false;
-    }
-    return oa === ob;
-  } catch (_e) {
-    return a === b;
-  }
-}
-
-// The real origin of a document URL, or null when it has none to compare (unparseable, or an
-// opaque origin such as file:/sandboxed, which serializes to the string "null" and would
-// otherwise compare EQUAL to every other opaque origin).
-function originOf(url) {
-  try {
-    const origin = new URL(url).origin;
-    return origin && origin !== "null" ? origin : null;
-  } catch (_e) {
-    return null;
   }
 }
 
@@ -1644,9 +1314,6 @@ async function reloadForNewerHost(hostProtocol) {
   }
 }
 
-// Three short numbers and nothing else, as every release has been called.
-const VERSION_PATTERN = /^\d{1,5}\.\d{1,5}\.\d{1,5}$/;
-
 // -- Chrome profile identity ------------------------------------------------------------------
 //
 // Chrome gives every profile (work, personal, each person's) its own instance of this extension,
@@ -1657,7 +1324,6 @@ const VERSION_PATTERN = /^\d{1,5}\.\d{1,5}\.\d{1,5}$/;
 const PROFILE_NAME_KEY = "chrome_control_mcp.profileName";
 const PROFILE_GENERATED_KEY = "chrome_control_mcp.profileGenerated";
 const PROFILE_FOCUSED_KEY = "chrome_control_mcp.profileFocusedAt";
-const MAX_PROFILE_NAME_CHARS = 64;
 // The longest a port's attach waits for the profile's name to be read at worker start.
 const PROFILE_IDENTITY_WAIT_MS = 2000;
 const profileIdentity = {
@@ -1670,30 +1336,6 @@ const profileIdentity = {
   // Whether this worker has read the above yet.
   loaded: false,
 };
-
-// The tab strip's rule -- no control, format or separator characters -- with runs of whitespace
-// collapsed, as the server does with what it is sent.
-function cleanProfileName(value) {
-  const text = typeof value === "string" ? value : "";
-  return tabStripText(
-    text.replace(/[\p{C}\p{Zl}\p{Zp}]/gu, "").replace(/\s+/g, " "),
-    MAX_PROFILE_NAME_CHARS,
-  );
-}
-
-function randomHex(byteCount) {
-  const bytes = new Uint8Array(byteCount);
-  crypto.getRandomValues(bytes);
-  let out = "";
-  for (let i = 0; i < bytes.length; i += 1) {
-    out += bytes[i].toString(16).padStart(2, "0");
-  }
-  return out;
-}
-
-function generatedProfileName() {
-  return "profile-" + randomHex(3);
-}
 
 // The profile's name as @p hub's server is told it. The account email names an unrenamed profile
 // only to a host that is told the email anyway (Chrome Control MCP's): S.A.K.'s gets the name the
@@ -1845,18 +1487,6 @@ function extensionVersion() {
   } catch (_e) {
     return "";
   }
-}
-
-// Negative, zero or positive as a is older than, the same as, or newer than b.
-function compareVersions(a, b) {
-  const left = a.split(".").map(Number);
-  const right = b.split(".").map(Number);
-  for (let i = 0; i < 3; i += 1) {
-    if (left[i] !== right[i]) {
-      return left[i] - right[i];
-    }
-  }
-  return 0;
 }
 
 // An installed copy newer than the one Chrome is running means the files on disk were updated and
@@ -2199,50 +1829,6 @@ function noteCommandForRecording(session, id, cmd) {
   });
 }
 
-// Enough for a long run; a cap because the timeline is held in memory and a
-// runaway loop must not be able to grow it without bound.
-const MAX_TIMELINE_ENTRIES = 5000;
-
-const WINDOWS_RESERVED_SEGMENT = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i;
-
-function validateRelativeDownloadFilename(trimmed, toolName) {
-  const fail = () => {
-    throw new Error(
-      toolName + ' filename must be a relative name without "..".',
-    );
-  };
-  if (
-    /^([a-zA-Z]:|\\|\/)/.test(trimmed) ||
-    /(\\|\/)$/.test(trimmed) ||
-    trimmed.indexOf("..") >= 0 ||
-    trimmed.indexOf(":") >= 0 ||
-    // eslint-disable-next-line no-control-regex
-    /[\u0000-\u001f\u007f\u200e\u200f\u202a-\u202e\u2066-\u2069]/.test(trimmed)
-  ) {
-    fail();
-  }
-  const segments = trimmed.split(/[\\/]/);
-  for (const segment of segments) {
-    if (
-      segment.length === 0 ||
-      segment === "." ||
-      segment === ".." ||
-      WINDOWS_RESERVED_SEGMENT.test(segment)
-    ) {
-      fail();
-    }
-  }
-  return trimmed;
-}
-
-function relativeName(name, fallback) {
-  const trimmed = typeof name === "string" ? name.trim() : "";
-  if (trimmed.length === 0) {
-    return fallback;
-  }
-  return validateRelativeDownloadFilename(trimmed, "browser_record_start");
-}
-
 // A recording is of ONE tab, so a command that would move the session off it is
 // refused while recording rather than silently ending the video.
 //
@@ -2317,43 +1903,6 @@ async function handleRecordStart(session, tabId, args) {
     height: frame.height,
   };
 }
-
-function recordingResolution(value) {
-  const resolution = value === undefined ? "standard" : String(value);
-  if (resolution !== "standard" && resolution !== "full") {
-    throw new Error('resolution must be "standard" or "full".');
-  }
-  return resolution;
-}
-
-// The size of a recording's frames: the viewport's own shape, at up to 1280x800 ("standard") or at
-// the device's own pixels ("full"), in even numbers, which the video encoder needs. A viewport that
-// cannot be read records at the standard size.
-function recordingFrame(resolution, vp) {
-  const deviceWidth = vp.ok ? vp.width * vp.dpr : 1280;
-  const deviceHeight = vp.ok ? vp.height * vp.dpr : 800;
-  const fit =
-    resolution === "full"
-      ? 1
-      : Math.min(1, 1280 / deviceWidth, 800 / deviceHeight);
-  const even = (n) => Math.max(2, Math.round(n / 2) * 2);
-  return {
-    width: even(deviceWidth * fit),
-    height: even(deviceHeight * fit),
-    quality: resolution === "full" ? 92 : RECORDING_SCREENCAST.quality,
-  };
-}
-
-// Screencast settings for a recording, as opposed to the single-frame forcing
-// used by screenshots: JPEG because it is what the protocol offers, and a
-// bounded size so a large page does not make every frame enormous.
-const RECORDING_SCREENCAST = {
-  format: "jpeg",
-  quality: 80,
-  maxWidth: 1280,
-  maxHeight: 800,
-  everyNthFrame: 1,
-};
 
 async function handleRecordStop(session) {
   const recording = session.recording;
@@ -2792,180 +2341,6 @@ const CHANGE_COMMANDS = new Set([
   "fillForm",
 ]);
 
-// "many" starts at this share of the page's elements, and never below this many changes.
-const DOM_MANY_SHARE = 0.05;
-const DOM_MANY_MIN = 20;
-// An opted-in snapshot waits until the page has made no change for this long, at most this long.
-const SNAPSHOT_QUIET_MS = 100;
-const SNAPSHOT_SETTLE_CAP_MS = 1500;
-const SNAPSHOT_SETTLE_POLL_MS = 25;
-// How much of the focused element's name a reply carries.
-const MAX_FOCUS_NAME_CHARS = 80;
-
-// The page's change counter, installed in every document the tab loads: a MutationObserver that
-// counts nodes added and removed, text changed and attributes changed, and remembers when it last
-// counted. It skips the extension's own frame, badge and cursor, and `style` attributes, which an
-// animation rewrites every frame without the page changing. It also gives each element that takes
-// focus a number, so a reply can tell focus moved without holding a reference to the element.
-// Counts only -- no mutation record is kept. It lives in the page's world, so a page can lie to it;
-// what it costs a lying page is an inaccurate hint about its own changes, nothing more.
-function domChangesFn() {
-  const KEY = "__chrome_control_mcp_changes__";
-  if (window[KEY]) {
-    return;
-  }
-  const OURS = "__chrome_control_mcp_";
-  const isOurs = (node) => {
-    for (let n = node; n; n = n.parentNode || n.host || null) {
-      if (n.id && String(n.id).startsWith(OURS)) {
-        return true;
-      }
-    }
-    return false;
-  };
-  const state = { count: 0, last: performance.now() };
-  const observer = new MutationObserver((records) => {
-    for (const record of records) {
-      if (record.type === "attributes" && record.attributeName === "style") {
-        continue;
-      }
-      if (isOurs(record.target)) {
-        continue;
-      }
-      let counted = 1;
-      if (record.type === "childList") {
-        counted = 0;
-        for (const node of record.addedNodes) {
-          counted += node.id && String(node.id).startsWith(OURS) ? 0 : 1;
-        }
-        for (const node of record.removedNodes) {
-          counted += node.id && String(node.id).startsWith(OURS) ? 0 : 1;
-        }
-      }
-      if (counted > 0) {
-        state.count += counted;
-        state.last = performance.now();
-      }
-    }
-  });
-  observer.observe(document, {
-    subtree: true,
-    childList: true,
-    attributes: true,
-    characterData: true,
-  });
-  const focusIds = new WeakMap();
-  let nextFocusId = 1;
-  const focused = () => {
-    let el = document.activeElement;
-    while (el && el.shadowRoot && el.shadowRoot.activeElement) {
-      el = el.shadowRoot.activeElement;
-    }
-    return el && el !== document.body && el !== document.documentElement
-      ? el
-      : null;
-  };
-  const roleOf = (el) => {
-    const explicit = el.getAttribute("role");
-    if (explicit) {
-      return explicit.split(/\s+/)[0];
-    }
-    const tag = el.tagName.toLowerCase();
-    const type = String(el.type || "").toLowerCase();
-    if (tag === "a" && el.hasAttribute("href")) {
-      return "link";
-    }
-    if (tag === "button") {
-      return "button";
-    }
-    if (tag === "select") {
-      return el.multiple ? "listbox" : "combobox";
-    }
-    if (tag === "textarea") {
-      return "textbox";
-    }
-    if (tag === "input") {
-      if (type === "checkbox" || type === "radio") {
-        return type;
-      }
-      if (["button", "submit", "reset", "image"].includes(type)) {
-        return "button";
-      }
-      if (type === "range") {
-        return "slider";
-      }
-      return type === "search" ? "searchbox" : "textbox";
-    }
-    if (el.isContentEditable) {
-      return "textbox";
-    }
-    return tag;
-  };
-  const nameOf = (el) => {
-    const byIds = (ids) =>
-      ids
-        .split(/\s+/)
-        .map((id) => document.getElementById(id))
-        .filter(Boolean)
-        .map((n) => n.textContent)
-        .join(" ");
-    const labelled = el.getAttribute("aria-labelledby");
-    const candidates = [
-      el.getAttribute("aria-label"),
-      labelled ? byIds(labelled) : "",
-      el.labels && el.labels.length ? el.labels[0].textContent : "",
-      el.getAttribute("placeholder"),
-      el.getAttribute("title"),
-      el.getAttribute("alt"),
-      ["button", "submit", "reset"].includes(String(el.type || ""))
-        ? el.value
-        : "",
-      el.tagName === "INPUT" ||
-      el.tagName === "TEXTAREA" ||
-      el.tagName === "SELECT"
-        ? ""
-        : el.textContent,
-    ];
-    for (const candidate of candidates) {
-      const text = String(candidate || "")
-        .replace(/\s+/g, " ")
-        .trim();
-      if (text) {
-        return text.slice(0, 80);
-      }
-    }
-    return "";
-  };
-  Object.defineProperty(window, KEY, {
-    value: Object.freeze({
-      read(describe) {
-        const el = focused();
-        let focusId = 0;
-        if (el) {
-          if (!focusIds.has(el)) {
-            focusIds.set(el, nextFocusId++);
-          }
-          focusId = focusIds.get(el);
-        }
-        return {
-          count: state.count,
-          quietMs: Math.round(performance.now() - state.last),
-          elements: describe ? document.getElementsByTagName("*").length : 0,
-          focusId,
-          focus: describe && el ? { role: roleOf(el), name: nameOf(el) } : null,
-        };
-      },
-    }),
-    enumerable: false,
-  });
-}
-
-const DOM_CHANGES_SCRIPT = "(" + domChangesFn.toString() + ")();";
-
-function domChangesScript() {
-  return DOM_CHANGES_SCRIPT;
-}
-
 // The page's counter, read: {count, quietMs, elements, focusId, focus}, or null for a page that
 // has none (one that was loaded before the session attached and refused the evaluate, or a page
 // the counter could not reach).
@@ -3017,73 +2392,6 @@ async function changesSince(session, tabId, before) {
     lastDialog: tab.lastDialogOpened,
     page,
   });
-}
-
-// How much a change of `delta` counted changes is, on a page of `elements` elements.
-function domChangeLevel(delta, elements) {
-  if (!(delta > 0)) {
-    return "none";
-  }
-  const many = Math.max(DOM_MANY_MIN, (Number(elements) || 0) * DOM_MANY_SHARE);
-  return delta >= many ? "many" : "some";
-}
-
-// The focused element as a reply line says it: its role, and its name in quotes when it has one.
-function describeFocus(focus) {
-  const role = String(focus.role || "").slice(0, 32) || "element";
-  const name = String(focus.name || "")
-    .replace(/\s+/g, " ")
-    .trim()
-    .slice(0, MAX_FOCUS_NAME_CHARS);
-  return name ? role + ' "' + name + '"' : role;
-}
-
-// The `changes` an action reports, from what was read before it and after it. Each key is there
-// only when its change happened, except `dom`, which says "none" too -- that is the answer an
-// agent most often needs. A tab whose document was replaced says "new document" and nothing about
-// focus, which belonged to the old one.
-function summarizeChanges(before, after) {
-  const changes = {};
-  if (
-    after.url !== undefined &&
-    before.url !== undefined &&
-    after.url !== before.url
-  ) {
-    changes.url = after.url;
-  }
-  if (
-    after.title !== undefined &&
-    before.title !== undefined &&
-    after.title !== before.title
-  ) {
-    changes.title = after.title;
-  }
-  if (after.dialogs > before.dialogs) {
-    changes.dialog = after.lastDialog
-      ? {
-          type: after.lastDialog.type,
-          message: after.lastDialog.message,
-          accepted: after.lastDialog.accepted,
-        }
-      : { opened: after.dialogs - before.dialogs };
-  }
-  if (after.errors > before.errors) {
-    changes.console_errors = after.errors - before.errors;
-  }
-  if (after.epoch !== before.epoch) {
-    changes.dom = "new document";
-    return changes;
-  }
-  if (before.page && after.page) {
-    changes.dom = domChangeLevel(
-      after.page.count - before.page.count,
-      after.page.elements,
-    );
-    if (after.page.focus && after.page.focusId !== before.page.focusId) {
-      changes.focus = describeFocus(after.page.focus);
-    }
-  }
-  return changes;
 }
 
 // The snapshot an action was asked to return: taken once the page has made no change for
@@ -4066,16 +3374,6 @@ function pruneByAge(list, now) {
   }
 }
 
-// Whether a page's window.open / link target and a new tab's address are the same request. A tab
-// Chrome has only just created for a link often has no address yet (measured: a target=_blank link
-// on a real site arrived blank, its navigation still to come), so a blank tab matches any request
-// -- the caller has already required that one of the session's own commands is running.
-function popupUrlsMatch(requested, tab) {
-  const created = String(tab.pendingUrl || tab.url || "");
-  const blank = (url) => url === "" || url === "about:blank";
-  return requested === created || blank(created);
-}
-
 // The browser's own record of which tab a link or script opened a tab from. It names the source
 // for every kind of opening -- a no-opener target=_blank link included -- so it is the first way a
 // popup is matched to the session whose page opened it; Page.windowOpen above is the fallback for
@@ -4766,18 +4064,6 @@ function leaseRecord(session) {
   };
 }
 
-// A [string, value] pair list read back from storage, keeping only well-formed pairs.
-function storedPairs(raw, valueOk) {
-  return Array.isArray(raw)
-    ? raw.filter(
-        (pair) =>
-          Array.isArray(pair) &&
-          typeof pair[0] === "string" &&
-          valueOk(pair[1]),
-      )
-    : [];
-}
-
 function persistLeases() {
   if (persistTimer !== null) {
     return;
@@ -4870,75 +4156,6 @@ async function loadLeases() {
   }
 }
 
-// -- File pickers -----------------------------------------------------------------
-//
-// Chrome refuses a native file dialog to a tab that is not the active tab of its window (measured:
-// the input's chooser is cancelled and the page gets a `cancel` event), and shows one over whatever
-// the user is doing when it is -- and an agent could not operate it either way. So while one of the
-// session's commands that can make a page ask for a file is running (and for a moment after), the
-// page's request is caught instead of shown: an <input type=file> through CDP's own file-chooser
-// interception, and the File System Access picker (showOpenFilePicker) through a stand-in the page
-// is given while the debugger is attached. browser_upload with no ref then answers it with the
-// agent's files. Outside that window nothing is caught: the user's own clicks on an upload button,
-// even in a tab the assistant holds, open the ordinary dialog.
-const PICKER_STATE_KEY = "__chrome_control_mcp_picker__";
-const PICKER_BINDING = "__chrome_control_mcp_picker_opened__";
-// How long a page's showOpenFilePicker call waits for the agent before it is answered the way a
-// dismissed dialog would be (AbortError). A dialog left open forever would leave the page's button
-// stuck.
-const PICKER_ABANDON_MS = 5 * 60000;
-
-// The stand-in for showOpenFilePicker. Runs in the page; closes over nothing. While disarmed it is
-// the browser's own picker, untouched.
-const FILE_PICKER_SHIM_SCRIPT =
-  "(function(){var K=" +
-  JSON.stringify(PICKER_STATE_KEY) +
-  ",B=" +
-  JSON.stringify(PICKER_BINDING) +
-  ";if(window[K]||typeof window.showOpenFilePicker!=='function'){return;}" +
-  "var nativePicker=window.showOpenFilePicker;" +
-  "var state={armed:false,pending:null,restore:function(){" +
-  "state.armed=false;" +
-  "if(state.pending){var p=state.pending;state.pending=null;" +
-  "p.reject(new DOMException('The user aborted a request.','AbortError'));}" +
-  "window.showOpenFilePicker=nativePicker;}};" +
-  "Object.defineProperty(window,K,{value:state});" +
-  "window.showOpenFilePicker=function showOpenFilePicker(options){" +
-  "if(!state.armed){return nativePicker.apply(this,arguments);}" +
-  "var multiple=Boolean(options&&options.multiple);" +
-  "return new Promise(function(resolve,reject){" +
-  "if(state.pending){state.pending.reject(new DOMException('The user aborted a request.','AbortError'));}" +
-  "var entry={resolve:resolve,reject:reject,multiple:multiple};state.pending=entry;" +
-  "setTimeout(function(){if(state.pending===entry){state.pending=null;" +
-  "reject(new DOMException('The user aborted a request.','AbortError'));}}," +
-  PICKER_ABANDON_MS +
-  ");try{window[B](JSON.stringify({multiple:multiple}));}catch(e){}});};})();";
-
-function filePickerShimScript() {
-  return FILE_PICKER_SHIM_SCRIPT;
-}
-
-const FILE_PICKER_ARM_TRUE =
-  "(function(){var s=window[" +
-  JSON.stringify(PICKER_STATE_KEY) +
-  "];if(s){s.armed=true;}})()";
-const FILE_PICKER_ARM_FALSE =
-  "(function(){var s=window[" +
-  JSON.stringify(PICKER_STATE_KEY) +
-  "];if(s){s.armed=false;}})()";
-const FILE_PICKER_RESTORE_SCRIPT =
-  "(function(){var s=window[" +
-  JSON.stringify(PICKER_STATE_KEY) +
-  "];if(s&&typeof s.restore==='function'){s.restore();}})()";
-
-function filePickerArmScript(armed) {
-  return armed ? FILE_PICKER_ARM_TRUE : FILE_PICKER_ARM_FALSE;
-}
-
-function filePickerRestoreScript() {
-  return FILE_PICKER_RESTORE_SCRIPT;
-}
-
 async function armFilePickers(session, tab) {
   try {
     await ensureAttached(session, tab.id);
@@ -5015,37 +4232,12 @@ function noteFileChooser(session, tab, chooser) {
   };
 }
 
-// -- Agent clipboards ---------------------------------------------------------------
-//
-// The operating system has one clipboard, and every agent and the user shared it: an agent's
-// Ctrl+V pasted whatever was last copied anywhere on the machine -- the user's own copy, or another
-// agent's -- and its copy replaced the user's. A page's own copy button was worse: agent tabs run
-// under focus emulation, so a background page believes it is focused, and Chrome lets a focused
-// page write the system clipboard. Chrome has no clipboard per tab or per extension, so each agent
-// gets one here instead, and nothing an agent does reaches the system clipboard at all.
-//
-// One per agent, keyed like its tab group: this session plus the agent name its tab was opened
-// with ("" for the session's shared group). Held in this worker's memory only -- never in
-// chrome.storage, never on disk -- bounded, and cleared when the agent lets go of its last tab or
-// the session is stood down (its server exited, or the user paused the bridge).
-//
-// Three ways in, one store:
-//   - the agent's own copy, cut and paste chords, which handlePressKey answers here instead of
-//     sending to Chrome as keys (which is what would read or write the system clipboard);
-//   - browser_clipboard, which writes, reads, clears, copies, cuts and pastes;
-//   - the page's clipboard API in a held tab, through a stand-in that asks this worker, honoured
-//     only while one of the agent's own input commands on that tab runs and for 2 s after.
-const CLIPBOARD_STATE_KEY = "__chrome_control_mcp_clipboard__";
-const CLIPBOARD_BINDING = "__chrome_control_mcp_clipboard_call__";
 // What one clipboard may hold. Text and markup are each bounded on their own; files share the
 // upload ceiling, since they cross the bridge the same way.
 const MAX_CLIPBOARD_TEXT_CHARS = 2 * 1024 * 1024;
 const MAX_CLIPBOARD_HTML_CHARS = 2 * 1024 * 1024;
 const MAX_CLIPBOARD_FILES = 10;
 const MAX_CLIPBOARD_TYPE_CHARS = 128;
-// How long a page's clipboard call waits for this worker before it is refused, so a page whose
-// tab was let go of mid-call is not left with a promise that never settles.
-const CLIPBOARD_PAGE_CALL_MS = 10000;
 // The commands during which (and for OPENER_GRACE_MS after) a page in that tab may use the
 // agent's clipboard: everything that delivers the agent's input, as a user's click or key press
 // would give the page activation, and the agent's own clipboard commands -- a page's paste handler
@@ -5130,518 +4322,6 @@ function forgetReleasedClipboards(session) {
       session.clipboards.delete(agent);
     }
   }
-}
-
-// The clipboard operation a chord performs, or null for any other chord. Copy, cut and paste with
-// Control or Command on every platform -- an agent rarely knows which one the browser runs on, and
-// either is what it means -- plus Insert and Delete's own clipboard chords, and the two ways of
-// asking for a paste without formatting.
-function clipboardChord(def, modifiers) {
-  const { shift, control, alt, meta } = MODIFIER_BITS;
-  const primary = modifiers === control || modifiers === meta;
-  const primaryShift =
-    modifiers === (control | shift) || modifiers === (meta | shift);
-  switch (def.code) {
-    case "KeyC":
-      return primary ? "copy" : null;
-    case "KeyX":
-      return primary ? "cut" : null;
-    case "KeyV":
-      if (primary) {
-        return "paste";
-      }
-      return primaryShift || modifiers === (meta | shift | alt)
-        ? "pastePlain"
-        : null;
-    case "Insert":
-      if (modifiers === control) {
-        return "copy";
-      }
-      return modifiers === shift ? "paste" : null;
-    case "Delete":
-      return modifiers === shift ? "cut" : null;
-    default:
-      return null;
-  }
-}
-
-// Runs in the page. Where a copy or paste lands: the focused element, followed through open shadow
-// roots and into the frames this document can reach. Focus inside a frame from another site is
-// reported rather than guessed past -- no script here can reach into it.
-function clipboardTargetFn() {
-  let doc = document;
-  let el = doc.activeElement;
-  for (let guard = 0; guard < 32 && el; guard += 1) {
-    if (el.shadowRoot && el.shadowRoot.activeElement) {
-      el = el.shadowRoot.activeElement;
-      continue;
-    }
-    if (el.tagName === "IFRAME" || el.tagName === "FRAME") {
-      let inner;
-      try {
-        inner = el.contentDocument;
-      } catch (_e) {
-        inner = null;
-      }
-      if (!inner) {
-        return { doc, el, crossFrame: true };
-      }
-      doc = inner;
-      el = inner.activeElement;
-      continue;
-    }
-    break;
-  }
-  return { doc, el: el || doc.body || doc.documentElement, crossFrame: false };
-}
-
-// Runs in the page, and inside the page's stand-in for execCommand. What a real copy (or cut) of
-// @p el in @p doc gives the clipboard. The page is asked first, exactly as a browser asks it: a copy
-// event carrying an empty DataTransfer, fired where the selection is. What the page put there is
-// believed when it cancelled the event -- that is how a page says "copy this instead". Otherwise the
-// selection is taken: the selected part of a text field, or the document's selection as text and
-// markup. A password field gives nothing, as it does to a real copy.
-function clipboardCaptureFn(doc, el, cut) {
-  const win = doc.defaultView;
-  const isField = (node) =>
-    Boolean(node) &&
-    (node.tagName === "TEXTAREA" ||
-      (node.tagName === "INPUT" &&
-        /^(text|search|url|tel|email|password|number)?$/i.test(
-          node.type || "",
-        )));
-  const selection = win.getSelection();
-  const anchor =
-    selection && selection.rangeCount > 0 ? selection.anchorNode : null;
-  const anchorEl = anchor
-    ? anchor.nodeType === 1
-      ? anchor
-      : anchor.parentElement
-    : null;
-  // The field whose text is selected. Usually the focused one; but the copy button every site
-  // builds -- a scratch textarea, select(), execCommand('copy') -- selects a field it never focuses,
-  // and the document selection then sits at that field, by itself or as a child of its parent.
-  let field = isField(el) ? el : null;
-  if (!field && isField(anchor)) {
-    field = anchor;
-  } else if (!field && anchorEl === anchor && anchor) {
-    const child = anchor.childNodes[selection.anchorOffset];
-    field = isField(child) ? child : null;
-  }
-  const target = field || anchorEl || el || doc.body;
-  const transfer = new win.DataTransfer();
-  const event = new win.ClipboardEvent(cut ? "cut" : "copy", {
-    clipboardData: transfer,
-    bubbles: true,
-    cancelable: true,
-    composed: true,
-  });
-  target.dispatchEvent(event);
-  if (event.defaultPrevented) {
-    return {
-      text: transfer.getData("text/plain"),
-      html: transfer.getData("text/html"),
-      from: "page",
-      editable: false,
-    };
-  }
-  if (field) {
-    if (String(field.type).toLowerCase() === "password") {
-      return { text: "", html: "", from: "selection", password: true };
-    }
-    const start = field.selectionStart;
-    const end = field.selectionEnd;
-    const picked =
-      typeof start === "number" && typeof end === "number" && end > start
-        ? field.value.slice(start, end)
-        : "";
-    return {
-      text: picked,
-      html: "",
-      from: "selection",
-      editable: !field.readOnly && !field.disabled,
-    };
-  }
-  if (!selection || selection.rangeCount === 0 || selection.isCollapsed) {
-    return { text: "", html: "", from: "selection", editable: false };
-  }
-  const box = doc.createElement("div");
-  for (let i = 0; i < selection.rangeCount; i += 1) {
-    box.appendChild(selection.getRangeAt(i).cloneContents());
-  }
-  return {
-    text: selection.toString(),
-    html: box.innerHTML,
-    from: "selection",
-    editable: Boolean(anchorEl && anchorEl.isContentEditable),
-  };
-}
-
-// Runs in the page: the agent's copy or cut, from wherever focus is.
-function agentCopyFn(findTarget, capture, cut, maxText, maxHtml) {
-  const spot = findTarget();
-  if (spot.crossFrame) {
-    return { crossFrame: true };
-  }
-  const got = capture(spot.doc, spot.el, cut);
-  if (got.text.length > maxText || got.html.length > maxHtml) {
-    return { tooLarge: true };
-  }
-  return got;
-}
-
-// Runs in the page. A real paste of @p clip into whatever has focus: a paste event carrying it --
-// where nearly every editor and every "paste an image anywhere" page reads a paste -- and then,
-// for an editable region whose page did not take the paste event, a beforeinput of type
-// insertFromPaste with the same data, which is where some editors read it instead. Text the page
-// took from neither is inserted by the caller with a trusted Input.insertText. Markup is only ever
-// offered to the page's own handlers, which sanitize it as they would a real paste; nothing here
-// inserts it.
-function agentPasteFn(findTarget, clip) {
-  const spot = findTarget();
-  if (spot.crossFrame) {
-    return { handled: "none", crossFrame: true, editable: true, field: true };
-  }
-  const { doc, el } = spot;
-  const win = doc.defaultView;
-  const transfer = new win.DataTransfer();
-  if (clip.text) {
-    transfer.setData("text/plain", clip.text);
-  }
-  if (clip.html) {
-    transfer.setData("text/html", clip.html);
-  }
-  for (const file of clip.files) {
-    const binary = win.atob(file.data);
-    const bytes = new Uint8Array(binary.length);
-    for (let i = 0; i < binary.length; i += 1) {
-      bytes[i] = binary.charCodeAt(i);
-    }
-    transfer.items.add(new win.File([bytes], file.name, { type: file.type }));
-  }
-  const target = {
-    tag: String(el.tagName || "")
-      .toLowerCase()
-      .slice(0, 40),
-    id: String(el.id || "").slice(0, 120),
-  };
-  const paste = new win.ClipboardEvent("paste", {
-    clipboardData: transfer,
-    bubbles: true,
-    cancelable: true,
-    composed: true,
-  });
-  el.dispatchEvent(paste);
-  if (paste.defaultPrevented) {
-    return { handled: "page", via: "paste", target };
-  }
-  const field =
-    el.tagName === "TEXTAREA" ||
-    (el.tagName === "INPUT" &&
-      /^(text|search|url|tel|email|password|number)?$/i.test(el.type || ""));
-  if (field) {
-    return {
-      handled: "none",
-      editable: !el.readOnly && !el.disabled,
-      field: true,
-      target,
-    };
-  }
-  if (!el.isContentEditable) {
-    return { handled: "none", editable: false, target };
-  }
-  const before = new win.InputEvent("beforeinput", {
-    inputType: "insertFromPaste",
-    dataTransfer: transfer,
-    bubbles: true,
-    cancelable: true,
-    composed: true,
-  });
-  el.dispatchEvent(before);
-  if (before.defaultPrevented) {
-    return { handled: "page", via: "beforeinput", target };
-  }
-  return { handled: "none", editable: true, field: false, target };
-}
-
-// Runs in the page, in every document of a held tab and in each frame of it the page can reach.
-// The page's clipboard API, answered by this worker through the binding -- so a page's copy or
-// paste button in an agent's tab uses that agent's clipboard and never the system's. Installed on
-// the prototypes, so Clipboard.prototype.writeText.call(...) cannot step around it. Its restore()
-// puts the browser's own functions back when the tab is handed back, and arm() reinstates these
-// when it is held again.
-function clipboardStandInFn(KEY, BINDING, capture, CALL_MS) {
-  const build = (win) => {
-    // Capture intrinsics at install time so page scripts cannot tamper with
-    // Promise/Map/JSON/atob/ClipboardItem/setTimeout after installation.
-    const WinPromise = win.Promise;
-    const WinFileReader = win.FileReader;
-    const WinMap = win.Map;
-    const WinDOMException = win.DOMException;
-    const WinUint8Array = win.Uint8Array;
-    const WinBlob = win.Blob;
-    const WinClipboardItem = win.ClipboardItem;
-    const winAtob = win.atob.bind(win);
-    const winSetTimeout = win.setTimeout.bind(win);
-    const winClearTimeout = win.clearTimeout.bind(win);
-    const jsonStringify = win.JSON.stringify;
-    const defineProperty = win.Object.defineProperty;
-    const objectAssign = win.Object.assign;
-    const objectKeys = win.Object.keys;
-    const objectFreeze = win.Object.freeze;
-    const arrayFrom = win.Array.from;
-    const clipProto = win.Clipboard && win.Clipboard.prototype;
-    const docProto = win.Document && win.Document.prototype;
-    const originals = {};
-    const owners = {};
-    for (const name of ["writeText", "write", "readText", "read"]) {
-      if (clipProto && typeof clipProto[name] === "function") {
-        originals[name] = clipProto[name];
-        owners[name] = clipProto;
-      }
-    }
-    if (docProto && typeof docProto.execCommand === "function") {
-      originals.execCommand = docProto.execCommand;
-      owners.execCommand = docProto;
-    }
-    const pending = new WinMap();
-    let seq = 0;
-    const refusal = () =>
-      new WinDOMException(
-        "Clipboard access is not allowed here.",
-        "NotAllowedError",
-      );
-    const ask = (payload) =>
-      new WinPromise((resolve, reject) => {
-        seq += 1;
-        const id = seq;
-        const timer = winSetTimeout(() => {
-          if (pending.delete(id)) {
-            reject(refusal());
-          }
-        }, CALL_MS);
-        pending.set(id, { resolve, reject, timer });
-        try {
-          win[BINDING](jsonStringify(objectAssign({ id }, payload)));
-        } catch (_e) {
-          pending.delete(id);
-          winClearTimeout(timer);
-          reject(refusal());
-        }
-      });
-    const toBase64 = (blob) =>
-      new WinPromise((resolve, reject) => {
-        const reader = new WinFileReader();
-        reader.onload = () =>
-          resolve(String(reader.result).replace(/^data:[^,]*,/, ""));
-        reader.onerror = () => reject(reader.error);
-        reader.readAsDataURL(blob);
-      });
-    const fromBase64 = (data) => {
-      const binary = winAtob(data);
-      const bytes = new WinUint8Array(binary.length);
-      for (let i = 0; i < binary.length; i += 1) {
-        bytes[i] = binary.charCodeAt(i);
-      }
-      return bytes;
-    };
-    const replacements = {
-      writeText(text) {
-        return ask({ op: "write", text: String(text) }).then(() => undefined);
-      },
-      write(items) {
-        const payload = { op: "write", text: "", html: "", files: [] };
-        const reads = [];
-        for (const item of arrayFrom(items || [])) {
-          for (const type of arrayFrom(item.types || [])) {
-            reads.push(
-              item.getType(type).then((blob) => {
-                if (type === "text/plain") {
-                  return blob.text().then((value) => {
-                    payload.text = value;
-                  });
-                }
-                if (type === "text/html") {
-                  return blob.text().then((value) => {
-                    payload.html = value;
-                  });
-                }
-                return toBase64(blob).then((data) => {
-                  payload.files.push({
-                    type,
-                    name: "clipboard." + (type.split("/")[1] || "bin"),
-                    data,
-                  });
-                });
-              }),
-            );
-          }
-        }
-        return WinPromise.all(reads)
-          .then(() => ask(payload))
-          .then(() => undefined);
-      },
-      readText() {
-        return ask({ op: "read" }).then((clip) => (clip && clip.text) || "");
-      },
-      read() {
-        return ask({ op: "read" }).then((clip) => {
-          const items = [];
-          const parts = {};
-          if (clip && clip.text) {
-            parts["text/plain"] = new WinBlob([clip.text], {
-              type: "text/plain",
-            });
-          }
-          if (clip && clip.html) {
-            parts["text/html"] = new WinBlob([clip.html], {
-              type: "text/html",
-            });
-          }
-          if (objectKeys(parts).length > 0) {
-            try {
-              items.push(new WinClipboardItem(parts));
-            } catch (_e) {
-              // Ignore unsupported ClipboardItem representation.
-            }
-          }
-          for (const file of (clip && clip.files) || []) {
-            try {
-              items.push(
-                new WinClipboardItem({
-                  [file.type]: new WinBlob([fromBase64(file.data)], {
-                    type: file.type,
-                  }),
-                }),
-              );
-            } catch (_e) {
-              // Skip MIME types ClipboardItem rejects instead of failing the whole read.
-            }
-          }
-          return items;
-        });
-      },
-      execCommand(command, ...rest) {
-        const name = String(command).toLowerCase();
-        if (name !== "copy" && name !== "cut") {
-          return originals.execCommand.call(this, command, ...rest);
-        }
-        // Synchronous, as the browser's own is: the page's copy handlers run now, and what they or
-        // the selection give is sent on. Whether the agent's clipboard takes it is decided by the
-        // worker, which refuses it outside the agent's own commands.
-        const doc = this;
-        let el = doc.activeElement;
-        while (el && el.shadowRoot && el.shadowRoot.activeElement) {
-          el = el.shadowRoot.activeElement;
-        }
-        const got = capture(doc, el || doc.body, name === "cut");
-        if (!got.text && !got.html) {
-          return false;
-        }
-        if (name === "cut" && got.editable && got.from === "selection") {
-          originals.execCommand.call(doc, "delete");
-        }
-        ask({ op: "write", text: got.text, html: got.html }).catch(() => {});
-        return true;
-      },
-    };
-    const apply = (on) => {
-      for (const name of objectKeys(originals)) {
-        defineProperty(owners[name], name, {
-          value: on ? replacements[name] : originals[name],
-          writable: true,
-          enumerable: true,
-          configurable: true,
-        });
-      }
-    };
-    const state = objectFreeze({
-      settle(id, ok, value) {
-        const entry = pending.get(id);
-        if (!entry) {
-          return;
-        }
-        pending.delete(id);
-        winClearTimeout(entry.timer);
-        if (ok) {
-          entry.resolve(value);
-        } else {
-          entry.reject(refusal());
-        }
-      },
-      restore() {
-        apply(false);
-        for (const entry of pending.values()) {
-          winClearTimeout(entry.timer);
-          entry.reject(refusal());
-        }
-        pending.clear();
-      },
-      arm() {
-        apply(true);
-      },
-    });
-    defineProperty(win, KEY, { value: state });
-    apply(true);
-  };
-  const install = (win) => {
-    try {
-      if (win[KEY]) {
-        win[KEY].arm();
-      } else {
-        build(win);
-      }
-    } catch (_e) {
-      // A frame from another site, or one being torn down: nothing here can reach it.
-    }
-    try {
-      for (let i = 0; i < win.frames.length; i += 1) {
-        install(win.frames[i]);
-      }
-    } catch (_e) {
-      // The frame list of a window going away.
-    }
-  };
-  install(window);
-}
-
-const CLIPBOARD_STAND_IN_SCRIPT =
-  "(" +
-  clipboardStandInFn.toString() +
-  ")(" +
-  JSON.stringify(CLIPBOARD_STATE_KEY) +
-  "," +
-  JSON.stringify(CLIPBOARD_BINDING) +
-  "," +
-  clipboardCaptureFn.toString() +
-  "," +
-  CLIPBOARD_PAGE_CALL_MS +
-  ")";
-
-function clipboardStandInScript() {
-  return CLIPBOARD_STAND_IN_SCRIPT;
-}
-
-// Runs in the page: the browser's own clipboard functions back, in this document and in every
-// frame of it the page can reach.
-function clipboardRestoreFn(KEY) {
-  const restore = (win) => {
-    try {
-      if (win[KEY]) {
-        win[KEY].restore();
-      }
-    } catch (_e) {
-      // A frame from another site never had the stand-in.
-    }
-    try {
-      for (let i = 0; i < win.frames.length; i += 1) {
-        restore(win.frames[i]);
-      }
-    } catch (_e) {
-      // The frame list of a window going away.
-    }
-  };
-  restore(window);
 }
 
 // Put the page's own clipboard functions back. With the debugger still attached, through it;
@@ -6389,17 +5069,6 @@ chrome.debugger.onDetach.addListener((source) => {
   }
 });
 
-// A JavaScript dialog (alert/confirm/prompt/beforeunload) PAUSES the page until CDP answers
-// it; with the Page domain enabled we must respond or every later command on the tab wedges.
-// Default by type: alert only has OK (accept just closes it), and beforeunload accepts so a
-// navigation the automation is driving is not blocked; confirm/prompt DISMISS (cancel) so a
-// page can never auto-confirm a destructive action -- the model opts into acceptance per
-// dialog via browser_dialog. A page cannot escalate through this: it only ever gets its own
-// default, or an accept the model explicitly armed (an input-gated tool).
-function defaultDialogAccept(type) {
-  return type === "alert" || type === "beforeunload";
-}
-
 // A paused request that could not be resumed stalls the page on that resource. Keep the newest
 // such failure so browser_http_auth can surface it; discarding it leaves a hung page with nothing
 // anywhere that explains why.
@@ -6864,566 +5533,6 @@ function requireSnapshotTab(session, tabId) {
 
 // -- snapshot: accessibility roles/names joined with DOM-snapshot geometry ----
 
-function axValue(v) {
-  return v && v.value !== undefined && v.value !== null ? String(v.value) : "";
-}
-
-// Null-prototype, because the keys are property NAMES arriving from the accessibility tree
-// and the values are read back by name a few lines later. On a plain object literal, a
-// property named "__proto__" would set this map's prototype instead of becoming an own key,
-// and every later lookup for a state the page never set would resolve through an object the
-// page chose. Chrome populates these names from its own AXPropertyName enum rather than from
-// page strings, so this is defence in depth rather than a live hole -- but a null prototype
-// costs nothing and removes the question.
-function indexProps(properties) {
-  const map = Object.create(null);
-  for (const p of properties || []) {
-    if (p && p.name && p.value) {
-      map[p.name] = p.value.value;
-    }
-  }
-  return map;
-}
-
-// One DOMSnapshot gives every node's backendNodeId + layout bounds in a single call,
-// so geometry is a map lookup instead of an N-round-trip DOM.getBoxModel per node.
-// captureSnapshot returns ONE document per same-process frame (main at [0], same-origin
-// iframes at [1..]); getFullAXTree stitches those same-process subframes into one tree,
-// so their nodes need geometry too. Merge EVERY document -- backendNodeId is unique
-// tab-wide, so a single map keyed by it has no cross-document collisions.
-// Insert the rounded layout box of every node in one document into `map`, keyed by backend node id.
-// Split out of buildBoundsMap so the per-document guards and the per-node loop stay individually
-// under the complexity limit; behavior is identical to the previous single nested loop.
-function addNodeBounds(map, backendIds, nodeIndex, bounds) {
-  for (let i = 0; i < nodeIndex.length; i++) {
-    const backend = backendIds[nodeIndex[i]];
-    const b = bounds[i];
-    if (backend === undefined || !b) {
-      continue;
-    }
-    map.set(backend, {
-      x: Math.round(b[0]),
-      y: Math.round(b[1]),
-      width: Math.round(b[2]),
-      height: Math.round(b[3]),
-    });
-  }
-}
-
-// Whether a node carries one of the pointer handler attributes above. Attributes arrive as a
-// flat [nameIndex, valueIndex, ...] run of string-table indices. When handlerAttrIndices is
-// pre-computed for a snapshot, checks membership in O(1) without per-node string allocations.
-function hasPointerHandlerAttr(attributes, strings, handlerAttrIndices) {
-  if (!attributes) {
-    return false;
-  }
-  if (handlerAttrIndices) {
-    if (handlerAttrIndices.size === 0) {
-      return false;
-    }
-    for (let i = 0; i + 1 < attributes.length; i += 2) {
-      if (handlerAttrIndices.has(attributes[i])) {
-        return true;
-      }
-    }
-    return false;
-  }
-  for (let i = 0; i + 1 < attributes.length; i += 2) {
-    if (
-      POINTER_HANDLER_ATTRS.has(String(strings[attributes[i]]).toLowerCase())
-    ) {
-      return true;
-    }
-  }
-  return false;
-}
-
-// The node indices in one document whose computed cursor is "pointer". Styles arrive parallel
-// to layout.nodeIndex, one array per node in the order captureSnapshot was asked for them --
-// "cursor" is the only one asked for, so it is always element 0.
-function pointerNodesOfDocument(doc, pointerStringIndices) {
-  const pointerNodes = new Set();
-  if (pointerStringIndices.size === 0) {
-    return pointerNodes;
-  }
-  const layout = (doc && doc.layout) || {};
-  const nodeIndex = layout.nodeIndex || [];
-  const styles = layout.styles || [];
-  for (let i = 0; i < nodeIndex.length; i++) {
-    const style = styles[i];
-    if (style && style.length > 0 && pointerStringIndices.has(style[0])) {
-      pointerNodes.add(nodeIndex[i]);
-    }
-  }
-  return pointerNodes;
-}
-
-// Why one node in a document counts as wired to the pointer, or null if nothing says it is.
-//
-// cursor is an INHERITED property: a card with cursor:pointer hands it to every descendant, and
-// promoting on the computed value alone turns one clickable card into a ref for the card, its
-// heading, its paragraph and its image. Measured, not assumed -- a child inside a pointer card
-// reports "pointer" itself. Comparing against the parent is what keeps the outermost element,
-// which is the one a click belongs on.
-function wiredReasonFor(
-  index,
-  nodes,
-  pointerNodes,
-  strings,
-  handlerAttrIndices,
-  clickable,
-) {
-  if (clickable.has(index)) {
-    return "click";
-  }
-  if (
-    hasPointerHandlerAttr(
-      (nodes.attributes || [])[index],
-      strings,
-      handlerAttrIndices,
-    )
-  ) {
-    return "hover";
-  }
-  const parent = (nodes.parentIndex || [])[index];
-  if (pointerNodes.has(index) && !pointerNodes.has(parent)) {
-    return "pointer";
-  }
-  return null;
-}
-
-// What Chrome already knows about which elements answer the pointer, read out of the SAME
-// DOMSnapshot the geometry comes from -- no extra round trip, no evaluation in the page.
-//
-// This exists because a real page builds its controls out of divs. To the accessibility tree a
-// div with a click handler is "generic" with no name, which the capture drops and the renderer
-// would drop again -- so the model was shown scenery where the page had a button, and the only
-// way to reach it was browser_click_at with a pixel read off a screenshot.
-function buildActionableMap(snapshot) {
-  const map = new Map();
-  const strings = (snapshot && snapshot.strings) || [];
-  const pointerStringIndices = new Set();
-  const handlerAttrIndices = new Set();
-  for (let i = 0; i < strings.length; i++) {
-    const raw = strings[i];
-    if (typeof raw !== "string") {
-      continue;
-    }
-    if (raw === "pointer") {
-      pointerStringIndices.add(i);
-    } else if (
-      (raw.charCodeAt(0) === 111 || raw.charCodeAt(0) === 79) &&
-      POINTER_HANDLER_ATTRS.has(raw.toLowerCase())
-    ) {
-      handlerAttrIndices.add(i);
-    }
-  }
-  for (const doc of (snapshot && snapshot.documents) || []) {
-    const nodes = (doc && doc.nodes) || {};
-    const backendIds = nodes.backendNodeId || [];
-    // isClickable is RareBooleanData: the node indices that are true, and nothing for the rest.
-    const clickable = new Set(
-      (nodes.isClickable && nodes.isClickable.index) || [],
-    );
-    const pointerNodes = pointerNodesOfDocument(doc, pointerStringIndices);
-    for (let i = 0; i < backendIds.length; i++) {
-      const backend = backendIds[i];
-      if (backend === undefined || map.has(backend)) {
-        continue;
-      }
-      const reason = wiredReasonFor(
-        i,
-        nodes,
-        pointerNodes,
-        strings,
-        handlerAttrIndices,
-        clickable,
-      );
-      if (reason) {
-        map.set(backend, reason);
-      }
-    }
-  }
-  return map;
-}
-
-function buildBoundsMap(snapshot) {
-  const map = new Map();
-  const documents = (snapshot && snapshot.documents) || [];
-  for (const doc of documents) {
-    if (!doc || !doc.nodes || !doc.layout) {
-      continue;
-    }
-    const layout = doc.layout;
-    addNodeBounds(
-      map,
-      doc.nodes.backendNodeId || [],
-      layout.nodeIndex || [],
-      layout.bounds || [],
-    );
-  }
-  return map;
-}
-
-// The backend ids of the main document's nodes. DOMSnapshot lists the main frame's document
-// first; a same-process subframe's layout boxes are in its own document's coordinates, so only
-// these can be compared with the viewport.
-function mainDocumentBackends(snapshot) {
-  const doc = snapshot && snapshot.documents && snapshot.documents[0];
-  const ids = doc && doc.nodes && doc.nodes.backendNodeId;
-  return new Set(Array.isArray(ids) ? ids : []);
-}
-
-// The part of the main document on screen, in its own (CSS px) coordinates: the layout viewport's
-// scroll plus a pinch's offset inside it, at the pinch's size.
-function visibleRect(state) {
-  return {
-    x: state.scrollX + state.offsetX,
-    y: state.scrollY + state.offsetY,
-    width: state.width / state.scale,
-    height: state.height / state.scale,
-  };
-}
-
-// Mark every main-document record wholly outside the visible rect. A record with no box, or from a
-// subframe, says nothing about where it is and is left unmarked -- read as on screen.
-function markOffscreen(nodes, mainBackends, rect) {
-  for (const rec of nodes) {
-    const box = rec.bounds;
-    if (!box || !mainBackends.has(rec.backendNodeId)) {
-      continue;
-    }
-    if (
-      box.x + box.width <= rect.x ||
-      box.x >= rect.x + rect.width ||
-      box.y + box.height <= rect.y ||
-      box.y >= rect.y + rect.height
-    ) {
-      rec.offscreen = true;
-    }
-  }
-}
-
-function isEditableRole(role) {
-  return role === "textbox" || role === "searchbox";
-}
-
-// An ARIA state that is present but false is not the same fact as one that is absent, so
-// these helpers only ever ADD a field. A caller reading a missing field learns "the page did
-// not say", which is the honest answer, rather than a fabricated false.
-const axTruthy = (v) => v === true || v === "true" || v === "mixed";
-
-// ARIA `checked` is TRI-state. "mixed" is a partially-checked control (the "select all" whose
-// children are split), which is neither checked nor unchecked: collapsing it either way states
-// something about the control that is not true, so it is reported as its own field and the
-// boolean is left absent -- the outline then makes no claim it cannot support.
-function axApplyCheckedState(props, rec) {
-  if (props.checked === "mixed") {
-    rec.mixed = true;
-  } else if (props.checked !== undefined) {
-    rec.checked = props.checked === true || props.checked === "true";
-  }
-}
-
-// The states that are simply "present and true" become one row each. Written as data rather
-// than as a branch per state so that adding an ARIA state is a table entry, and so the shape
-// of the check is visible side by side instead of spread over fifteen conditionals.
-const AX_STATE_FLAGS = [
-  { prop: "disabled", field: "disabled", when: (v) => v === true },
-  { prop: "readonly", field: "readonly", when: (v) => v === true },
-  { prop: "required", field: "required", when: (v) => v === true },
-  { prop: "busy", field: "busy", when: (v) => v === true },
-  { prop: "selected", field: "selected", when: axTruthy },
-  { prop: "pressed", field: "pressed", when: axTruthy },
-  // "invalid" carries a reason string ("spelling", "grammar"), so anything that is not
-  // absent and not an explicit false counts as invalid.
-  {
-    prop: "invalid",
-    field: "invalid",
-    when: (v) => v !== undefined && v !== false && v !== "false",
-  },
-];
-
-// ARIA state, so the model can read expanded/selected/pressed/validity without a round-trip.
-function axApplyStateFlags(props, role, rec) {
-  for (const flag of AX_STATE_FLAGS) {
-    if (flag.when(props[flag.prop])) {
-      rec[flag.field] = true;
-    }
-  }
-  if (
-    isEditableRole(role) ||
-    (props.editable !== undefined && props.editable !== false)
-  ) {
-    rec.editable = true;
-  }
-  axApplyCheckedState(props, rec);
-  // expanded is reported as a real boolean rather than only when true, because a collapsed
-  // control and a control with no expanded state are different facts to a caller.
-  if (props.expanded !== undefined && props.expanded !== "undefined") {
-    rec.expanded = axTruthy(props.expanded);
-  }
-}
-
-// The live value of inputs, sliders and spinbuttons.
-function axApplyValueFields(node, props, rec) {
-  const currentValue = node.value && node.value.value;
-  if (
-    currentValue !== undefined &&
-    currentValue !== null &&
-    currentValue !== ""
-  ) {
-    // A silently sliced value reads as the whole value; mark the cut like every other capped
-    // field in this file so a longer entry is not mistaken for the control's full contents.
-    const raw = String(currentValue);
-    rec.value = raw.slice(0, AX_VALUE_MAX_CHARS);
-    if (raw.length > AX_VALUE_MAX_CHARS) {
-      rec.value_truncated = true;
-    }
-  }
-  if (
-    typeof props.valuemin === "number" &&
-    typeof props.valuemax === "number"
-  ) {
-    rec.valuemin = props.valuemin;
-    rec.valuemax = props.valuemax;
-  }
-}
-
-function axApplyGeometry(node, boundsByBackend, rec) {
-  if (typeof node.backendDOMNodeId !== "number") {
-    return;
-  }
-  rec.backendNodeId = node.backendDOMNodeId;
-  const b = boundsByBackend.get(node.backendDOMNodeId);
-  if (b) {
-    rec.bounds = b;
-  }
-}
-
-// A box worth aiming at. A node with no layout entry, or one laid out to nothing, is not
-// something a click or a hover could be pointed at however it was wired -- and admitting those
-// would spend the node budget on elements no tool can use.
-function hasUsableBox(boundsByBackend, backend) {
-  const box = backend === null ? null : boundsByBackend.get(backend);
-  return Boolean(box) && box.width > 0 && box.height > 0;
-}
-
-function axNodeToCapture(node, depth, boundsByBackend, wiredByBackend) {
-  if (node.ignored) {
-    return null;
-  }
-  const role = axValue(node.role).toLowerCase();
-  const name = axValue(node.name);
-  const props = indexProps(node.properties);
-  const focusable = props.focusable === true;
-  const backend =
-    typeof node.backendDOMNodeId === "number" ? node.backendDOMNodeId : null;
-  const byRole =
-    INTERACTABLE_ROLES.has(role) || (focusable && !STRUCTURAL_ROLES.has(role));
-  // What the page wired to the pointer, for the elements whose role and focusability say
-  // nothing. Only ones with a box, and only when the role has not already earned the ref.
-  const wired =
-    byRole || !hasUsableBox(boundsByBackend, backend)
-      ? null
-      : wiredByBackend.get(backend) || null;
-  const interactable = byRole || wired !== null;
-  // Structural, unnamed, non-interactable filler is dropped by the C++ renderer anyway
-  // (roleIsStructuralNoise); not emitting it here keeps the node budget for content the
-  // model can actually see or act on.
-  if (!interactable && !name && STRUCTURAL_ROLES.has(role)) {
-    return null;
-  }
-  const rec = {
-    role,
-    name,
-    depth,
-    interactable,
-    visible: props.hidden !== true,
-  };
-  if (wired !== null) {
-    // Why this one carries a ref when its role says "generic". The renderer whitelists the
-    // three values; it is never shown as free text.
-    rec.wired = wired;
-  }
-  axApplyGeometry(node, boundsByBackend, rec);
-  axApplyStateFlags(props, role, rec);
-  axApplyValueFields(node, props, rec);
-  return rec;
-}
-
-// Walk the AX tree in document (pre-order) order, tracking depth, emitting the capture
-// nodes the C++ renderSnapshot consumes.
-// The roots of the AX tree are the nodes no other node lists as a child.
-function axRootsOf(axNodes) {
-  const childOf = new Set();
-  for (const n of axNodes) {
-    for (const c of n.childIds || []) {
-      childOf.add(c);
-    }
-  }
-  return axNodes.filter((n) => !childOf.has(n.nodeId));
-}
-
-// Push a node's resolvable children onto the DFS stack. pop() is LIFO, so children go on in REVERSE
-// to come off in document order -- the same reason the roots are seeded in reverse. Pushed forward,
-// the LAST child is walked first and its subtree can spend the whole node budget, truncating an
-// earlier sibling out of the outline while `truncated` gives no hint which part is missing.
-function pushChildren(stack, node, byId, depth) {
-  const kids = (node.childIds || [])
-    .map((cid) => byId.get(cid))
-    .filter(Boolean);
-  for (let i = kids.length - 1; i >= 0; i--) {
-    stack.push({ node: kids[i], depth: depth + 1 });
-  }
-}
-
-// Depth-first walk of the seeded roots, emitting capture records in document order. The emitted cap
-// (MAX_CAPTURE_NODES) does not bound the WALK on its own -- axNodeToCapture drops unnamed structural
-// filler, so a tree of a million <div>s is traversed in full while `out` stays tiny, a
-// page-controlled way to hold the single command channel busy past the transport deadline. The
-// visit cap bounds that; either bound biting leaves the stack non-empty, reporting the outline as
-// partial rather than whole.
-function walkAxTree(roots, byId, boundsByBackend, wiredByBackend) {
-  const out = [];
-  const seen = new Set();
-  const stack = [];
-  for (let i = roots.length - 1; i >= 0; i--) {
-    stack.push({ node: roots[i], depth: 0 });
-  }
-  let visited = 0;
-  const maxVisits = 20 * MAX_CAPTURE_NODES;
-  while (
-    stack.length &&
-    out.length < MAX_CAPTURE_NODES &&
-    visited < maxVisits
-  ) {
-    visited++;
-    const { node, depth } = stack.pop();
-    if (!node || seen.has(node.nodeId)) {
-      continue;
-    }
-    seen.add(node.nodeId);
-    const rec = axNodeToCapture(node, depth, boundsByBackend, wiredByBackend);
-    if (rec) {
-      out.push(rec);
-    }
-    pushChildren(stack, node, byId, depth);
-  }
-  // A non-empty stack means we hit a cap and dropped the rest of the tree; the caller must tell the
-  // model the outline is partial rather than present it as whole.
-  return { nodes: out, truncated: stack.length > 0 };
-}
-
-function buildNodes(axTree, boundsByBackend, wiredByBackend) {
-  const axNodes = (axTree && axTree.nodes) || [];
-  const byId = new Map(axNodes.map((n) => [n.nodeId, n]));
-  return walkAxTree(
-    axRootsOf(axNodes),
-    byId,
-    boundsByBackend,
-    wiredByBackend || new Map(),
-  );
-}
-
-// Count every frame in the tree Chrome reports for the tab.
-function countFrames(frameTree) {
-  if (!frameTree) {
-    return 0;
-  }
-  let total = 1;
-  for (const child of frameTree.childFrames || []) {
-    total += countFrames(child);
-  }
-  return total;
-}
-
-// DOMSnapshot's documentURL keeps the "#fragment" (it mirrors document.URL), but
-// Page.getFrameTree's frame.url drops it (the fragment is a separate frame.urlFragment we
-// never read). Compare both sides fragment-insensitively, or a page at ".../docs#intro"
-// with no iframes would see its own main frame falsely listed as an omitted cross-origin one.
-function stripFragment(url) {
-  return String(url).split("#")[0];
-}
-
-// The document URLs the single capture DID reach (main frame + same-process subframes),
-// fragment-stripped. DOMSnapshot stores documentURL as an index into the shared string table.
-function sameProcessUrls(snapshot) {
-  const urls = new Set();
-  const strings = (snapshot && snapshot.strings) || [];
-  for (const doc of (snapshot && snapshot.documents) || []) {
-    if (
-      doc &&
-      typeof doc.documentURL === "number" &&
-      strings[doc.documentURL] != null
-    ) {
-      urls.add(stripFragment(strings[doc.documentURL]));
-    }
-  }
-  return urls;
-}
-
-function collectFrameUrls(frameTree, out) {
-  if (!frameTree || !frameTree.frame) {
-    return;
-  }
-  if (frameTree.frame.url) {
-    out.push(frameTree.frame.url);
-  }
-  for (const child of frameTree.childFrames || []) {
-    collectFrameUrls(child, out);
-  }
-}
-
-// Deduplicate http(s) frame URLs into a capped list, reporting whether the cap cut it. Only
-// http(s), so the model gets frames it can actually navigate to. Scanning continues past the cap
-// instead of breaking, so truncated reflects frames genuinely left out rather than every
-// duplicate or non-http entry that happened to trail the list.
-function capFrameUrls(urls, covered) {
-  const omitted = [];
-  const seen = new Set();
-  let truncated = false;
-  for (const url of urls) {
-    const key = stripFragment(url);
-    if (
-      !/^https?:\/\//i.test(url) ||
-      (covered && covered.has(key)) ||
-      seen.has(key)
-    ) {
-      continue;
-    }
-    seen.add(key);
-    if (omitted.length >= MAX_OMITTED_FRAMES) {
-      truncated = true;
-      continue;
-    }
-    omitted.push(url); // the original (already fragmentless) URL, navigable as-is
-  }
-  return { frames: omitted, truncated };
-}
-
-// The http(s) frames present in the tab but NOT covered by the same-process capture, i.e.
-// the cross-origin (out-of-process) iframes whose content is missing.
-function collectOmittedFrames(snapshot, frameTree) {
-  const covered = sameProcessUrls(snapshot);
-  const all = [];
-  collectFrameUrls(frameTree, all);
-  return capFrameUrls(all, covered);
-}
-
-// <audio>/<video> elements are frequently absent or unnamed in the AX tree (no native
-// controls), so the model gets no ref to drive browser_media. Surface them directly from
-// the DOM (by tag) as ref'd capture nodes, deduped against what the AX pass already emitted.
-// Each element costs its own serial DOM.describeNode round trip and the list is page-controlled,
-// so it is capped twice: at a fixed ceiling (a page can trivially carry 50,000 <video> tags, and
-// 50,000 round trips outlive the bridge's I/O deadline and tear the connection down) and at
-// whatever is left of the snapshot's node budget. A cap that bit is reported, never hidden.
-const MAX_MEDIA_NODES = 100;
-// The same ceiling, for the same reason, on the file inputs collected below: each costs a serial
-// round trip and the count is the page's to choose. Lower, because a page with more than a few
-// dozen file inputs is not a page anyone is uploading to by name.
-const MAX_FILE_INPUT_NODES = 50;
-
 async function collectMediaNodes(tabId, existing, rootNodeId = null) {
   const have = new Set(
     existing
@@ -7683,18 +5792,6 @@ async function captureSnapshot(session, tabId) {
 
 // -- read --------------------------------------------------------------------
 
-// The read format the caller asked for. An unrecognized value is not a request for text: mapping
-// "markdown" or "HTML" onto text silently answers a different question than the one asked.
-function readFormat(args) {
-  if (!args || args.format === undefined || args.format === null) {
-    return "text";
-  }
-  if (args.format !== "text" && args.format !== "html") {
-    throw new Error('browser_read format must be "text" or "html".');
-  }
-  return args.format;
-}
-
 // The subframes the read did NOT cover. innerText/outerHTML are properties of the MAIN document,
 // so an iframe's content is absent from both -- and for embedded apps (docs viewers, chat
 // widgets, payment frames) that is where the content lives. Reporting the omission is what keeps
@@ -7727,92 +5824,6 @@ async function readOmittedFrames(tabId) {
     omittedFrames: cut.frames,
     omittedFramesTruncated: cut.truncated,
   };
-}
-
-// The part of the page a read covers: the whole page, one element by ref, the first element a
-// selector matches, or the page's main content. The server sends at most one of them.
-function readScope(args) {
-  if (args && typeof args.backendNodeId === "number") {
-    return "ref";
-  }
-  if (args && typeof args.selector === "string" && args.selector.trim()) {
-    return "selector";
-  }
-  if (args && args.mode === "main") {
-    return "main";
-  }
-  return "page";
-}
-
-// Which characters a read returns: from `offset`, at most `max_chars` of them, never more than one
-// reply may carry. The server always sends both; the defaults are for a caller that did not.
-function readWindow(args) {
-  const offset =
-    args && Number.isInteger(args.offset) && args.offset >= 0 ? args.offset : 0;
-  const asked =
-    args && Number.isInteger(args.max_chars) && args.max_chars > 0
-      ? args.max_chars
-      : DEFAULT_READ_CHARS;
-  return { offset, maxChars: Math.min(asked, MAX_READ_CHARS) };
-}
-
-// Runs in the page, as a fixed function: the selector and the window are arguments, never source.
-// Takes the scope's text (or html), returns the window asked for and the whole text's length -- so
-// a long page crosses the debugger a page at a time rather than whole. The control overlay is
-// lifted out around the read, as every read here does, so its labels never read as page text.
-// `this` is the element for a read by ref.
-function pageReadFn(format, scope, selector, offset, maxChars, presenceIds) {
-  const lifted = [];
-  for (const id of presenceIds) {
-    const node = document.getElementById(id);
-    if (node && node.parentNode) {
-      lifted.push([node, node.parentNode, node.nextSibling]);
-      node.parentNode.removeChild(node);
-    }
-  }
-  try {
-    let element = null;
-    if (scope === "ref") {
-      element = this;
-    } else if (scope === "selector") {
-      element = document.querySelector(selector);
-      if (!element) {
-        return { missing: true };
-      }
-    } else if (scope === "main") {
-      let longest = -1;
-      for (const candidate of document.querySelectorAll(
-        "main, [role=main], article",
-      )) {
-        const length = (candidate.innerText || "").length;
-        if (length > longest) {
-          element = candidate;
-          longest = length;
-        }
-      }
-    }
-    const root = document.body || document.documentElement;
-    let text = "";
-    if (format === "html") {
-      const source = element || document.documentElement;
-      text = source ? source.outerHTML : "";
-    } else {
-      const source = element || root;
-      text = source ? source.innerText || "" : "";
-    }
-    return {
-      total: text.length,
-      content: text.slice(offset, offset + maxChars),
-    };
-  } finally {
-    for (let i = lifted.length - 1; i >= 0; i--) {
-      const [node, parent, next] = lifted[i];
-      parent.insertBefore(
-        node,
-        next && next.parentNode === parent ? next : null,
-      );
-    }
-  }
 }
 
 async function handleRead(session, tabId, args) {
@@ -7967,26 +5978,6 @@ async function viewportState(tabId) {
   };
 }
 
-// Does the live render still match the one a screenshot was taken against? Every field here
-// moves pixels under a coordinate the model measured off that image: a scroll, zoom, or pinch, a
-// navigation, a same-URL reload or SPA route change (which href alone cannot see -- hence the
-// DOM generation), and a viewport resize.
-function shotMatchesRender(tab, shot, now) {
-  return (
-    now.ok &&
-    now.dpr === shot.dpr &&
-    now.scale === shot.scale &&
-    now.offsetX === shot.offsetX &&
-    now.offsetY === shot.offsetY &&
-    now.href === shot.href &&
-    now.scrollX === shot.scrollX &&
-    now.scrollY === shot.scrollY &&
-    now.width === shot.width &&
-    now.height === shot.height &&
-    tab.domEpoch === shot.epoch
-  );
-}
-
 // A tab Chrome is not drawing -- in the background, in a minimized window, under another window --
 // composites about once a second, and every step that waits on a frame waits for that tick: an
 // input event's acknowledgement, a wheel's scroll animation and its scrollend, hover styles.
@@ -8061,25 +6052,6 @@ async function withFrames(tabId, fn) {
   }
 }
 
-// Run a command with a bound on the wait. Resolves to {value} when it answers, {timedOut:true}
-// when it does not; a command that fails outright still rejects, because that is an answer. The
-// abandoned command keeps a catch of its own: it can still reject later (a detach mid-capture),
-// and an unhandled rejection in the worker would take down a session whose call was already
-// answered.
-function raceDeadline(promise, milliseconds) {
-  let timer = null;
-  const settledLate = promise.catch(() => undefined);
-  return Promise.race([
-    promise.then((value) => ({ value })),
-    new Promise((resolve) => {
-      timer = setTimeout(() => resolve({ timedOut: true }), milliseconds);
-    }),
-  ]).finally(() => {
-    clearTimeout(timer);
-    void settledLate;
-  });
-}
-
 // Is this tab the one Chrome is actually drawing? Only the active tab of a window that is not
 // minimized composites, and only a compositing tab answers a plain capture. Unknowable state
 // (the tab or window is gone from under us) counts as not on screen: the forced path works
@@ -8125,139 +6097,6 @@ async function captureScreenshotWithFrames(tabId, params) {
     );
   }
   return forced.value;
-}
-
-function base64ToBytes(base64) {
-  const binary = atob(base64);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i += 1) {
-    bytes[i] = binary.charCodeAt(i);
-  }
-  return bytes;
-}
-
-function bytesToBase64(bytes) {
-  // In slices: String.fromCharCode spread over a whole capture would pass the engine's argument
-  // limit.
-  let binary = "";
-  const slice = 0x8000;
-  for (let i = 0; i < bytes.length; i += slice) {
-    binary += String.fromCharCode.apply(null, bytes.subarray(i, i + slice));
-  }
-  return btoa(binary);
-}
-
-// The PNG's own size, from its header, or null.
-function pngSize(bytes) {
-  if (
-    bytes.length < 24 ||
-    bytes[0] !== 0x89 ||
-    bytes[1] !== 0x50 ||
-    bytes[12] !== 0x49 ||
-    bytes[13] !== 0x48
-  ) {
-    return null;
-  }
-  const at = (i) =>
-    ((bytes[i] << 24) |
-      (bytes[i + 1] << 16) |
-      (bytes[i + 2] << 8) |
-      bytes[i + 3]) >>>
-    0;
-  return { width: at(16), height: at(20) };
-}
-
-// Crop and shrink a PNG capture, and encode the result as a PNG again: the worker's own canvas,
-// with Chrome's high-quality resampling, so nothing leaves the extension to be resized. crop is in
-// the capture's pixels (whole image when null); factor is the output size over the crop's.
-async function reshapePng(base64, crop, factor) {
-  // Fast path: on a 1x uncropped capture, only the 24-byte PNG IHDR header
-  // (32 base64 chars) is needed to validate and read width/height, avoiding
-  // decoding a multi-megabyte screenshot payload.
-  if (!crop && factor >= 1) {
-    const head =
-      typeof base64 === "string"
-        ? base64.slice(0, 48).replace(/\s+/g, "").slice(0, 32)
-        : "";
-    const size = pngSize(base64ToBytes(head));
-    if (!size) {
-      throw new Error("The capture is not a PNG; it could not be resized.");
-    }
-    return { data: base64, width: size.width, height: size.height };
-  }
-  const bytes = base64ToBytes(base64);
-  const size = pngSize(bytes);
-  if (!size) {
-    throw new Error("The capture is not a PNG; it could not be resized.");
-  }
-  const area = crop || { x: 0, y: 0, width: size.width, height: size.height };
-  const width = Math.max(1, Math.round(area.width * factor));
-  const height = Math.max(1, Math.round(area.height * factor));
-  const bitmap = await createImageBitmap(
-    new Blob([bytes], { type: "image/png" }),
-    area.x,
-    area.y,
-    area.width,
-    area.height,
-    { resizeWidth: width, resizeHeight: height, resizeQuality: "high" },
-  );
-  try {
-    const canvas = new OffscreenCanvas(width, height);
-    canvas.getContext("2d").drawImage(bitmap, 0, 0);
-    const blob = await canvas.convertToBlob({ type: "image/png" });
-    const out = new Uint8Array(await blob.arrayBuffer());
-    return { data: bytesToBase64(out), width, height };
-  } finally {
-    bitmap.close();
-  }
-}
-
-// What the screenshot is for, and which part of the page it shows.
-function screenshotRequest(args) {
-  const purpose = args && args.purpose ? String(args.purpose) : "view";
-  if (purpose !== "view" && purpose !== "presentation") {
-    throw new Error('purpose must be "view" or "presentation".');
-  }
-  const region = ["x", "y", "width", "height"].filter(
-    (key) => args && args[key] !== undefined,
-  );
-  if (region.length > 0 && region.length < 4) {
-    throw new Error(
-      "A zoom region needs all of x, y, width and height, in screenshot pixels.",
-    );
-  }
-  const byRef = Boolean(args && typeof args.backendNodeId === "number");
-  if (byRef && region.length === 4) {
-    throw new Error("Zoom to a ref or to a region, not both.");
-  }
-  const fullPage = Boolean(args && args.full_page === true);
-  if (fullPage && (byRef || region.length === 4)) {
-    throw new Error(
-      "A zoom is of the viewport; it cannot be combined with full_page.",
-    );
-  }
-  let zoomRegion = null;
-  if (region.length === 4) {
-    zoomRegion = {
-      x: Number(args.x),
-      y: Number(args.y),
-      width: Number(args.width),
-      height: Number(args.height),
-    };
-    if (
-      !Object.values(zoomRegion).every(Number.isFinite) ||
-      zoomRegion.x < 0 ||
-      zoomRegion.y < 0 ||
-      zoomRegion.width < 1 ||
-      zoomRegion.height < 1
-    ) {
-      throw new Error(
-        "A zoom region is x, y, width and height in screenshot pixels: x and y at least 0, " +
-          "width and height at least 1.",
-      );
-    }
-  }
-  return { purpose, fullPage, byRef, zoomRegion };
 }
 
 async function handleScreenshot(session, tabId, args) {
@@ -8520,68 +6359,9 @@ async function handleScreenshot(session, tabId, args) {
 // text/keys from the model). Actions are dispatched over CDP Input, so they land in the
 // page at the browser level and the user's real mouse/keyboard are untouched.
 
-// Center of a CDP content-box quad [x1,y1,x2,y2,x3,y3,x4,y4], in the CSS-pixel viewport
-// space Input.dispatchMouseEvent expects.
-function quadCenter(quad) {
-  const xs = [quad[0], quad[2], quad[4], quad[6]];
-  const ys = [quad[1], quad[3], quad[5], quad[7]];
-  const avg = (a) => a.reduce((s, v) => s + v, 0) / a.length;
-  return { x: avg(xs), y: avg(ys) };
-}
-
-// A millisecond count a caller gave: absent means the default, and anything that is not a number
-// in range is refused rather than quietly rewritten -- 0 and "soon" would both become the default.
-function boundedMs(raw, fallback, max, what) {
-  if (raw === undefined || raw === null) {
-    return fallback;
-  }
-  const ms = Number(raw);
-  if (!Number.isFinite(ms) || ms < 0 || ms > max) {
-    throw new Error(`${what} must be between 0 and ${max} milliseconds.`);
-  }
-  return ms;
-}
-
-function boundedCount(raw, fallback, min, max, what) {
-  if (raw === undefined || raw === null) {
-    return fallback;
-  }
-  const count = Number(raw);
-  if (!Number.isInteger(count) || count < min || count > max) {
-    throw new Error(
-      `${what} must be a whole number between ${min} and ${max}.`,
-    );
-  }
-  return count;
-}
-
-// The point at fractions (u, v) across the quad [x0,y0, x1,y1, x2,y2, x3,y3] -- corners clockwise
-// from the top left -- so a sample lands inside a rotated or skewed box too.
-function quadPoint(quad, u, v) {
-  const topX = quad[0] + (quad[2] - quad[0]) * u;
-  const topY = quad[1] + (quad[3] - quad[1]) * u;
-  const bottomX = quad[6] + (quad[4] - quad[6]) * u;
-  const bottomY = quad[7] + (quad[5] - quad[7]) * u;
-  return { x: topX + (bottomX - topX) * v, y: topY + (bottomY - topY) * v };
-}
-
 async function resolveActionPoint(tabId, backendNodeId) {
   return quadCenter(await resolveActionQuad(tabId, backendNodeId));
 }
-
-// Bringing an element into view moves the page, and the move is not always finished when the
-// command that asked for it returns. A box read while the page is still settling describes where
-// the element WAS: the point taken from it stays fixed in the viewport while the element slides
-// out from under it, and the action then lands on whatever has moved into that spot. Measured on
-// the macOS runner, a scroll aimed at the fixture's scroll region was dispatched at a point that
-// hit DIV#shadow-host -- a different section of the page, with nothing scrollable under it.
-//
-// The page's own offsets say when it has stopped. Two consecutive reads that agree is the answer
-// in the common case where the scroll was instant, and costs two round trips; a page still moving
-// is given a short budget to come to rest and is not waited on beyond it, because an action at a
-// slightly stale point is still better than no action at all.
-const SCROLL_SETTLE_POLLS = 8;
-const SCROLL_SETTLE_STEP_MS = 24;
 
 async function settleScroll(tabId) {
   let previous = null;
@@ -8606,12 +6386,6 @@ async function settleScroll(tabId) {
   }
 }
 
-// How long to keep watching for a wheel to take effect when nothing has moved yet and the chain
-// under the point still had somewhere to go. Long enough for a heavily zoomed page's animated
-// scroll to begin, short enough that a wheel which genuinely missed its scroller does not hold the
-// reply for noticeably longer than it already waits.
-const SCROLL_START_GRACE_MS = 600;
-
 // Wait for a scroll to start, and then for it to finish; answer with the offsets last read.
 //
 // settleScroll alone cannot serve here: it waits for the offsets to stop changing, and before a
@@ -8629,53 +6403,6 @@ async function awaitScrollStart(tabId, x, y, before) {
     }
   }
   return latest; // the grace expired with nothing moving: the wheel never landed
-}
-
-// Whether the element's whole box is visible as the page stands, so bringing it into view would
-// move nothing: inside the viewport, and inside every scrolling container around it. Only in the
-// top document (an element in a frame is in view only if the frame is, which this cannot see) and
-// on a page that is not pinch-zoomed (where the layout viewport the box is measured in and the
-// visual viewport the user sees differ). Anything else says no, and the element is scrolled and
-// settled as before.
-function whollyInViewFn() {
-  if (window !== window.top) {
-    return false;
-  }
-  const v = window.visualViewport;
-  if (v && (v.scale !== 1 || v.offsetLeft !== 0 || v.offsetTop !== 0)) {
-    return false;
-  }
-  const r = this.getBoundingClientRect();
-  const width = document.documentElement.clientWidth || window.innerWidth;
-  const height = document.documentElement.clientHeight || window.innerHeight;
-  const inside = (outer) =>
-    r.left >= outer.left &&
-    r.top >= outer.top &&
-    r.right <= outer.right &&
-    r.bottom <= outer.bottom;
-  if (
-    !(r.width > 0 && r.height > 0) ||
-    !inside({ left: 0, top: 0, right: width, bottom: height })
-  ) {
-    return false;
-  }
-  // Every container that clips: a scroller whose own box would hide part of the element is the
-  // case scrollIntoViewIfNeeded exists for. Across shadow roots to their hosts.
-  let node = this;
-  for (let guard = 0; guard < 256; guard += 1) {
-    const root = node.getRootNode ? node.getRootNode() : null;
-    node = node.parentElement || (root && root.host) || null;
-    if (!node || node === document.documentElement || node === document.body) {
-      return true;
-    }
-    const style = getComputedStyle(node);
-    if (style.overflowX !== "visible" || style.overflowY !== "visible") {
-      if (!inside(node.getBoundingClientRect())) {
-        return false;
-      }
-    }
-  }
-  return false;
 }
 
 async function whollyInView(tabId, backendNodeId) {
@@ -8876,51 +6603,6 @@ function presenceOnNewDocumentScript(tabId) {
   );
 }
 
-// Move a cursor that is ALREADY there, and say so if it is not.
-//
-// controlPresenceScript rebuilds the whole overlay: three getElementById lookups, a stylesheet
-// check, two cssText assignments and an innerHTML that reparses an SVG. That is the right thing
-// once. A drag calls this on every step -- up to 60 of them -- and each one shipped ~2 KB of
-// script to be parsed and re-executed against the page for the sake of two numbers. On a loaded
-// runner a drag has come within the bridge's 30 s reply budget and failed the whole suite with
-// "browser did not reply"; this is the per-step cost that was in it.
-//
-// Only x and y are interpolated, and both are coerced to finite integers, exactly as the full
-// script does -- nothing page- or model-controlled is ever injected as code.
-function cursorNudgeScript(x, y) {
-  // The same tip offset the full build uses; the two MUST agree or the cursor jumps by a couple
-  // of pixels depending on which path drew it.
-  const px = (Number.isFinite(x) ? Math.round(x) : 0) - 2;
-  const py = (Number.isFinite(y) ? Math.round(y) : 0) - 1;
-  return (
-    "(function(){var c=document.getElementById('" +
-    AGENT_CURSOR_ID +
-    "');if(!c){return false;}var v=window.visualViewport||{offsetLeft:0,offsetTop:0};" +
-    "c.style.transform='translate('+(" +
-    px +
-    "+v.offsetLeft)+'px,'+(" +
-    py +
-    "+v.offsetTop)+'px)';return true;})()"
-  );
-}
-
-// Toggle the presence overlay's visibility without removing it (used to hide it for the duration
-// of a screenshot capture so it never appears in the image / over page media).
-function presenceVisibilityScript(visible) {
-  const disp = visible ? "" : "none";
-  return (
-    "(function(){['" +
-    CONTROL_FRAME_ID +
-    "','" +
-    CONTROL_BADGE_ID +
-    "','" +
-    AGENT_CURSOR_ID +
-    "'].forEach(function(id){var e=document.getElementById(id);if(e){e.style.display='" +
-    disp +
-    "';}});})();"
-  );
-}
-
 async function moveAgentCursor(tabId, x, y) {
   const held = holderOf(tabId);
   if (held) {
@@ -8952,12 +6634,6 @@ async function refreshControlPresence(tabId) {
   }).catch(() => {});
   setTabControlBadge(tabId, true);
 }
-
-// The script that takes the presence off a page, whichever way it gets there.
-const REMOVE_PRESENCE_SCRIPT =
-  "(function(){['" +
-  PRESENCE_IDS.join("','") +
-  "'].forEach(function(id){var e=document.getElementById(id);if(e){e.remove();}});})();";
 
 // Remove the on-page overlay and clear the toolbar badge when control of the tab ends.
 async function removeControlPresence(tabId) {
@@ -9002,35 +6678,6 @@ async function setPresenceVisible(tabId, visible) {
     expression: presenceVisibilityScript(visible),
   }).catch(() => null);
   return Boolean(res && !res.exceptionDetails);
-}
-
-// Wrap a page-content read so the presence overlay is not part of the answer. innerText is
-// RENDERED text and outerHTML is the live tree, so an overlay left in place makes the badge's
-// literal "AI CONTROL" and the frame/cursor markup part of what the model is told the PAGE
-// contains -- and browser_wait_for {text:"AI CONTROL"} is then satisfied by our own furniture on
-// any attached tab. The nodes are detached and restored INSIDE one evaluate: the whole sequence is
-// a single task, so no frame is ever painted without the presence and control is never visually
-// unmarked -- and the restore rides in a finally, so a read that throws still puts it back.
-// `readExpr` is a constant from this file; nothing page- or model-controlled is interpolated here.
-// The restore runs BACKWARDS: the overlay nodes are siblings, so the node one of them was recorded
-// in front of is usually the next overlay node, which is still detached while the list is walked
-// forwards -- and insertBefore throws when its reference is not a child of the parent. Reverse
-// order puts each node back only after the sibling it names is already home, and a reference that
-// moved anyway is dropped so the node lands under its own parent instead of failing the read (it
-// is position:fixed furniture; where it sits among its siblings is not a fact about the page).
-function presenceFreeReadScript(readExpr) {
-  return (
-    "(function(){var slots=[];['" +
-    PRESENCE_IDS.join("','") +
-    "'].forEach(function(id){" +
-    "var e=document.getElementById(id);" +
-    "if(e&&e.parentNode){slots.push([e,e.parentNode,e.nextSibling]);e.parentNode.removeChild(e);}" +
-    "});try{return " +
-    readExpr +
-    ";}" +
-    "finally{for(var i=slots.length-1;i>=0;i--){var s=slots[i];" +
-    "s[1].insertBefore(s[0],s[2]&&s[2].parentNode===s[1]?s[2]:null);}}})()"
-  );
 }
 
 // Per-tab toolbar badge: only the controlled tab shows the pink "AI" chip, so the user can tell
@@ -9079,65 +6726,6 @@ async function dispatchMouse(tabId, type, x, y, extra) {
   );
 }
 
-const MOUSE_BUTTONS = { left: 1, right: 2, middle: 4 };
-
-// Parse "Control+Shift" -> the CDP modifier bitmask (reuses MODIFIER_BITS).
-// A modifier the map does not know is REFUSED, not dropped. Silently ignoring it would send a
-// plain click while reporting the modified one the model asked for -- and "ctrl+click" versus
-// "click" is the difference between opening a background tab and navigating the page away.
-function parseModifiers(spec) {
-  if (!spec) {
-    return 0;
-  }
-  let mods = 0;
-  for (const part of String(spec).split("+")) {
-    const name = part.trim().toLowerCase();
-    if (name === "") {
-      continue;
-    }
-    const bit = MODIFIER_BITS[name];
-    if (!bit) {
-      throw new Error(
-        "Unknown modifier '" +
-          name +
-          "'; use one or more of: " +
-          Object.keys(MODIFIER_BITS).join(", ") +
-          ".",
-      );
-    }
-    mods |= bit;
-  }
-  return mods;
-}
-
-// A pointer button the model did not name is REFUSED rather than coerced to left: a right-click
-// silently downgraded to a left-click opens no context menu and reports success for an action
-// that never happened.
-function mouseButton(spec) {
-  if (spec === undefined || spec === null || spec === "") {
-    return "left";
-  }
-  const name = String(spec).toLowerCase();
-  if (name !== "left" && name !== "right" && name !== "middle") {
-    throw new Error(
-      "Unknown button '" + spec + "'; use left, right, or middle.",
-    );
-  }
-  return name;
-}
-
-// Likewise for the click count: 4 is not a triple-click and must not be reported as one.
-function clickCountOf(spec) {
-  if (spec === undefined || spec === null || spec === "") {
-    return 1;
-  }
-  const n = Number(spec);
-  if (n !== 1 && n !== 2 && n !== 3) {
-    throw new Error("click_count must be 1, 2, or 3.");
-  }
-  return n;
-}
-
 // A click at a CSS-pixel viewport point with button/count/modifiers. For clickCount > 1 the
 // press/release pair repeats with an incrementing clickCount, which is how Chrome derives
 // dblclick (2) and tripleclick (3). The agent cursor is moved there first.
@@ -9165,37 +6753,6 @@ async function clickAt(tabId, x, y, opts) {
       modifiers,
     });
   }
-}
-
-// Hit-test the point a ref click will land on: is the topmost element there the target (or a
-// descendant of it), or is something else painted over it? Returns {occluded, by, unknown}.
-// This is a GATE, not a warning: handleClick refuses on occluded, because DOM.getNodeForLocation
-// honours pointer-events, so a node it names over the target is a node the user's own click
-// would hit instead. A hit-test that could not be taken returns occluded with unknown:true --
-// it proves nothing, and "not occluded" would assert exactly what was never established.
-// DOM.getNodeForLocation consumes ROOT-DOCUMENT coordinates (Chromium's InspectorDOMAgent builds
-// a document_point from x/y), while DOM.getBoxModel and Input.dispatchMouseEvent use the VISUAL
-// viewport's coordinates: the part of the page on screen, which a pinch moves inside the layout
-// viewport. Convert through the visual viewport's offset in the layout viewport and the layout
-// viewport's scroll, or every click after a scroll or a pinch hit-tests a different element
-// above/left of the target and is falsely refused as occluded.
-function documentHitPoint(x, y, state) {
-  if (
-    !state ||
-    state.ok !== true ||
-    !Number.isFinite(x) ||
-    !Number.isFinite(y) ||
-    !Number.isFinite(state.scrollX) ||
-    !Number.isFinite(state.scrollY) ||
-    !Number.isFinite(state.offsetX) ||
-    !Number.isFinite(state.offsetY)
-  ) {
-    return null;
-  }
-  return {
-    x: Math.round(x + state.offsetX + state.scrollX),
-    y: Math.round(y + state.offsetY + state.scrollY),
-  };
 }
 
 async function occlusionAt(tabId, x, y, targetBackendId) {
@@ -9281,28 +6838,6 @@ async function occlusionAt(tabId, x, y, targetBackendId) {
     };
   }
 }
-
-// Where in its box a ref click aims: the centre first, then points around it. Something drawn
-// over the centre -- a macOS overlay scrollbar, which appears over the page's right edge whenever
-// the page scrolls (the element's own scroll into view included), a sticky header over its top
-// -- covers only part of the element, and a user clicks the part they can see.
-const CLICK_SAMPLES = [
-  [0.5, 0.5],
-  [0.25, 0.5],
-  [0.5, 0.25],
-  [0.5, 0.75],
-  [0.75, 0.5],
-  [0.25, 0.25],
-  [0.25, 0.75],
-  [0.75, 0.25],
-  [0.75, 0.75],
-];
-
-// A macOS overlay scrollbar shows over the page's edge while the page scrolls -- the element's own
-// scroll into view included -- and fades about 0.75 s after it stops (measured). An element that
-// only the scrollbar covers is given that long to come clear, re-tested every poll.
-const SCROLLBAR_FADE_MS = 1000;
-const SCROLLBAR_POLL_MS = 100;
 
 // The first sample point of the element's box where the element itself (or a descendant) is the
 // topmost thing, or -- when none is -- the centre's occlusion, which says what covers it.
@@ -9732,158 +7267,6 @@ async function handleType(session, tabId, args) {
   return { ok: true, typed: text.length, submitted: args.submit === true };
 }
 
-// One CONSTANT function body covers single (value/label/index) and multi (values) selection;
-// all match criteria arrive as CDP argument VALUES, never interpolated into code. It runs in the
-// PAGE, serialized by source, so it closes over nothing here -- everything it needs is a
-// parameter. Kept at module scope for that reason: nesting it would imply a closure it cannot have.
-const selectOptionFn = function (mode, value, label, index, values) {
-  // Option text as a human reads it. A page that writes &nbsp; between words -- which plenty do
-  // for alignment -- puts U+00A0 in option.text, while the snapshot the caller copied the label
-  // out of shows an ordinary space. Comparing those with === means "Los Angeles" never matches
-  // the option literally called "Los Angeles". Collapse whitespace on BOTH sides, so a label
-  // read off the snapshot selects the option it names.
-  const sameLabel = (a, b) => {
-    if (typeof a !== "string" || typeof b !== "string") {
-      return false;
-    }
-    const flat = (t) => t.replace(/\s+/g, " ").trim();
-    return flat(a) === flat(b);
-  };
-  const el = this;
-  if (!el || el.tagName !== "SELECT") {
-    return { ok: false, error: "the ref is not a <select> element" };
-  }
-  if (mode === "values") {
-    if (!el.multiple) {
-      return {
-        ok: false,
-        error: "the <select> is not a multiple-select; use value/label/index",
-      };
-    }
-    // A keyed object literal inherits Object.prototype, so want["toString"] / want["constructor"]
-    // / want["valueOf"] read back truthy for options that were never requested -- and option
-    // values and labels are page-controlled data, so a page could have any of them selected by
-    // any call. Match against the requested list itself: only what was asked for can hit.
-    const want = [];
-    const hit = [];
-    let k;
-    for (k = 0; k < values.length; k++) {
-      want[k] = String(values[k]);
-      hit[k] = false;
-    }
-    // Resolve every requested value BEFORE touching the control: a value naming an option this
-    // <select> does not have was not honored, and half-applying the request would leave a
-    // selection the caller never asked for while reporting a clean success.
-    const take = [];
-    let j;
-    for (j = 0; j < el.options.length; j++) {
-      const o = el.options[j];
-      let at = -1;
-      for (let w = 0; w < want.length; w++) {
-        if (want[w] === o.value || sameLabel(want[w], o.text)) {
-          at = w;
-          break;
-        }
-      }
-      if (at >= 0) {
-        hit[at] = true;
-      }
-      take[j] = at >= 0;
-    }
-    let missing = "";
-    for (k = 0; k < want.length; k++) {
-      if (!hit[k]) {
-        missing = missing ? missing + ", " + want[k] : want[k];
-      }
-    }
-    if (missing) {
-      return { ok: false, error: "no option matched: " + missing };
-    }
-    const picked = [];
-    for (j = 0; j < el.options.length; j++) {
-      el.options[j].selected = take[j];
-      if (take[j]) {
-        picked.push({ value: el.options[j].value, label: el.options[j].text });
-      }
-    }
-    el.dispatchEvent(new Event("input", { bubbles: true }));
-    el.dispatchEvent(new Event("change", { bubbles: true }));
-    return { ok: true, multiple: true, selected: picked };
-  }
-  let chosen = -1;
-  for (let i = 0; i < el.options.length; i++) {
-    const opt = el.options[i];
-    if (mode === "value" && opt.value === value) {
-      chosen = i;
-      break;
-    }
-    if (
-      mode === "label" &&
-      (sameLabel(opt.label, label) || sameLabel(opt.text, label))
-    ) {
-      chosen = i;
-      break;
-    }
-    if (mode === "index" && i === index) {
-      chosen = i;
-      break;
-    }
-  }
-  if (chosen < 0) {
-    return { ok: false, error: "no option matched" };
-  }
-  el.selectedIndex = chosen;
-  el.dispatchEvent(new Event("input", { bubbles: true }));
-  el.dispatchEvent(new Event("change", { bubbles: true }));
-  return {
-    ok: true,
-    selectedIndex: chosen,
-    value: el.value,
-    label: el.options[chosen].text,
-  };
-};
-
-// The CDP argument values for selectOptionFn: the match mode plus one slot per criterion.
-// Exactly one criterion, as the tool documents. Picking one by precedence would silently
-// resolve a contradictory call (value:"a" with index:3) to whichever branch happens to win, and
-// act on an option the caller did not unambiguously name.
-// One row per criterion: present() tests whether the caller named it, row() is the CDP
-// argument tuple when it is the chosen one. Table-driven so selectCallArgs stays a flat
-// "exactly one must match" check instead of a chain of parallel ternaries (CCN gate).
-const SELECT_CRITERIA = [
-  {
-    present: (a) => typeof a.value === "string" && a.value.length > 0,
-    row: (a) => ["value", a.value, "", -1, []],
-  },
-  {
-    present: (a) => typeof a.label === "string" && a.label.length > 0,
-    row: (a) => ["label", "", a.label, -1, []],
-  },
-  {
-    present: (a) => Number.isInteger(a.index),
-    row: (a) => ["index", "", "", a.index, []],
-  },
-  {
-    present: (a) => Array.isArray(a.values) && a.values.length > 0,
-    row: (a) => ["values", "", "", -1, a.values.map(String)],
-  },
-];
-
-function selectCallArgs(args) {
-  const matched = SELECT_CRITERIA.filter((c) => c.present(args));
-  if (matched.length === 0) {
-    throw new Error(
-      "browser_select needs one of value, label, index, or values.",
-    );
-  }
-  if (matched.length > 1) {
-    throw new Error(
-      "browser_select takes exactly one of value, label, index, or values.",
-    );
-  }
-  return matched[0].row(args);
-}
-
 // Select an <option> in a <select> by value, visible label, or index. The matching runs
 // inside the page via Runtime.callFunctionOn on the ref-resolved node -- the function body
 // is a CONSTANT string and value/label/index are passed as CDP argument VALUES (never
@@ -10094,114 +7477,6 @@ async function handleFillForm(session, tabId, args) {
   return { ok: true, filled: filled.length, fields: filled };
 }
 
-function filledSoFar(filled) {
-  return filled.length === 0
-    ? " Nothing before it was filled."
-    : " The " +
-        filled.length +
-        " field" +
-        (filled.length === 1 ? "" : "s") +
-        " before it " +
-        (filled.length === 1 ? "was" : "were") +
-        " filled.";
-}
-
-// One field, in the page, with the element as `this`. Self-contained: it is stringified into the
-// page, so it can reach nothing outside itself.
-function fillFieldFn(value) {
-  const el = this;
-  if (!el || el.nodeType !== 1) {
-    return { ok: false, error: "the element is gone" };
-  }
-  if (el.disabled) {
-    return { ok: false, error: "it is disabled" };
-  }
-  const tag = el.tagName;
-  const type = String(el.type || "").toLowerCase();
-  const fire = (name) => el.dispatchEvent(new Event(name, { bubbles: true }));
-  const words = (text) => String(text).replace(/\s+/g, " ").trim();
-  if (tag === "SELECT") {
-    const wanted = words(value);
-    const options = Array.from(el.options);
-    const match =
-      options.find((o) => words(o.label || o.text) === wanted) ||
-      options.find((o) => o.value === value);
-    if (!match) {
-      return {
-        ok: false,
-        error: "it has no option " + JSON.stringify(wanted.slice(0, 80)),
-      };
-    }
-    if (match.disabled) {
-      return { ok: false, error: "that option is disabled" };
-    }
-    for (const option of options) {
-      option.selected = option === match;
-    }
-    fire("input");
-    fire("change");
-    return { ok: true, kind: "select" };
-  }
-  if (tag === "INPUT" && (type === "checkbox" || type === "radio")) {
-    const on = /^(true|on|yes|checked|1)$/i.test(value);
-    const off = /^(false|off|no|unchecked|0)$/i.test(value);
-    if (!on && !off) {
-      return { ok: false, error: "a " + type + ' takes "true" or "false"' };
-    }
-    if (type === "radio" && off) {
-      return {
-        ok: false,
-        error: "a radio is cleared by choosing another in its group",
-      };
-    }
-    if (el.checked !== on) {
-      el.click();
-    }
-    if (el.checked !== on) {
-      return {
-        ok: false,
-        error: "the page kept it " + (el.checked ? "checked" : "unchecked"),
-      };
-    }
-    return { ok: true, kind: type };
-  }
-  const notText = ["file", "button", "submit", "reset", "image", "hidden"];
-  if ((tag === "INPUT" && !notText.includes(type)) || tag === "TEXTAREA") {
-    if (el.readOnly) {
-      return { ok: false, error: "it is read-only" };
-    }
-    const proto =
-      tag === "TEXTAREA"
-        ? HTMLTextAreaElement.prototype
-        : HTMLInputElement.prototype;
-    Object.getOwnPropertyDescriptor(proto, "value").set.call(el, value);
-    fire("input");
-    fire("change");
-    if (el.value !== value) {
-      return {
-        ok: false,
-        error:
-          "it took " +
-          JSON.stringify(String(el.value).slice(0, 80)) +
-          " instead (its type is " +
-          (type || "text") +
-          ")",
-      };
-    }
-    return { ok: true, kind: "text" };
-  }
-  if (el.isContentEditable) {
-    el.focus();
-    el.textContent = value;
-    fire("input");
-    return { ok: true, kind: "text" };
-  }
-  return {
-    ok: false,
-    error: "it is not a text field, select, checkbox or radio",
-  };
-}
-
 // Control an <audio>/<video> element: play/pause/mute/unmute/seek/volume/rate. Returns the
 // resulting media state. Constant function body; the numeric argument arrives as a value.
 async function handleMedia(session, tabId, args) {
@@ -10301,13 +7576,6 @@ async function handleMedia(session, tabId, args) {
 
 // -- inspection + robustness (mostly read-only) ------------------------------
 
-// How much longer than the wait itself a page may take to answer it before the evaluate is
-// terminated: a page under load runs its own timers late.
-const PAGE_DELAY_GRACE_MS = 5000;
-// How many polls in a row may go untimed (the page could not run a timer) before a wait gives up
-// rather than spinning through its deadline.
-const MAX_UNTIMED_POLLS = 5;
-
 // A wait timed by the PAGE, not by this worker. Chrome coalesces a background service worker's
 // timers hard: measured on a tab the user was not looking at, a 100 ms timer answered in 6.3 s, a
 // 150 ms drag hold took 10.2 s, and browser_wait_for overran its own 1.5 s timeout to 10.3 s --
@@ -10388,35 +7656,6 @@ async function bodyText(tabId) {
     );
   }
   return res.result.value;
-}
-
-// A read that could not be taken because the page was mid-navigation. It is NOT an answer --
-// under `absent` an unreadable page must never count as "the thing is gone" -- but it is also
-// not a reason to abandon the wait: an execution context torn down by an ordinary navigation is
-// exactly what a wait is usually sitting through. Marked so the poll loop can tell it apart
-// from a caller error (a mistyped selector) that should fail immediately.
-function transientReadError(message) {
-  const error = new Error(message);
-  error.transient = true;
-  return error;
-}
-
-// A wait duration the caller stated, bounded by `cap`. `Number(x) || fallback` rewrites an
-// explicit 0 -- "check once, do not wait" -- into the default, answering a different question
-// than the one asked; and a negative or non-numeric duration is not a wait this can honor at all.
-function waitDurationMs(raw, name, fallback, cap) {
-  if (raw === undefined || raw === null) {
-    return Math.min(cap, fallback);
-  }
-  const ms = Number(raw);
-  if (!Number.isFinite(ms) || ms < 0) {
-    throw new Error(
-      "browser_wait_for " +
-        name +
-        " must be a non-negative number of milliseconds.",
-    );
-  }
-  return Math.min(cap, ms);
 }
 
 // Poll until a page condition holds or the timeout elapses. Read-only: it reads text/URL or
@@ -10679,22 +7918,6 @@ async function boxModelQuad(tabId, backendNodeId) {
   return quad && quad.length >= 8 ? quad : null;
 }
 
-// The axis-aligned CSS-pixel rectangle a CDP content quad covers.
-function quadRect(quad) {
-  const xs = [quad[0], quad[2], quad[4], quad[6]];
-  const ys = [quad[1], quad[3], quad[5], quad[7]];
-  const left = Math.min.apply(null, xs),
-    top = Math.min.apply(null, ys);
-  const right = Math.max.apply(null, xs),
-    bottom = Math.max.apply(null, ys);
-  return {
-    x: Math.round(left),
-    y: Math.round(top),
-    width: Math.round(right - left),
-    height: Math.round(bottom - top),
-  };
-}
-
 // Report a ref's geometry, whether it is inside the viewport, and whether an overlay covers its
 // center (occlusion). Read-only; scrolls-into-view are not performed here so the box reflects
 // where the element actually sits right now.
@@ -10841,37 +8064,6 @@ async function handleReveal(session, tabId, args) {
   return { ok: true, laid_out: true, box: quadRect(quad) };
 }
 
-// -- file upload ------------------------------------------------------------
-//
-// CDP's own file API (DOM.setFileInputFiles) answers "Not allowed" to a chrome.debugger session,
-// so a file is handed to the page the way the page itself would build one: the bytes arrive here
-// over the bridge, and a function running IN the page makes a File out of them and assigns it
-// through a DataTransfer. That is ordinary web platform behaviour and needs no privileged API.
-// The input then holds a real File -- name, size, type, and contents -- and the page's own change
-// handler runs, so a site that reads files[0] or submits the form sees exactly what the user's
-// own choice would have given it.
-//
-// The bytes arrive in pieces because they must: Chrome caps one native-messaging message from a
-// host at 1 MiB, so the app sends a file as a series of uploadChunk commands and then one upload
-// command naming the element and the files to assign. Chunks are held here only between those
-// calls, are bounded in size and number, and are dropped whenever the session ends.
-//
-// This tool can put any file the user can read onto any page the session is on. That is the point
-// of it and also its risk: it is a mutating tool, absent from the read-only profile, and the app
-// refuses a path outside CHROME_CONTROL_MCP_UPLOAD_ROOTS when that is set.
-// Bounds on what may be held here at once. The app enforces the same ceiling before it sends
-// anything; this is the side that must not be talked into holding more than it should.
-const MAX_UPLOAD_BASE64 = 24 * 1024 * 1024;
-const MAX_UPLOAD_CHUNKS = 64;
-const MAX_UPLOADS_IN_FLIGHT = 8;
-// A browser_upload's pieces go straight into the page as they arrive (1.11.0, uploadStage), so the
-// worker holds only a count. These bound what one upload may claim, whatever the app says: the
-// file's size, and one piece -- what one bridge message carries.
-const MAX_STAGED_UPLOAD_BYTES = 8 * 1024 * 1024 * 1024;
-const MAX_STAGE_PIECE_BASE64 = 512 * 1024;
-// How much the page gathers before folding it into a Blob, which Chrome keeps outside the page's
-// heap and spills to disk when large: a large file never sits in the page as arrays of bytes.
-const STAGE_FOLD_BYTES = 8 * 1024 * 1024;
 // Names each staged upload's own DevTools object group: the handles a command resolves are
 // released when it ends (runCommand), and a staged file has to outlive the piece that began it.
 let stagedUploadCount = 0;
@@ -10904,8 +8096,6 @@ function forgetUploads(session, files) {
     session.uploadChunks.delete(file.upload_id);
   }
 }
-
-const UPLOAD_TTL_MS = 10 * 60000;
 
 function evictStaleUploads(session) {
   const cutoff = Date.now() - UPLOAD_TTL_MS;
@@ -10962,34 +8152,6 @@ async function handleUploadChunk(session, args) {
   entry.pieces.set(seq, data);
   entry.bytes = nextBytes;
   return { ok: true, received: entry.pieces.size, total: entry.total };
-}
-
-// How many bytes a piece of base64 carries, or -1 when it is not base64 a page could decode.
-function base64ByteLength(data) {
-  if (data.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(data)) {
-    return -1;
-  }
-  const padding = data.endsWith("==") ? 2 : data.endsWith("=") ? 1 : 0;
-  return (data.length / 4) * 3 - padding;
-}
-
-// Runs in the page, on the staged object: decode one piece, and fold what has gathered into the
-// Blob once there is enough of it. Closes over nothing.
-function stageAppendFn(piece, foldBytes) {
-  const binary = atob(piece);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i += 1) {
-    bytes[i] = binary.charCodeAt(i);
-  }
-  this.pending.push(bytes);
-  this.pendingBytes += bytes.length;
-  this.bytes += bytes.length;
-  if (this.pendingBytes >= foldBytes) {
-    this.blob = new Blob([this.blob, ...this.pending]);
-    this.pending = [];
-    this.pendingBytes = 0;
-  }
-  return this.bytes;
 }
 
 // Make the object a file's pieces gather in, in the realm of what the file is for -- the element a
@@ -11186,93 +8348,6 @@ function assembleUpload(session, id) {
     ordered.push(piece);
   }
   return ordered.join("");
-}
-
-// The file input behind a control, or why there is none. Returns {input} or {error}.
-//
-// The input a page shows is almost never the one it uses. The pattern is universal: the real
-// `<input type="file">` is hidden and a styled button, label, or menu item is put in front of it.
-// A hidden input has no box and no accessibility node, so a ref may well name the visible control
-// instead -- and a tool that insisted on the input itself could not be used on any ordinary page.
-// So the search runs outward from whatever was named: the element itself, the input a label
-// points at, one inside it, the input of an enclosing label, and finally the single file input of
-// the nearest ancestor that has exactly one.
-//
-// Exactly one, at every step: a scope holding several is ambiguous, and taking the first in
-// document order would attach the caller's file to an input they never named. Ambiguity is
-// reported, never guessed at.
-//
-// It runs in the PAGE (its source is inlined into the call), so it closes over nothing, uses no
-// worker state, and touches only the element it is given and that element's own document.
-function resolveFileInputFrom(start) {
-  if (!start) {
-    return { error: "no element" };
-  }
-  const isFileInput = (node) =>
-    Boolean(node) &&
-    node.tagName === "INPUT" &&
-    (node.type || "").toLowerCase() === "file";
-  if (isFileInput(start)) {
-    return { input: start };
-  }
-  if (isFileInput(start.control)) {
-    return { input: start.control }; // a <label> whose control is the input
-  }
-  if (start.htmlFor && start.ownerDocument) {
-    const byId = start.ownerDocument.getElementById(start.htmlFor);
-    if (isFileInput(byId)) {
-      return { input: byId };
-    }
-  }
-  if (typeof start.querySelectorAll === "function") {
-    const inside = start.querySelectorAll('input[type="file"]');
-    if (inside.length > 1) {
-      return {
-        error:
-          "that control has several file inputs near it; name the input itself",
-      };
-    }
-    if (inside.length === 1) {
-      return { input: inside[0] };
-    }
-  } else if (typeof start.querySelector === "function") {
-    const inside = start.querySelector('input[type="file"]');
-    if (inside) {
-      return { input: inside };
-    }
-  }
-  if (typeof start.closest === "function") {
-    const label = start.closest("label");
-    if (label && isFileInput(label.control)) {
-      return { input: label.control };
-    }
-  }
-  let scope = start.parentElement;
-  while (scope) {
-    const found =
-      typeof scope.querySelectorAll === "function"
-        ? scope.querySelectorAll('input[type="file"]')
-        : [];
-    if (found.length > 1) {
-      return {
-        error:
-          "that control has several file inputs near it; name the input itself",
-      };
-    }
-    if (found.length === 1) {
-      return { input: found[0] };
-    }
-    scope = scope.parentElement;
-  }
-  // `none` separates "there is no input here at all" -- which the caller may still answer by
-  // dropping the files on the element, as on a drop zone -- from the ambiguity above, which it
-  // must not guess its way past.
-  return {
-    error:
-      "that element is not a file input and does not open one; upload needs " +
-      "<input type=file> or the control that opens it",
-    none: true,
-  };
 }
 
 // Assign the delivered files to a file input, as the user's own choice would. GATED like every
@@ -11630,128 +8705,6 @@ async function handleJsClick(session, tabId, args) {
   return { ok: true, tag: r.tag || "" };
 }
 
-// The definition for one key token, under the modifiers it is pressed with. Shift is part of the
-// definition rather than of dispatch alone: a printable key held with Shift produces its SHIFTED
-// character, and emitting the raw token as `text` types "1" for "Shift+1" or a lower-case letter
-// for "Shift+a" -- the wrong character, reported as the chord that was asked for.
-function keyDefinition(token, modifiers) {
-  const named = KEY_DEFS[token.toLowerCase()];
-  if (named) {
-    return named;
-  }
-  const shifted = ((modifiers || 0) & MODIFIER_BITS.shift) !== 0;
-  if (token.length === 1) {
-    const upper = token.toUpperCase();
-    if (/[A-Z]/.test(upper)) {
-      // key casing follows the (separate) Shift modifier; shortcut matching uses
-      // code/keyCode + modifiers, so emit lower-case key to keep DOM state consistent.
-      return {
-        key: token.toLowerCase(),
-        code: "Key" + upper,
-        keyCode: upper.charCodeAt(0),
-        text: shifted ? upper : token,
-      };
-    }
-    // A token that is ALREADY the shifted glyph ("?" rather than "/") has no further shifted
-    // form, so it stands for itself.
-    const text = shifted ? SHIFTED_KEYS[token] || token : token;
-    if (/[0-9]/.test(upper)) {
-      return {
-        key: token,
-        code: "Digit" + upper,
-        keyCode: upper.charCodeAt(0),
-        text,
-      };
-    }
-    const oem = OEM_KEYS[token];
-    if (oem) {
-      return { key: token, code: oem[0], keyCode: oem[1], text };
-    }
-  }
-  throw new Error("Unsupported key: " + token);
-}
-
-function parseChord(keys) {
-  // '+' is a key in its own right ("+" alone, "Control++"), and splitting on '+' leaves it as an
-  // empty trailing token. Dropping empty tokens would lose the key entirely -- or, worse, promote
-  // the last MODIFIER into the key slot and press something the caller never named.
-  const parts = String(keys || "").split("+");
-  let keyToken = String(parts.pop()).trim();
-  if (keyToken === "" && parts.length > 0 && parts[parts.length - 1] === "") {
-    parts.pop();
-    keyToken = "+";
-  }
-  if (keyToken === "") {
-    throw new Error(
-      'pressKey needs a key or chord, e.g. "Enter" or "Control+A".',
-    );
-  }
-  let modifiers = 0;
-  for (const mod of parts) {
-    const bit = MODIFIER_BITS[String(mod).trim().toLowerCase()];
-    if (!bit) {
-      throw new Error("Unknown modifier: " + mod);
-    }
-    modifiers |= bit;
-  }
-  return { modifiers, def: keyDefinition(keyToken, modifiers) };
-}
-
-// The Chromium editing commands a chord runs on macOS (see MAC_EDITING_COMMANDS), in the order
-// the binding lists them. Commands that insert text are left out: the key event's own `text`
-// inserts it, and Chromium has no command that takes the character. Returns [] for a chord with
-// no binding -- which is what every chord is off macOS.
-function macEditingCommands(code, modifiers) {
-  const parts = [];
-  for (const [name, bit] of [
-    ["Shift", MODIFIER_BITS.shift],
-    ["Control", MODIFIER_BITS.control],
-    ["Alt", MODIFIER_BITS.alt],
-    ["Meta", MODIFIER_BITS.meta],
-  ]) {
-    if ((modifiers & bit) !== 0) {
-      parts.push(name);
-    }
-  }
-  parts.push(code);
-  const binding = MAC_EDITING_COMMANDS[parts.join("+")];
-  if (binding === undefined) {
-    return [];
-  }
-  return (Array.isArray(binding) ? binding : [binding])
-    .filter((selector) => !selector.startsWith("insert"))
-    .map((selector) => selector.slice(0, -1));
-}
-
-function keyEventBase(def, modifiers) {
-  return {
-    modifiers,
-    key: def.key,
-    code: def.code,
-    windowsVirtualKeyCode: def.keyCode,
-    nativeVirtualKeyCode: def.keyCode,
-  };
-}
-
-// The keyDown for one chord. On macOS it carries the chord's editing commands, without which
-// Command+A selects nothing and Backspace deletes nothing (see MAC_EDITING_COMMANDS).
-function keyDownEvent(def, modifiers, isMac) {
-  const down = Object.assign({ type: "keyDown" }, keyEventBase(def, modifiers));
-  // A keyDown with `text` fires keypress/char: this is what makes Enter's implicit form
-  // submit work and makes a printable key actually insert its character. Suppress it under
-  // Ctrl/Alt/Meta so chords (Control+A) stay edit commands rather than typing a char.
-  const nonShift =
-    MODIFIER_BITS.alt | MODIFIER_BITS.control | MODIFIER_BITS.meta;
-  if (def.text && (modifiers & nonShift) === 0) {
-    down.text = def.text;
-  }
-  const commands = isMac ? macEditingCommands(def.code, modifiers) : [];
-  if (commands.length > 0) {
-    down.commands = commands;
-  }
-  return down;
-}
-
 // Whether this browser runs on macOS, asked of Chrome once. A failed lookup is not treated as
 // "not macOS": that would quietly send key chords that edit nothing, so the error fails the
 // command instead and the next call asks again.
@@ -11822,184 +8775,6 @@ async function handlePressKey(session, tabId, args) {
   return { ok: true, keys: String(args.keys), focus };
 }
 
-// How far to scroll. Coercing a malformed distance to the default scrolls the page by an amount
-// nobody asked for and then reports that as the scroll that was requested.
-function scrollAmountPx(raw) {
-  if (raw === undefined || raw === null) {
-    return DEFAULT_SCROLL_PX;
-  }
-  const px = Number(raw);
-  if (!Number.isFinite(px) || px <= 0) {
-    throw new Error(
-      "browser_scroll amount must be a positive number of pixels.",
-    );
-  }
-  return px;
-}
-
-// Which way to scroll. An exact-match test against "up" makes every other spelling -- "Up", "UP",
-// and any word that is not a direction at all -- scroll DOWN, which for "Up" is the literal
-// opposite of what was asked for.
-function scrollDirection(raw) {
-  if (raw === undefined || raw === null) {
-    return "down";
-  }
-  const dir = String(raw).trim().toLowerCase();
-  if (dir !== "up" && dir !== "down") {
-    throw new Error('browser_scroll direction must be "up" or "down".');
-  }
-  return dir;
-}
-
-// A wheel scroll is animated: the page is still moving when the event is acknowledged (measured:
-// 400px still to go on the reply, there 250ms later), so a screenshot or snapshot taken on the
-// reply would catch it mid-flight. The page says when it has stopped: scrollend fires on whichever
-// scroller moved once its offset settles, and a capture listener on the window sees it wherever it
-// fires. Polling instead would answer the question far slower than the scroll itself takes -- a
-// background tab answers this worker's timers and object calls in seconds, while the scroll it is
-// watching is over in a fifth of one.
-// Resolves with the scroll offsets once a scroll comes to rest somewhere other than where it
-// started. The scrollend event alone is not enough: scrolling the element into view moments earlier
-// ends with one of its own, which arrives late enough to answer for the wheel's (measured: in 1 ms,
-// before the wheel had moved anything). Comparing against the offsets read before the wheel tells
-// them apart in the page, where no end can be missed between one listener and the next -- waiting
-// for the following end instead lost the real one and reported a finished scroll as unsettled. It
-// clears its own listener and gives up on its own, so a page is never left carrying it.
-const scrollEndScript = (x, y, before) =>
-  `new Promise(function(done){` +
-  SCROLLER_PATH_SOURCE +
-  SCROLL_MOVED_SOURCE +
-  `var read=${scrollOffsetsFn.toString()};` +
-  `var before=${JSON.stringify(before)};` +
-  `var timer=null;` +
-  `function clear(){removeEventListener('scrollend',onEnd,true);` +
-  `if(timer!==null&&typeof clearTimeout==='function'){clearTimeout(timer);timer=null;}}` +
-  `function onEnd(){var now=read(${Number(x)}, ${Number(y)});` +
-  `if(!scrollMovedFn(before,now)){return;}clear();done(now);}` +
-  `addEventListener('scrollend',onEnd,true);` +
-  `timer=setTimeout(function(){timer=null;clear();done(null);},${SCROLL_END_PAGE_TIMEOUT_MS});})`;
-// How long to wait for that scrollend. A scroll that moves nothing -- an edge already reached,
-// nothing scrollable under the pointer -- never fires one, and that is the answer: it moved 0.
-const SCROLL_END_TIMEOUT_MS = 2000;
-// The page's own listener gives up later than that, so an end that arrives just after this race
-// was abandoned still clears the listener rather than leaving it on the page.
-const SCROLL_END_PAGE_TIMEOUT_MS = 5000;
-
-// The offsets of every scroller a wheel at (x, y) can move, and of the visual viewport a pinched
-// page's wheel pans first, in one call.
-// A scroller's identity, stable across two reads of the same page.
-//
-// The name these reads are matched by USED to count ancestors up from whatever element the point
-// happened to land on ("scroller-2:DIV"). That number is a property of the content under the
-// point, not of the scroller: scroll the content and the point lands somewhere else in the same
-// container -- on its padding, on a taller row, on a child one level deeper -- and the scroller
-// that just moved comes back under a different name. scrollDistance matches by name, finds no
-// entry from before, and reports 0 for a scroll it had performed; the in-page scrollend watcher
-// compares the whole list and sees a change that was only the renaming. Both were measured inside
-// a nested scroll container on a real page.
-//
-// A path from the root names the ELEMENT. What is under the point may change; where the container
-// sits in the document does not. An id short-circuits the sibling count (unique within its tree,
-// and the path keeps climbing past it so two trees cannot collide); the guard bounds a DOM deep
-// enough, or a getRootNode cycle odd enough, to make this walk expensive.
-function scrollerPathFn(el) {
-  const parts = [];
-  let node = el;
-  let guard = 0;
-  while (node && guard < 64) {
-    guard += 1;
-    const parent = node.parentElement;
-    if (!parent) {
-      const root = node.getRootNode();
-      const host = root && root.host;
-      if (!host) {
-        parts.push(node.tagName || "#document");
-        break;
-      }
-      parts.push("shadow"); // crossed a shadow boundary: the segments above are the host's
-      node = host;
-      continue;
-    }
-    if (node.id) {
-      parts.push(node.tagName + "#" + node.id);
-    } else {
-      let index = 0;
-      for (
-        let sib = parent.firstElementChild;
-        sib && sib !== node;
-        sib = sib.nextElementSibling
-      ) {
-        index += 1;
-      }
-      parts.push(node.tagName + "[" + index + "]");
-    }
-    node = parent;
-  }
-  return parts.reverse().join("/");
-}
-
-function scrollOffsetsFn(x, y) {
-  const vv = window.visualViewport || { offsetLeft: 0, offsetTop: 0 };
-  const seen = [];
-  const offsets = [["visual-viewport", vv.offsetLeft, vv.offsetTop]];
-  // The page's own scroller keeps its plain name wherever it is found. It reaches `add` by two
-  // routes -- climbed to as an ancestor of the point, or appended at the end -- and naming it by
-  // path on the first route and "page" on the second would be the same mismatch by another name.
-  const page = document.scrollingElement;
-  const add = (e) => {
-    if (seen.indexOf(e) >= 0) {
-      return; // one entry per scroller: the page's own scroller is often in the chain as well
-    }
-    seen.push(e);
-    offsets.push([
-      e === page ? "page" : scrollerPathFn(e),
-      e.scrollLeft,
-      e.scrollTop,
-    ]);
-  };
-  let e = document.elementFromPoint(x + vv.offsetLeft, y + vv.offsetTop);
-  while (e) {
-    const style = getComputedStyle(e);
-    if (
-      /(auto|scroll|overlay)/.test(style.overflowX + " " + style.overflowY) &&
-      (e.scrollHeight > e.clientHeight || e.scrollWidth > e.clientWidth)
-    ) {
-      add(e);
-    }
-    const root = e.getRootNode();
-    e = e.parentElement || (root && root.host) || null;
-  }
-  if (page) {
-    add(page);
-  }
-  return offsets;
-}
-
-// Whether any scroller present in BOTH reads has moved.
-//
-// The same rule scrollDistance measures by, and for the same reason: the chain under the point
-// changes composition as the content moves, so an entry appearing or disappearing is not movement
-// and must not be read as any. The in-page rest detector used to compare the whole serialized
-// list, which made exactly that mistake -- it answered "at rest" for a wheel that had not moved
-// anything yet, while scrollDistance correctly reported 0, and the page went on moving after the
-// reply had been sent.
-function scrollMovedFn(before, now) {
-  const was = new Map(before.map((entry) => [entry[0], entry]));
-  for (const [name, left, top] of now) {
-    const previous = was.get(name);
-    if (previous && (previous[1] !== left || previous[2] !== top)) {
-      return true;
-    }
-  }
-  return false;
-}
-
-// Both readers are stringified into the page, and an injected function cannot call one that stayed
-// in the worker: whatever they use has to travel with them. Declared under their own names so the
-// same source works unchanged in the worker's scope, where the tests call them directly.
-const SCROLLER_PATH_SOURCE = `var scrollerPathFn=${scrollerPathFn.toString()};`;
-const SCROLL_MOVED_SOURCE = `var scrollMovedFn=${scrollMovedFn.toString()};`;
-
 // A promise for the offsets the page comes to rest at, away from `before`; null if it never does.
 function armScrollEnd(tabId, x, y, before) {
   return sendCdp(tabId, "Runtime.evaluate", {
@@ -12010,36 +8785,6 @@ function armScrollEnd(tabId, x, y, before) {
     (res) => (res && res.result ? res.result.value : null),
     () => null,
   );
-}
-
-// The hit test itself, run in the page with the target element as `this`.
-//
-// Two things it must get right, both learned the hard way. document.elementFromPoint reports the
-// HOST for any point inside a shadow tree, and Node.contains stops at a shadow boundary -- so a
-// plain contains() test reads every element in a shadow root as "missed". Climbing through
-// .host as well as .parentNode is what makes the shadow button in the E2E fixture scrollable.
-function pointLandsOnFn(x, y) {
-  const v = window.visualViewport || { offsetLeft: 0, offsetTop: 0 };
-  const name = (e) => (e ? e.tagName + (e.id ? "#" + e.id : "") : null);
-  const climbs = (from, to) => {
-    let e = from;
-    while (e) {
-      if (e === to) {
-        return true;
-      }
-      e = e.parentNode || e.host || null;
-    }
-    return false;
-  };
-  const hit = document.elementFromPoint(x + v.offsetLeft, y + v.offsetTop);
-  if (!hit) {
-    return { hit: null, target: name(this), onTarget: false };
-  }
-  return {
-    hit: name(hit),
-    target: name(this),
-    onTarget: hit === this || climbs(hit, this) || climbs(this, hit),
-  };
 }
 
 // Does the point still land on the element the caller named, or on something inside it? Asked of
@@ -12076,48 +8821,6 @@ async function pointLandsOn(tabId, backendNodeId, x, y) {
   };
 }
 
-// Where the wheel will actually land, and how far the scrollers under that point can still
-// travel. A scroll that moves nothing is either an edge already reached or a wheel that never
-// reached the scroller at all, and those want opposite fixes -- without the room left, the reply
-// says "scrolled 0" for both and a model cannot tell which it got.
-function scrollContextFn(x, y) {
-  const vv = window.visualViewport || { offsetLeft: 0, offsetTop: 0 };
-  const target = document.elementFromPoint(x + vv.offsetLeft, y + vv.offsetTop);
-  const name = (e) => (e ? e.tagName + (e.id ? "#" + e.id : "") : null);
-  const seen = [];
-  const scrollers = [];
-  const page = document.scrollingElement;
-  // Named exactly as scrollOffsetsFn names them, so a reply's `room` and its `scrolled` are
-  // talking about the same containers under the same labels.
-  const add = (e) => {
-    if (seen.indexOf(e) >= 0) {
-      return; // one entry per scroller, as scrollOffsetsFn does
-    }
-    seen.push(e);
-    scrollers.push([
-      e === page ? "page" : scrollerPathFn(e),
-      e.scrollTop,
-      e.scrollHeight - e.clientHeight,
-    ]);
-  };
-  let e = target;
-  while (e) {
-    const style = getComputedStyle(e);
-    if (
-      /(auto|scroll|overlay)/.test(style.overflowX + " " + style.overflowY) &&
-      (e.scrollHeight > e.clientHeight || e.scrollWidth > e.clientWidth)
-    ) {
-      add(e);
-    }
-    const root = e.getRootNode();
-    e = e.parentElement || (root && root.host) || null;
-  }
-  if (page) {
-    add(page);
-  }
-  return { hit: name(target), scrollers };
-}
-
 // The context above, read in the page. Never throws the scroll away: a context that cannot be
 // read leaves the reply's diagnosis blank rather than failing a scroll that otherwise worked.
 async function scrollContext(tabId, x, y) {
@@ -12133,15 +8836,6 @@ async function scrollContext(tabId, x, y) {
     : { hit: null, scrollers: [] };
 }
 
-// How far the chain under the point can still travel the way the wheel is about to push it.
-function scrollRoom(context, deltaY) {
-  return context.scrollers.reduce(
-    (total, [, top, max]) =>
-      total + (deltaY > 0 ? Math.max(0, max - top) : Math.max(0, top)),
-    0,
-  );
-}
-
 async function scrollOffsets(tabId, x, y) {
   const read = await sendCdp(tabId, "Runtime.evaluate", {
     expression:
@@ -12154,24 +8848,6 @@ async function scrollOffsets(tabId, x, y) {
     throw new Error("Could not read the page's scroll position.");
   }
   return offsets;
-}
-
-// How far the offsets moved in total: the scroller that took the wheel is the one that changed,
-// and a chain that handed the scroll on (an inner scroller at its end) moved the outer one. Matched
-// by name, never by position: the chain under the point can change as the page moves, and
-// subtracting position by position would then subtract one scroller's offset from another's.
-function scrollDistance(before, after) {
-  const was = new Map(before.map(([name, left, top]) => [name, [left, top]]));
-  let x = 0;
-  let y = 0;
-  for (const [name, left, top] of after) {
-    const previous = was.get(name);
-    if (previous) {
-      x += left - previous[0];
-      y += top - previous[1];
-    }
-  }
-  return { x: Math.round(x), y: Math.round(y) };
 }
 
 async function handleScroll(session, tabId, args) {
@@ -12291,11 +8967,6 @@ async function handleScroll(session, tabId, args) {
 // signal that a session is driving. These answer the questions eval is usually asked for, without
 // handing the page's own capabilities to the model.
 
-function boundedTail(entries, limit) {
-  const count = Math.max(1, Math.min(limit, entries.length));
-  return entries.slice(entries.length - count);
-}
-
 async function handleConsole(session, tabId, args) {
   const tab = tabStateOf(session, tabId);
   await ensureAttached(session, tabId);
@@ -12385,17 +9056,6 @@ async function handleNetwork(session, tabId, args) {
 // prompt) -- and reports the last dialog the extension handled. An arm is bound to the document
 // it was armed against, so an embedded third-party frame cannot consume it.
 
-// Is the frame that opened a dialog the document the response was armed against? A real origin
-// compares as an origin (a same-origin subframe is still the same document's script); an opaque
-// origin has none, so the exact document URL must match instead.
-function dialogSourceMatches(frameUrl, armedOrigin) {
-  if (!frameUrl || !armedOrigin) {
-    return false;
-  }
-  const frameOrigin = originOf(frameUrl);
-  return frameOrigin ? frameOrigin === armedOrigin : frameUrl === armedOrigin;
-}
-
 async function handleDialog(session, tabId, args) {
   const tab = tabStateOf(session, tabId);
   await ensureAttached(session, tabId);
@@ -12431,61 +9091,6 @@ async function handleDialog(session, tabId, args) {
 }
 
 // -- navigation + tabs (via chrome.tabs, no debugger banner) ------------------
-
-function normalizeUrl(raw) {
-  const url = String(raw || "").trim();
-  if (
-    !url ||
-    // eslint-disable-next-line no-control-regex
-    /[\u0000-\u001f\u007f\s]/.test(url)
-  ) {
-    return null;
-  }
-  // Only http(s): never let the model drive the tab to javascript:/data:/file:.
-  let candidate = null;
-  if (/^https?:\/\//i.test(url)) {
-    candidate = url;
-  } else if (/^[\w.-]+\.[a-z]{2,}(\/|$|:)/i.test(url)) {
-    candidate = "https://" + url;
-  }
-  if (!candidate) {
-    return null;
-  }
-  try {
-    const parsed = new URL(candidate);
-    if (
-      (parsed.protocol === "http:" || parsed.protocol === "https:") &&
-      parsed.hostname.length > 0
-    ) {
-      return candidate;
-    }
-  } catch (_e) {
-    return null;
-  }
-  return null;
-}
-
-// Whether a tab read AFTER the listener attached shows the requested navigation already finished.
-// "complete" on its own is not enough: between asking for a navigation and reading the tab, the
-// browser may not have started it yet, and the old document is "complete" too -- settling on that
-// reports the page the caller navigated AWAY from as the loaded new one. So a pending navigation
-// disqualifies the read, and the url must no longer be the pre-navigation one. priorUrl null means
-// a freshly created tab, which has no previous document to be confused with; there any non-empty
-// url is the requested navigation having landed.
-function tabSettledAt(tab, priorUrl) {
-  if (!tab || tab.status !== "complete" || tab.pendingUrl) {
-    return false;
-  }
-  if (priorUrl === null) {
-    return typeof tab.url === "string" && tab.url.length > 0;
-  }
-  // The previous document could not be read, so "this is no longer it" cannot be established.
-  // The listener still covers the load; only this shortcut is withheld.
-  if (typeof priorUrl !== "string") {
-    return false;
-  }
-  return tab.url !== priorUrl;
-}
 
 // Wait for a navigation just requested on tabId to finish. priorUrl is the url the tab showed
 // before the request (null for a tab created for this navigation); see tabSettledAt.
@@ -12595,24 +9200,6 @@ async function handleReload(_session, tabId) {
   const loaded = await waitForComplete(tab.id, tab.url);
   const info = await tabInfo(tab.id);
   return { ok: true, url: info.url, title: info.title, load_complete: loaded };
-}
-
-// Caps for the tab listing. Titles and URLs are page-controlled (history.pushState rewrites both
-// at will) and this tool is read-only, so its reply reaches the model with no confirmation: an
-// uncapped listing puts unbounded page-chosen strings into that context and can outgrow the
-// relay's frame. The per-string caps mirror kMaxUrlChars/kMaxTitleChars on the C++ side.
-const MAX_LIST_TABS = 100;
-const MAX_TAB_TITLE_CHARS = 300;
-const MAX_TAB_URL_CHARS = 2048;
-
-// Write one capped, page-controlled string onto an entry, marking the cut when it bites -- a
-// silently sliced title or URL reads to the model as the whole thing.
-function capField(entry, key, raw, cap) {
-  const s = String(raw || "");
-  entry[key] = s.length > cap ? s.slice(0, cap) : s;
-  if (s.length > cap) {
-    entry[key + "_truncated"] = true;
-  }
 }
 
 // The tabs of window @p windowId that @p session may see, in tab-strip order: every tab but those
@@ -12752,18 +9339,6 @@ async function listedTabAt(session, tabs, index) {
   return tab;
 }
 
-const GROUP_COLORS = new Set([
-  "grey",
-  "blue",
-  "red",
-  "yellow",
-  "green",
-  "pink",
-  "purple",
-  "cyan",
-  "orange",
-]);
-
 // Resolve a comma-separated zero-based tab-index spec to tab ids; default to the active tab. Every
 // tab it resolves to is one no other session -- of this host or the other -- is driving: grouping
 // or ungrouping one would take it out of that session's group under it.
@@ -12804,32 +9379,6 @@ async function tabIdsFromIndices(session, spec) {
   return ids;
 }
 
-// Pure: the title and color a browser_group_tabs call asks for, decided BEFORE anything is
-// grouped. A color Chrome does not know is not a color it silently keeps: ignoring it would leave
-// the group whatever shade Chrome picked while the caller believes it named one. And refusing it
-// only after chrome.tabs.group() had run left the tabs regrouped while the call reported failure
-// -- a half-applied action the caller was told did not happen.
-function groupUpdateFrom(args) {
-  const update = {};
-  if (args && typeof args.title === "string" && args.title.length > 0) {
-    const clean = tabStripText(args.title, 64);
-    if (clean.length > 0) {
-      update.title = clean;
-    }
-  }
-  if (args && typeof args.color === "string") {
-    if (!GROUP_COLORS.has(args.color)) {
-      throw new Error(
-        "browser_group_tabs color must be one of: " +
-          Array.from(GROUP_COLORS).join(", ") +
-          ".",
-      );
-    }
-    update.color = args.color;
-  }
-  return update;
-}
-
 async function handleGroupTabs(session, args) {
   const update = groupUpdateFrom(args);
   const tabIds = await tabIdsFromIndices(session, args && args.tab_indices);
@@ -12863,27 +9412,6 @@ async function handleUngroupTabs(session, args) {
 async function tabByIndex(session, index) {
   const tabs = await visibleTabs(session, await sessionWindow(session));
   return await listedTabAt(session, tabs, index);
-}
-
-// Text bound for the tab strip, by the server's own rule for agent names: control and format
-// characters (a bidi override would reorder the title), unassigned code points, lone surrogates
-// and line or paragraph separators are dropped, and the length is counted in code points, so a cut
-// never splits a surrogate pair. Any script survives: stripping to ASCII turned "café" into "caf"
-// and a name with no ASCII at all into none, which put that agent's tabs in the shared group.
-function tabStripText(text, maxChars) {
-  return Array.from(text.replace(/[\p{C}\p{Zl}\p{Zp}]/gu, "").trim())
-    .slice(0, maxChars)
-    .join("")
-    .trim();
-}
-
-// The agent name a tool call gave, as the group key it becomes, or undefined when none was given.
-// The server validates it; this is the second, local bound on what reaches the tab strip.
-function agentArg(args) {
-  if (!args || typeof args.agent !== "string") {
-    return undefined;
-  }
-  return tabStripText(args.agent, 24) || undefined;
 }
 
 async function handleSelectTab(session, args) {
@@ -13053,11 +9581,6 @@ async function handleListWindows(session) {
   return { windows: list, profile: profileName(session.hub) };
 }
 
-// How long a new window is watched for a compositor-granted focus. The window maps and the
-// compositor answers within roughly a frame or two; a focus that lands after this is attributed to
-// the user rather than to the window being opened.
-const NEW_WINDOW_FOCUS_SETTLE_MS = 750;
-
 // The Chrome window holding OS focus, or null when the user is working in another application.
 async function osFocusedWindowId() {
   const wins = await chrome.windows.getAll().catch(() => []);
@@ -13161,23 +9684,6 @@ function requireClosableWindow(session, windowId, tabs) {
         "so it was not closed. Close this session's own tabs with browser_close_tab instead.",
     );
   }
-}
-
-// Pure: read a number the caller actually SUPPLIED, or NaN. Number() alone is not enough --
-// Number(null), Number(""), Number("   ") and Number([]) are ALL 0, a plausible-looking value
-// nobody asked for. Two real defects came from that: a browser_window focus/close with no
-// window_id addressed window 0 (and was then refused downstream as "not in the listing", which
-// is not what went wrong), and a browser_download with timeout_ms:null took 0 -> clamped to a
-// ONE-SECOND budget instead of the 30s default, so any slower download reported that it could
-// not be tracked. A numeric string stays usable; everything else is "not supplied".
-function suppliedNumber(raw) {
-  if (typeof raw === "number") {
-    return raw;
-  }
-  if (typeof raw === "string" && raw.trim().length > 0) {
-    return Number(raw);
-  }
-  return NaN;
 }
 
 async function handleWindow(session, args) {
@@ -13291,14 +9797,6 @@ async function handleWindow(session, args) {
   return Object.assign({ ok: true, window_id: windowId, closed: true }, facts);
 }
 
-// -- device emulation (Emulation domain) -------------------------------------
-//
-// Was this argument SUPPLIED? Distinguishing "absent" from "present but unusable" is what lets a
-// malformed value be refused instead of quietly treated as though it had never been sent.
-function argProvided(v) {
-  return v !== undefined && v !== null;
-}
-
 // Emulate a device viewport / user-agent / touch for the active tab (responsive testing, UA
 // gating, mobile layouts). Overrides are per-CDP-session, so they clear automatically when we
 // detach (tab switch / disconnect); reset clears them explicitly and restores the real UA.
@@ -13324,42 +9822,6 @@ async function resetEmulation(session, tabId) {
     ok: true,
     reset: true,
     user_agent_restored: Boolean(tab.originalUserAgent),
-  };
-}
-
-// Validate a device metrics request before sending any CDP commands so an invalid combination
-// cannot leave another override (like user_agent or touch) partially applied.
-function validateDeviceMetrics(args) {
-  if (
-    !argProvided(args.width) &&
-    !argProvided(args.height) &&
-    !argProvided(args.device_scale_factor)
-  ) {
-    return null;
-  }
-  const w = Number(args.width);
-  const h = Number(args.height);
-  const dsf = Number(args.device_scale_factor);
-  if (!(Number.isFinite(w) && Number.isFinite(h) && w > 0 && h > 0)) {
-    throw new Error(
-      "browser_emulate needs both width and height as positive integers.",
-    );
-  }
-  if (
-    argProvided(args.device_scale_factor) &&
-    !(Number.isFinite(dsf) && dsf > 0)
-  ) {
-    throw new Error(
-      "browser_emulate device_scale_factor must be a positive number.",
-    );
-  }
-  return {
-    width: Math.round(w),
-    height: Math.round(h),
-    deviceScaleFactor: Number.isFinite(dsf) && dsf > 0 ? dsf : 1,
-    hasDsf: argProvided(args.device_scale_factor),
-    dsf,
-    mobile: args.mobile === true,
   };
 }
 
@@ -13462,56 +9924,6 @@ async function handleEmulate(session, tabId, args) {
   return { ok: true, applied };
 }
 
-// -- print to PDF (Page.printToPDF) ------------------------------------------
-//
-// Render the active tab to a PDF at the browser level (no OS print dialog, no printer).
-// The base64 PDF rides back in the reply; the bridge decodes it, size-caps it, and writes
-// the file to disk -- the extension never touches the filesystem. Backgrounds print by
-// default (technicians usually want the page as it looks). Only well-formed numeric/enum
-// options are forwarded, so a page can neither steer the output path nor inject options.
-// A print option that is out of range is a request this layer cannot honor -- and it is the only
-// layer that range-checks, since the C++ contract only type-checks. Dropping one renders the PDF
-// at Chrome's default instead, which is a different document than the one that was asked for.
-// Parse a numeric print option, throwing `err` unless it is finite and passes `isValid`. Pulling
-// the finite/range check out keeps printPageOptions itself under the complexity limit.
-function printNumber(value, isValid, err) {
-  const n = Number(value);
-  if (!Number.isFinite(n) || !isValid(n)) {
-    throw new Error(err);
-  }
-  return n;
-}
-
-function printPageOptions(args) {
-  const opts = { transferMode: "ReturnAsBase64" };
-  if (typeof args.landscape === "boolean") {
-    opts.landscape = args.landscape;
-  }
-  opts.printBackground = args.print_background !== false;
-  if (args.scale !== undefined && args.scale !== null) {
-    opts.scale = printNumber(
-      args.scale,
-      (n) => n >= 0.1 && n <= 2,
-      "browser_print scale must be between 0.1 and 2.",
-    );
-  }
-  const paper = [
-    ["paper_width", "paperWidth"],
-    ["paper_height", "paperHeight"],
-  ];
-  for (const [argName, optName] of paper) {
-    if (args[argName] === undefined || args[argName] === null) {
-      continue;
-    }
-    opts[optName] = printNumber(
-      args[argName],
-      (n) => n > 0,
-      "browser_print " + argName + " must be a positive number of inches.",
-    );
-  }
-  return opts;
-}
-
 async function handlePrint(session, tabId, args) {
   const tab = tabStateOf(session, tabId);
   await ensureAttached(session, tabId);
@@ -13559,105 +9971,6 @@ async function handlePrint(session, tabId, args) {
   return { data, url: info.url, title: info.title };
 }
 
-// -- site permissions (chrome.contentSettings) -------------------------------
-//
-// Grant/block/reset a site permission (geolocation, notifications, camera, mic, ...) for an
-// origin, so automation can pre-answer the permission prompts that would otherwise block a
-// flow. Uses the native, origin-scoped contentSettings API rather than a tab-attached CDP
-// Browser.* call (which is unreliable through chrome.debugger). Only a fixed allowlist of
-// content types and settings is accepted and the origin is reduced to a validated http(s)
-// pattern, so a page can neither widen its own grants nor steer the pattern.
-const PERMISSION_TYPES = {
-  geolocation: "location",
-  notifications: "notifications",
-  camera: "camera",
-  microphone: "microphone",
-  images: "images",
-  javascript: "javascript",
-  popups: "popups",
-  automatic_downloads: "automaticDownloads",
-};
-const PERMISSION_SETTINGS = ["allow", "block", "ask"];
-
-// What Chrome actually accepts, per type. "ask" is meaningful only where there is a prompt to
-// show: javascript, images and popups are on-or-off, and asking for "ask" on them is rejected by
-// the API rather than treated as a default. Anything not listed takes the full set.
-const SETTINGS_BY_PERMISSION = {
-  javascript: ["allow", "block"],
-  images: ["allow", "block"],
-  popups: ["allow", "block"],
-};
-
-// A single concrete host: a dotted name, or a bracketed IPv6 literal. "*" is NOT a forbidden
-// host code point in the URL standard, so `new URL("https://*")` parses with host "*" -- and
-// that host would reach chrome.contentSettings as the pattern "https://*/*", which grants the
-// permission on EVERY https origin in the profile. A permission is scoped to one site by
-// definition, so anything that is not one host is refused rather than widened.
-const CONCRETE_HOST =
-  /^(\[[0-9a-f:.]+\]|[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*)$/i;
-
-// Reduce an origin or full URL to an origin match pattern ("https://host:port/*"); returns
-// null for anything that is not http(s) on a single concrete host.
-function originPattern(origin) {
-  let parsed;
-  try {
-    parsed = new URL(origin);
-  } catch (_error) {
-    return null;
-  }
-  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-    return null;
-  }
-  if (!CONCRETE_HOST.test(parsed.hostname)) {
-    return null;
-  }
-  return parsed.protocol + "//" + parsed.host + "/*";
-}
-
-// -- the profile's shared site state ---------------------------------------------------------
-//
-// Cookies and site settings belong to the Chrome profile, not to a tab or a session, so both
-// applications this extension serves reach the same ones. While a session of the other host holds
-// a tab on a site, a browser_cookies or browser_permission call for that site is refused: reading
-// its cookies would hand over the other application's signed-in session, and changing them or its
-// settings would change that session's page under it. "That site" is the host name of a tab the
-// other host holds, a domain above it, or one below it, compared on both the address the tab shows
-// and the one it is loading (a tab still loading shows about:blank).
-//
-// A sibling is not "that site", but its cookies can be: a cookie of a parent domain is sent to every
-// host below it, so the .google.com sign-in cookies of a tab on mail.google.com are also among
-// accounts.google.com's. So a browser_cookies call for any site is checked cookie by cookie: a get
-// leaves out every cookie that is sent to a host the other application holds a tab on, and a remove
-// or set is refused when a cookie of that name for the url is. Anything else is shared, and the docs
-// say so (PRIVACY.md, SECURITY.md).
-function relatedHosts(a, b) {
-  return a === b || a.endsWith("." + b) || b.endsWith("." + a);
-}
-
-// A host name or a cookie's domain as the two are compared: lower case, with one trailing dot taken
-// off ("mail.google.com." is the fully qualified spelling of mail.google.com, and reaches the same
-// cookies).
-function bareHost(name) {
-  const host = String(name || "").toLowerCase();
-  return host.endsWith(".") ? host.slice(0, -1) : host;
-}
-
-function hostOf(url) {
-  try {
-    const host = new URL(url).hostname.replace(/^\[|\]$/g, "");
-    return bareHost(host) || null;
-  } catch (_e) {
-    return null;
-  }
-}
-
-// Whether a cookie whose domain is @p domain is sent to @p host: the domain is the host, or a domain
-// above it. A host-only cookie is held to the same rule, which can only leave out more.
-function cookieReaches(domain, host) {
-  const bare = bareHost(String(domain || "").replace(/^\./, ""));
-  return bare.length > 0 && (host === bare || host.endsWith("." + bare));
-}
-
 // The host names of every tab a session of another host than @p session's holds, live or parked.
 async function otherHostSites(session) {
   const hosts = new Set();
@@ -13699,11 +10012,6 @@ async function requireSiteNotOtherHosts(session, url, tool) {
     throw siteRefusal(tool);
   }
   return sites;
-}
-
-// Whether @p cookie is sent to any of @p sites.
-function cookieReachesAny(cookie, sites) {
-  return sites.some((site) => cookieReaches(cookie && cookie.domain, site));
 }
 
 // A remove or set of the cookie @p name for @p url, refused when a cookie of that name for that url
@@ -13798,34 +10106,6 @@ async function handlePermission(session, args) {
   }
   await store.set({ primaryPattern: pattern, setting });
   return { ok: true, name: String(args.name).toLowerCase(), setting, pattern };
-}
-
-// -- web storage (localStorage / sessionStorage) -----------------------------
-//
-// Read or write the active tab's local/session storage: get/set/remove/clear/keys. Chrome's
-// extension debugger transport does NOT expose the CDP DOMStorage domain, even though raw CDP
-// defines it. Run instead in a named ISOLATED WORLD: it shares the document's storage area but
-// has its own pristine global/prototypes, so page code cannot shadow localStorage or replace
-// Storage.prototype methods to forge reads/no-op writes. The function also compares the live
-// origin before touching anything. Returned keys and values are capped so a huge store cannot
-// flood the transport.
-const MAX_STORAGE_VALUE_CHARS = 20000;
-const MAX_STORAGE_KEYS = 500;
-// A key NAME is page-controlled too, and the count cap alone bounds nothing: 500 names of a
-// megabyte each is a half-gigabyte reply that never parses as a frame.
-const MAX_STORAGE_KEY_CHARS = 512;
-
-// Name the storage area by the attached page's own security origin. An opaque origin
-// (sandboxed, file:) has no area to address, so it fails closed rather than resolving to
-// something else's store.
-function storageIdFor(url, area) {
-  const origin = originOf(url);
-  if (!origin) {
-    throw new Error(
-      "This page has no addressable storage origin (it is sandboxed or has an opaque origin).",
-    );
-  }
-  return { securityOrigin: origin, isLocalStorage: area !== "session" };
 }
 
 async function storageOperation(tabId, storageId, area, action, key, value) {
@@ -14032,83 +10312,6 @@ async function handleStorage(session, tabId, args) {
     action === "set" ? args.value : "",
   );
   return Object.assign({ url: info.url }, result);
-}
-
-// -- cookies (chrome.cookies) ------------------------------------------------
-//
-// Read/set/remove cookies for an origin via the native chrome.cookies API (reliable + covers
-// httpOnly cookies a page's document.cookie cannot). SENSITIVE: get returns cookie VALUES,
-// which can include session tokens, and set can install a session cookie -- the tool is gated
-// (confirmed each call) and its scope is bound to a validated http(s) url; a set is confined by
-// the API to that url's domain, so it cannot forge a cookie for an unrelated site. Values and
-// the returned list are capped so a large jar cannot flood the transport.
-const COOKIE_SAME_SITE = {
-  no_restriction: "no_restriction",
-  lax: "lax",
-  strict: "strict",
-};
-
-function cookieView(c) {
-  // A value long enough to be sliced is not the value the caller reads back. Chrome's own ~4096
-  // byte cookie limit makes the cut rare, but a cap that is silent is a cap that misreports the
-  // day it does bite -- every other capped field in this file says so.
-  const overCap = Boolean(c.value && c.value.length > 4096);
-  return {
-    name: c.name,
-    value: overCap ? c.value.slice(0, 4096) : c.value,
-    value_truncated: overCap,
-    domain: c.domain,
-    path: c.path,
-    secure: Boolean(c.secure),
-    http_only: Boolean(c.httpOnly),
-    same_site: c.sameSite || null,
-    session: Boolean(c.session),
-    expires: c.expirationDate || null,
-  };
-}
-
-// A cookie attribute that cannot be honored is not an attribute that may be dropped: scope
-// (path), cross-site exposure (same_site), and lifetime (expires_days) are the whole point of
-// asking for them, and Chrome's default for each is a DIFFERENT cookie than the one requested.
-function cookieDetails(url, args) {
-  const details = { url, name: String(args.name), value: args.value };
-  if (args.path !== undefined && args.path !== null) {
-    if (typeof args.path !== "string" || args.path.length === 0) {
-      throw new Error("browser_cookies path must be a non-empty string.");
-    }
-    details.path = args.path;
-  }
-  if (typeof args.secure === "boolean") {
-    details.secure = args.secure;
-  }
-  if (typeof args.http_only === "boolean") {
-    details.httpOnly = args.http_only;
-  }
-  if (args.same_site !== undefined && args.same_site !== null) {
-    const ss =
-      typeof args.same_site === "string"
-        ? COOKIE_SAME_SITE[args.same_site.toLowerCase()]
-        : null;
-    if (!ss) {
-      throw new Error(
-        "browser_cookies same_site must be one of: " +
-          Object.keys(COOKIE_SAME_SITE).join(", ") +
-          ".",
-      );
-    }
-    details.sameSite = ss;
-  }
-  if (args.expires_days !== undefined && args.expires_days !== null) {
-    const days = Number(args.expires_days);
-    if (!Number.isFinite(days) || days <= 0) {
-      throw new Error(
-        "browser_cookies expires_days must be a positive number.",
-      );
-    }
-    details.expirationDate =
-      Math.floor(Date.now() / 1000) + Math.round(days * 86400);
-  }
-  return details;
 }
 
 async function cookieStoreIdFor(session, tab) {

@@ -78,6 +78,12 @@ export default [
     },
   },
   {
+    files: ["browser/extension/background.js", "browser/extension/lib/**/*.js"],
+    languageOptions: {
+      sourceType: "module",
+    },
+  },
+  {
     files: ["**/*.mjs", "tests/**/*.js", "eslint.config.mjs"],
     languageOptions: {
       ecmaVersion: "latest",
