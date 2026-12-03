@@ -100,33 +100,29 @@ chrome.stderr.on("data", (c) => {
 
 let ws = null;
 try {
-  let wsUrl = null;
-  for (let i = 0; i < 120 && !wsUrl; i++) {
+  let port = null;
+  for (let i = 0; i < 120 && !port; i++) {
     await sleep(250);
     try {
       const text = readFileSync(
         path.join(profile, "DevToolsActivePort"),
         "utf8",
       );
-      const [rawPort, rawPath] = text.split(/\r?\n/);
-      const port = Number.parseInt(rawPort, 10);
-      if (
-        Number.isInteger(port) &&
-        port > 0 &&
-        port <= 65535 &&
-        /^\/devtools\/browser\/[A-Za-z0-9_-]+$/.test(rawPath ?? "")
-      ) {
-        wsUrl = `ws://127.0.0.1:${port}${rawPath}`;
+      const parsed = Number.parseInt(text.split(/\r?\n/)[0], 10);
+      if (Number.isInteger(parsed) && parsed > 0 && parsed <= 65535) {
+        port = parsed;
       }
     } catch {
       // Not written yet; the loop is the wait.
     }
   }
-  if (!wsUrl) {
+  if (!port) {
     throw new Error(`chrome did not start: ${stderr}`);
   }
-
-  ws = new WebSocket(wsUrl);
+  const version = await (
+    await fetch(`http://127.0.0.1:${port}/json/version`)
+  ).json();
+  ws = new WebSocket(version.webSocketDebuggerUrl);
   await new Promise((resolve, reject) => {
     ws.addEventListener("open", resolve, { once: true });
     ws.addEventListener(

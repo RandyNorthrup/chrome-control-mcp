@@ -1838,6 +1838,8 @@ void appendNavTools(QJsonArray &tools) {
           QJsonObject{{QStringLiteral("url"), stringProperty(QStringLiteral(
                                                   "Absolute URL to open."))}},
           QJsonArray{QStringLiteral("url")})));
+  // Snapshot outlines with optional subtree, depth, filter, and char-budget
+  // caps.
   tools.append(toolEntry(
       QStringLiteral("browser_snapshot"),
       QStringLiteral(
@@ -1879,6 +1881,7 @@ void appendNavTools(QJsonArray &tools) {
                                   "this tab's last snapshot; otherwise mark "
                                   "new refs with *."))}},
           {})));
+  // Targeted element search (substring, natural query, regex, or ARIA role).
   tools.append(toolEntry(
       QStringLiteral("browser_find"),
       QStringLiteral(
@@ -1961,6 +1964,7 @@ void appendNavTools(QJsonArray &tools) {
                    QStringLiteral("\"main\": the page's main content."),
                    {QStringLiteral("main")})}},
           {})));
+  // Viewport, full-page, element-zoom, or presentation-file PNG capture.
   tools.append(toolEntry(
       QStringLiteral("browser_screenshot"),
       QStringLiteral(
@@ -2257,6 +2261,7 @@ void appendFormControlTools(QJsonArray &tools) {
                                            "in a multiple-select "
                                            "(optional).")}}}},
           QJsonArray{QStringLiteral("ref")})));
+  // Local file upload into file inputs, drop zones, or intercepted choosers.
   tools.append(toolEntry(
       QStringLiteral("browser_upload"),
       QStringLiteral(
@@ -2307,6 +2312,7 @@ void appendFormControlTools(QJsonArray &tools) {
                    QStringLiteral("boolean"),
                    QStringLiteral("For a checkbox/radio: checked state."))}},
           QJsonArray{QStringLiteral("ref")})));
+  // HTMLMediaElement playback controls (play, pause, mute, seek, volume, rate).
   tools.append(toolEntry(
       QStringLiteral("browser_media"),
       QStringLiteral("Control an <audio> or <video> element with [ref] from "
@@ -2391,6 +2397,7 @@ void appendTabTools(QJsonArray &tools) {
       QStringLiteral("List the tabs in the session's window with index, title, "
                      "and URL."),
       toolSchema({}, {})));
+  // Buffered page console messages, uncaught errors, and browser diagnostics.
   tools.append(toolEntry(
       QStringLiteral("browser_console"),
       QStringLiteral(
@@ -2418,6 +2425,7 @@ void appendTabTools(QJsonArray &tools) {
                              QStringLiteral("Discard the buffer after replying "
                                             "(default false)."))}},
           {})));
+  // Recent network requests, statuses, timings, and in-flight count.
   tools.append(toolEntry(
       QStringLiteral("browser_network"),
       QStringLiteral(
@@ -2469,6 +2477,7 @@ void appendTabTools(QJsonArray &tools) {
                    "browser_new_tab or browser_tabs; give this or index)."))},
               {QStringLiteral("agent"), agentProperty()}},
           {})));
+  // Background tab creation scoped to an optional agent or Chrome profile.
   tools.append(toolEntry(
       QStringLiteral("browser_new_tab"),
       QStringLiteral(
@@ -2485,6 +2494,7 @@ void appendTabTools(QJsonArray &tools) {
                       {QStringLiteral("profile"),
                        profileProperty(QStringLiteral("open the tab in"))}},
           {})));
+  // Tab closure by tab_id or listing-verified index.
   tools.append(toolEntry(
       QStringLiteral("browser_close_tab"),
       QStringLiteral(
@@ -2506,6 +2516,7 @@ void appendTabTools(QJsonArray &tools) {
                    "browser_tabs; optional; give this or index, not "
                    "both)."))}},
           {})));
+  // End-of-task cleanup: close agent-opened tabs and hand back borrowed ones.
   tools.append(toolEntry(
       QStringLiteral("browser_release"),
       QStringLiteral(
