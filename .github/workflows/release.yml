@@ -261,7 +261,7 @@ jobs:
   # so a broken build could ship. Now nothing publishes until they pass.
   live:
     name: Live browser suites
-    uses: ./.github/workflows/live.yml
+    uses: ./.github/workflows/live.yml # zizmor: ignore[self-repository]
 
   publish:
     name: Publish GitHub release
