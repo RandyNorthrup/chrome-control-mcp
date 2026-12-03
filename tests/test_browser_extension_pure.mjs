@@ -49,6 +49,9 @@ const EXPORTED = [
   "recordingResolution",
   "recordingFrame",
   "pngSize",
+  "reshapePng",
+  "selectorPresent",
+  "generatedProfileName",
   "base64ToBytes",
   "bytesToBase64",
   "screenshotPoint",
@@ -3743,4 +3746,66 @@ test("browser_click_at reads a view's pixels back through the factor it was shru
     worker.screenshotPoint(session, 3, 1300, 10, "browser_click_at"),
     /outside the 1280x800 screenshot/,
   );
+});
+
+test("reshapePng 1x uncropped fast path reads only the PNG header without full decode", async () => {
+  // 24-byte PNG signature + IHDR (320x240) followed by a huge tail that does not need decoding.
+  const header = new Uint8Array(24);
+  header.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], 0);
+  header.set([0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52], 8);
+  header.set([0x00, 0x00, 0x01, 0x40, 0x00, 0x00, 0x00, 0xf0], 16);
+  const full = w.bytesToBase64(header) + "AAAA".repeat(1024);
+  const out = await w.reshapePng(full, null, 1);
+  assert.equal(out.data, full);
+  assert.equal(out.width, 320);
+  assert.equal(out.height, 240);
+  await assert.rejects(
+    () => w.reshapePng(w.bytesToBase64(new Uint8Array(24)), null, 1),
+    /not a PNG/,
+  );
+});
+
+test("selectorPresent uses a single Runtime.evaluate call without retaining RemoteObjects", async () => {
+  const methods = [];
+  const worker = loadWorker({
+    "debugger.sendCommand": async (_target, method, params) => {
+      methods.push({ method, returnByValue: params.returnByValue });
+      if (params.expression.includes('"#hit"')) {
+        return { result: { value: { matched: true } } };
+      }
+      if (params.expression.includes('"#bad[')) {
+        return { exceptionDetails: { text: "SyntaxError" } };
+      }
+      if (params.expression.includes('"#nav"')) {
+        return { result: {} };
+      }
+      return { result: { value: { matched: false } } };
+    },
+  });
+  assert.equal(await worker.selectorPresent(1, "#hit"), true);
+  assert.equal(await worker.selectorPresent(1, "#miss"), false);
+  await assert.rejects(
+    () => worker.selectorPresent(1, "#bad["),
+    /Invalid selector/,
+  );
+  await assert.rejects(
+    () => worker.selectorPresent(1, "#nav"),
+    /Could not read the page/,
+  );
+  assert.equal(methods.length, 4);
+  assert.ok(
+    methods.every(
+      (m) => m.method === "Runtime.evaluate" && m.returnByValue === true,
+    ),
+  );
+});
+
+test("generatedProfileName produces a 6-hex-character CSPRNG suffix", () => {
+  const seen = new Set();
+  for (let i = 0; i < 8; i += 1) {
+    const name = w.generatedProfileName();
+    assert.match(name, /^profile-[0-9a-f]{6}$/);
+    seen.add(name);
+  }
+  assert.ok(seen.size > 1);
 });
