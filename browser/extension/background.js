@@ -1046,7 +1046,7 @@ function requireUnleasedTab(session, tab) {
 // data:, about:blank) never match each other. Falls back to strict string equality only when
 // either input is not a parseable URL.
 function originsMatch(a, b) {
-  if (!a || !b) {
+  if (!a || !b || a === "null" || b === "null") {
     return false;
   }
   try {

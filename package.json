@@ -19,12 +19,14 @@
     "lint:vscode": "npm run lint --prefix vscode",
     "smoke": "node scripts/mcp_smoke.mjs",
     "smoke:read-only": "node scripts/mcp_smoke.mjs --read-only",
-    "test:js": "node --test tests/test_browser_extension_pure.mjs tests/test_browser_extension_recording.mjs tests/test_browser_extension_offscreen.mjs tests/test_browser_extension_multisession.mjs tests/test_browser_extension_session.mjs tests/test_browser_extension_transport.mjs tests/test_browser_extension_tabs.mjs tests/test_browser_extension_clipboard.mjs tests/test_browser_extension_versions.mjs tests/test_browser_extension_profiles.mjs tests/test_browser_extension_uploads.mjs tests/test_browser_extension_hosts.mjs tests/test_vscode_payload.mjs tests/test_release_versions.mjs tests/test_store_publish.mjs",
+    "test:fuzz": "node --test tests/fuzz_browser_extension.js",
+    "test:js": "node --test tests/test_browser_extension_pure.mjs tests/fuzz_browser_extension.js tests/test_browser_extension_recording.mjs tests/test_browser_extension_offscreen.mjs tests/test_browser_extension_multisession.mjs tests/test_browser_extension_session.mjs tests/test_browser_extension_transport.mjs tests/test_browser_extension_tabs.mjs tests/test_browser_extension_clipboard.mjs tests/test_browser_extension_versions.mjs tests/test_browser_extension_profiles.mjs tests/test_browser_extension_uploads.mjs tests/test_browser_extension_hosts.mjs tests/test_vscode_payload.mjs tests/test_release_versions.mjs tests/test_store_publish.mjs",
     "quality": "npm run format:check && npm run lint && npm run lint:vscode && npm run lint:powershell && npm run test:js"
   },
   "devDependencies": {
     "@eslint/js": "10.0.1",
     "eslint": "10.8.1",
+    "fast-check": "^4.11.0",
     "globals": "17.11.0",
     "prettier": "3.9.6"
   },

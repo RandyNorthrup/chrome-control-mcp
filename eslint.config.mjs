@@ -78,7 +78,7 @@ export default [
     },
   },
   {
-    files: ["**/*.mjs", "eslint.config.mjs"],
+    files: ["**/*.mjs", "tests/**/*.js", "eslint.config.mjs"],
     languageOptions: {
       ecmaVersion: "latest",
       globals: globals.node,
@@ -92,6 +92,7 @@ export default [
     files: [
       "tests/test_browser_extension_pure.mjs",
       "tests/test_browser_extension_uploads.mjs",
+      "tests/fuzz_browser_extension.js",
     ],
     rules: {
       "no-new-func": "off",
