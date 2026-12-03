@@ -9,16 +9,18 @@
     "node": ">=20.19"
   },
   "scripts": {
+    "audit": "npm audit --audit-level=low && npm audit --audit-level=low --prefix vscode",
     "build": "node scripts/build.mjs",
     "extension": "node scripts/extension.mjs",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
     "lint": "eslint --max-warnings=0 .",
     "lint:powershell": "pwsh -NoProfile -File scripts/run_psscriptanalyzer.ps1",
+    "lint:vscode": "npm run lint --prefix vscode",
     "smoke": "node scripts/mcp_smoke.mjs",
     "smoke:read-only": "node scripts/mcp_smoke.mjs --read-only",
     "test:js": "node --test tests/test_browser_extension_pure.mjs tests/test_browser_extension_recording.mjs tests/test_browser_extension_offscreen.mjs tests/test_browser_extension_multisession.mjs tests/test_browser_extension_session.mjs tests/test_browser_extension_transport.mjs tests/test_browser_extension_tabs.mjs tests/test_browser_extension_clipboard.mjs tests/test_browser_extension_versions.mjs tests/test_browser_extension_profiles.mjs tests/test_browser_extension_uploads.mjs tests/test_browser_extension_hosts.mjs tests/test_vscode_payload.mjs tests/test_release_versions.mjs tests/test_store_publish.mjs",
-    "quality": "npm run format:check && npm run lint && npm run lint:powershell && npm run test:js"
+    "quality": "npm run format:check && npm run lint && npm run lint:vscode && npm run lint:powershell && npm run test:js"
   },
   "devDependencies": {
     "@eslint/js": "10.0.1",
@@ -27,6 +29,7 @@
     "prettier": "3.9.6"
   },
   "overrides": {
-    "minimatch": "^11.0.1"
+    "cross-spawn": "^7.1.2",
+    "minimatch": "^11.0.10"
   }
 }

@@ -40,7 +40,9 @@ import { startFixtureServer } from "./fixture_server.mjs";
 import { McpClient } from "./mcp_client.mjs";
 
 const sleep = (milliseconds) =>
-  new Promise((resolve) => setTimeout(resolve, milliseconds));
+  new Promise((resolve) => {
+    setTimeout(resolve, milliseconds);
+  });
 const RELOADED_FOR_VERSION_KEY = "chrome_control_mcp.reloadedForVersion";
 // The extension's quiet period (RELOAD_QUIET_MS in background.js), and how long after it the
 // reload and the reattach after it get.

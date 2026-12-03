@@ -3,6 +3,7 @@
 
 #include "chrome_control_mcp/browser_extension_installer.h"
 
+#include "chrome_control_mcp/error_out.h"
 #include "chrome_control_mcp/install_layout.h"
 
 #include <QCoreApplication>
@@ -16,10 +17,18 @@
 #include <QStandardPaths>
 
 #ifdef Q_OS_WIN
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
 #endif
 
 #include <algorithm>
+#include <array>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <type_traits>
@@ -28,6 +37,65 @@
 namespace chrome_control_mcp {
 namespace {
 
+constexpr qint64 kMaxManifestBytes = qint64{64} * 1024;
+#ifdef Q_OS_WIN
+constexpr DWORD kMaxRegistryValueBytes = 64 * 1024;
+#endif
+
+enum class NativeHostPresence : std::uint8_t { Error, Absent, Valid, Invalid };
+
+#ifdef Q_OS_WIN
+QString stripExtendedPrefix(QString resolved) {
+  if (resolved.startsWith(QLatin1String("\\\\?\\UNC\\"))) {
+    return QLatin1String("\\\\") + resolved.mid(8);
+  }
+  // Only strip \\?\ before an ordinary drive path (\\?\C:\...); leave volume
+  // GUID paths (\\?\Volume{...}\) intact.
+  if (resolved.size() >= 6 && resolved.startsWith(QLatin1String("\\\\?\\")) &&
+      resolved.at(4).isLetter() && resolved.at(5) == QLatin1Char(':')) {
+    return resolved.mid(4);
+  }
+  return resolved;
+}
+
+bool isValidRegistryKeyPath(const QString &subkey) {
+  if (subkey.isEmpty() || subkey.size() > 512 ||
+      subkey.contains(QChar(u'\0')) || subkey.contains(QLatin1Char('/'))) {
+    return false;
+  }
+  if (subkey.startsWith(QLatin1Char('\\')) ||
+      subkey.endsWith(QLatin1Char('\\'))) {
+    return false;
+  }
+  const QStringList segments = subkey.split(QLatin1Char('\\'));
+  if (segments.size() < 3 ||
+      segments.first().compare(QLatin1String("Software"),
+                               Qt::CaseInsensitive) != 0) {
+    return false;
+  }
+  return std::all_of(
+      segments.cbegin(), segments.cend(), [](const QString &segment) {
+        return !segment.isEmpty() && segment != QLatin1String(".") &&
+               segment != QLatin1String("..");
+      });
+}
+
+bool isLocalDrivePath(const QString &path) {
+  const QString native = QDir::toNativeSeparators(path);
+  if (native.startsWith(QLatin1String("\\\\"))) {
+    return false;
+  }
+  if (native.size() < 2 || !native.at(0).isLetter() ||
+      native.at(1) != QLatin1Char(':')) {
+    return false;
+  }
+  const std::wstring root = {static_cast<wchar_t>(native.at(0).unicode()), L':',
+                             L'\\', L'\0'};
+  const UINT type = GetDriveTypeW(root.c_str());
+  return type == DRIVE_FIXED || type == DRIVE_REMOVABLE;
+}
+#endif
+
 // The file @p path names after every link the filesystem follows, or an empty
 // string when it names nothing. Qt's canonicalFilePath() follows symbolic
 // links but not Windows directory junctions -- and a managed install's
@@ -35,30 +103,38 @@ namespace {
 QString resolvedFilePath(const QString &path) {
 #ifdef Q_OS_WIN
   const std::wstring native = QDir::toNativeSeparators(path).toStdWString();
-  const HANDLE file =
+  HANDLE file =
       CreateFileW(native.c_str(), FILE_READ_ATTRIBUTES,
                   FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                   nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
   if (file == INVALID_HANDLE_VALUE) {
     return {};
   }
-  std::vector<wchar_t> buffer(32768);
+  std::array<wchar_t, 512> stack_buf{};
   const DWORD length = GetFinalPathNameByHandleW(
-      file, buffer.data(), static_cast<DWORD>(buffer.size()),
+      file, stack_buf.data(), static_cast<DWORD>(stack_buf.size()),
       FILE_NAME_NORMALIZED);
+  QString resolved;
+  if (length > 0 && length < static_cast<DWORD>(stack_buf.size())) {
+    resolved = QString::fromWCharArray(stack_buf.data(),
+                                       static_cast<qsizetype>(length));
+  } else if (length >= static_cast<DWORD>(stack_buf.size()) &&
+             length <= 32768) {
+    std::vector<wchar_t> heap_buf(length + 1, L'\0');
+    const DWORD retry = GetFinalPathNameByHandleW(
+        file, heap_buf.data(), static_cast<DWORD>(heap_buf.size()),
+        FILE_NAME_NORMALIZED);
+    if (retry > 0 && retry < static_cast<DWORD>(heap_buf.size())) {
+      resolved = QString::fromWCharArray(heap_buf.data(),
+                                         static_cast<qsizetype>(retry));
+    }
+  }
   CloseHandle(file);
-  if (length == 0 || length >= static_cast<DWORD>(buffer.size())) {
+  if (resolved.isEmpty()) {
     return {};
   }
-  QString resolved =
-      QString::fromWCharArray(buffer.data(), static_cast<qsizetype>(length));
-  // The answer comes in its extended-length form: \\?\C:\... or \\?\UNC\...
-  if (resolved.startsWith(QLatin1String("\\\\?\\UNC\\"))) {
-    resolved = QLatin1String("\\\\") + resolved.mid(8);
-  } else if (resolved.startsWith(QLatin1String("\\\\?\\"))) {
-    resolved = resolved.mid(4);
-  }
-  return QDir::cleanPath(QDir::fromNativeSeparators(resolved));
+  return QDir::cleanPath(
+      QDir::fromNativeSeparators(stripExtendedPrefix(resolved)));
 #else
   return QFileInfo(path).canonicalFilePath();
 #endif
@@ -66,12 +142,23 @@ QString resolvedFilePath(const QString &path) {
 
 QString currentExecutablePath() {
 #ifdef Q_OS_WIN
-  std::vector<wchar_t> buffer(32768);
-  const DWORD length = GetModuleFileNameW(nullptr, buffer.data(),
-                                          static_cast<DWORD>(buffer.size()));
-  if (length > 0 && length < static_cast<DWORD>(buffer.size())) {
+  std::array<wchar_t, 512> stack_buf{};
+  DWORD length = GetModuleFileNameW(nullptr, stack_buf.data(),
+                                    static_cast<DWORD>(stack_buf.size()));
+  if (length > 0 && length < static_cast<DWORD>(stack_buf.size())) {
     return QDir::cleanPath(
-        QString::fromWCharArray(buffer.data(), static_cast<qsizetype>(length)));
+        QDir::fromNativeSeparators(stripExtendedPrefix(QString::fromWCharArray(
+            stack_buf.data(), static_cast<qsizetype>(length)))));
+  }
+  if (length == static_cast<DWORD>(stack_buf.size())) {
+    std::vector<wchar_t> heap_buf(32768, L'\0');
+    length = GetModuleFileNameW(nullptr, heap_buf.data(),
+                                static_cast<DWORD>(heap_buf.size()));
+    if (length > 0 && length < static_cast<DWORD>(heap_buf.size())) {
+      return QDir::cleanPath(QDir::fromNativeSeparators(
+          stripExtendedPrefix(QString::fromWCharArray(
+              heap_buf.data(), static_cast<qsizetype>(length)))));
+    }
   }
 #endif
   return QDir::cleanPath(QCoreApplication::applicationFilePath());
@@ -92,6 +179,9 @@ QString defaultDataDirectory() {
   if (base.isEmpty()) {
     base = QDir::homePath();
   }
+  if (base.isEmpty()) {
+    return {};
+  }
   return QDir::cleanPath(
       QDir(base).filePath(QStringLiteral("ChromeControlMCP")));
 }
@@ -103,15 +193,30 @@ QString defaultNativeHostManifestDirectory() {
     return QDir::cleanPath(QFileInfo(configured).absoluteFilePath());
   }
 #ifdef Q_OS_MACOS
-  const QString base =
+  QString base =
       QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation);
-  return QDir(base).filePath(
-      QStringLiteral("Google/Chrome/NativeMessagingHosts"));
+  if (base.isEmpty()) {
+    base = QDir::homePath();
+  }
+  if (base.isEmpty()) {
+    return {};
+  }
+  return QDir::cleanPath(QDir(base).filePath(
+      QStringLiteral("Google/Chrome/NativeMessagingHosts")));
 #elif defined(Q_OS_LINUX)
-  const QString base =
+  QString base =
       QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation);
-  return QDir(base).filePath(
-      QStringLiteral("google-chrome/NativeMessagingHosts"));
+  if (base.isEmpty()) {
+    base = QDir::homePath();
+    if (!base.isEmpty()) {
+      base = QDir(base).filePath(QStringLiteral(".config"));
+    }
+  }
+  if (base.isEmpty()) {
+    return {};
+  }
+  return QDir::cleanPath(QDir(base).filePath(
+      QStringLiteral("google-chrome/NativeMessagingHosts")));
 #else
   return {};
 #endif
@@ -134,11 +239,13 @@ QString resolveExtensionPath(const QString &configured,
 
 QString hostManifestPath(const ExtensionInstallConfig &config) {
 #ifdef Q_OS_WIN
-  return QDir(config.data_dir)
-      .filePath(QString::fromLatin1(kNativeHostName) + QStringLiteral(".json"));
+  return QDir::cleanPath(QDir(config.data_dir)
+                             .filePath(QString::fromLatin1(kNativeHostName) +
+                                       QStringLiteral(".json")));
 #else
-  return QDir(config.native_host_manifest_dir)
-      .filePath(QString::fromLatin1(kNativeHostName) + QStringLiteral(".json"));
+  return QDir::cleanPath(QDir(config.native_host_manifest_dir)
+                             .filePath(QString::fromLatin1(kNativeHostName) +
+                                       QStringLiteral(".json")));
 #endif
 }
 
@@ -168,28 +275,62 @@ QByteArray hostManifestBytes(const ExtensionInstallConfig &config) {
 
 bool writeFileAtomic(const QString &path, const QByteArray &bytes,
                      QString *error) {
-  QSaveFile file(path);
-  if (!file.open(QIODevice::WriteOnly)) {
-    *error = file.errorString();
+  const QFileInfo existing(path);
+  bool existing_is_link = existing.isSymLink();
+#ifdef Q_OS_WIN
+  existing_is_link = existing_is_link || existing.isJunction();
+#endif
+  if (existing_is_link) {
+    setError(error,
+             QStringLiteral("Refusing to overwrite symlinked manifest: %1")
+                 .arg(path));
     return false;
   }
+  QSaveFile file(path);
+  if (!file.open(QIODevice::WriteOnly)) {
+    setError(error, file.errorString());
+    return false;
+  }
+#ifndef Q_OS_WIN
+  if (!file.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner)) {
+    file.cancelWriting();
+    setError(
+        error,
+        QStringLiteral("Could not secure native host manifest: %1").arg(path));
+    return false;
+  }
+#endif
   if (file.write(bytes) != bytes.size()) {
-    *error = file.errorString();
+    setError(error, file.errorString());
     file.cancelWriting();
     return false;
   }
   if (!file.commit()) {
-    *error = file.errorString();
+    setError(error, file.errorString());
     return false;
   }
-#ifndef Q_OS_WIN
-  if (!QFile::setPermissions(path, QFileDevice::ReadOwner |
-                                       QFileDevice::WriteOwner)) {
-    *error =
-        QStringLiteral("Could not secure native host manifest: %1").arg(path);
+  return true;
+}
+
+bool readBoundedManifest(const QString &path, QJsonObject *out) {
+  const QFileInfo info(path);
+  if (info.isSymLink() || !info.isFile()) {
     return false;
   }
-#endif
+  QFile file(path);
+  if (!file.open(QIODevice::ReadOnly)) {
+    return false;
+  }
+  const QByteArray data = file.read(kMaxManifestBytes + 1);
+  if (data.size() > kMaxManifestBytes) {
+    return false;
+  }
+  QJsonParseError parseError;
+  const QJsonDocument document = QJsonDocument::fromJson(data, &parseError);
+  if (parseError.error != QJsonParseError::NoError || !document.isObject()) {
+    return false;
+  }
+  *out = document.object();
   return true;
 }
 
@@ -205,20 +346,14 @@ bool sameOrigins(const QJsonArray &listed, const QJsonArray &expected) {
 
 bool manifestMatches(const QString &path,
                      const ExtensionInstallConfig &config) {
-  QFile file(path);
-  if (!file.open(QIODevice::ReadOnly)) {
+  QJsonObject object;
+  if (!readBoundedManifest(path, &object)) {
     return false;
   }
-  QJsonParseError parseError;
-  const QJsonDocument document =
-      QJsonDocument::fromJson(file.readAll(), &parseError);
-  if (parseError.error != QJsonParseError::NoError || !document.isObject()) {
-    return false;
-  }
-  const QJsonObject object = document.object();
-  const QString manifestExe =
-      QDir::cleanPath(object.value(QStringLiteral("path")).toString());
-  const QString expectedExe = QDir::cleanPath(config.host_exe_path);
+  const QString manifestExe = QDir::cleanPath(QDir::fromNativeSeparators(
+      object.value(QStringLiteral("path")).toString()));
+  const QString expectedExe =
+      QDir::cleanPath(QDir::fromNativeSeparators(config.host_exe_path));
 #ifdef Q_OS_WIN
   constexpr Qt::CaseSensitivity pathCase = Qt::CaseInsensitive;
 #else
@@ -249,8 +384,63 @@ struct RegCloser {
 };
 using UniqueRegKey = std::unique_ptr<std::remove_pointer_t<HKEY>, RegCloser>;
 
+enum class RegistryReadStatus : std::uint8_t { Ok, NotFound, Invalid, Error };
+
+RegistryReadStatus readRegistryDefault(const QString &subkey, QString *value) {
+  if (!isValidRegistryKeyPath(subkey)) {
+    return RegistryReadStatus::Error;
+  }
+  const std::wstring keyName = wide(subkey);
+  DWORD bytes = 0;
+  LSTATUS status = RegGetValueW(HKEY_CURRENT_USER, keyName.c_str(), nullptr,
+                                RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ, nullptr,
+                                nullptr, &bytes);
+  if (status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND) {
+    return RegistryReadStatus::NotFound;
+  }
+  if (status == ERROR_UNSUPPORTED_TYPE) {
+    return RegistryReadStatus::Invalid;
+  }
+  if (status != ERROR_SUCCESS) {
+    return RegistryReadStatus::Error;
+  }
+  if (bytes < sizeof(wchar_t) || bytes > kMaxRegistryValueBytes) {
+    return RegistryReadStatus::Invalid;
+  }
+  for (int attempt = 0; attempt < 3; ++attempt) {
+    std::vector<wchar_t> buffer(bytes / sizeof(wchar_t) + 1, L'\0');
+    DWORD capacity = static_cast<DWORD>(buffer.size() * sizeof(wchar_t));
+    status = RegGetValueW(HKEY_CURRENT_USER, keyName.c_str(), nullptr,
+                          RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ, nullptr,
+                          buffer.data(), &capacity);
+    if (status == ERROR_SUCCESS) {
+      if (value != nullptr) {
+        *value = QString::fromWCharArray(buffer.data());
+      }
+      return RegistryReadStatus::Ok;
+    }
+    if (status == ERROR_MORE_DATA && capacity <= kMaxRegistryValueBytes) {
+      bytes = capacity;
+      continue;
+    }
+    return status == ERROR_UNSUPPORTED_TYPE ? RegistryReadStatus::Invalid
+                                            : RegistryReadStatus::Error;
+  }
+  return RegistryReadStatus::Error;
+}
+
 bool writeRegistryDefault(const QString &subkey, const QString &value,
                           QString *error) {
+  if (!isValidRegistryKeyPath(subkey)) {
+    setError(error,
+             QStringLiteral("Refusing unsafe native host registry key: %1")
+                 .arg(subkey));
+    return false;
+  }
+  if (value.contains(QChar(u'\0'))) {
+    setError(error, QStringLiteral("Registry value contains embedded NUL"));
+    return false;
+  }
   HKEY raw = nullptr;
   DWORD disposition = 0;
   const std::wstring keyName = wide(subkey);
@@ -260,9 +450,9 @@ bool writeRegistryDefault(const QString &subkey, const QString &value,
   Q_UNUSED(disposition);
   const UniqueRegKey key(raw);
   if (status != ERROR_SUCCESS) {
-    *error = QStringLiteral("registry create failed (%1): %2")
-                 .arg(status)
-                 .arg(subkey);
+    setError(error, QStringLiteral("registry create failed (%1): %2")
+                        .arg(status)
+                        .arg(subkey));
     return false;
   }
   const std::wstring data = wide(value);
@@ -271,70 +461,64 @@ bool writeRegistryDefault(const QString &subkey, const QString &value,
                      reinterpret_cast<const BYTE *>(data.c_str()),
                      static_cast<DWORD>((data.size() + 1) * sizeof(wchar_t)));
   if (status != ERROR_SUCCESS) {
-    *error = QStringLiteral("registry write failed (%1): %2")
-                 .arg(status)
-                 .arg(subkey);
+    setError(error, QStringLiteral("registry write failed (%1): %2")
+                        .arg(status)
+                        .arg(subkey));
     return false;
   }
   return true;
 }
 
-// 0 = absent, 1 = present and valid, 2 = present but invalid, -1 = registry
-// read error.
-int nativeHostPresence(const ExtensionInstallConfig &config) {
-  HKEY raw = nullptr;
-  const std::wstring keyName = wide(config.native_host_key_path);
-  const LSTATUS opened = RegOpenKeyExW(HKEY_CURRENT_USER, keyName.c_str(), 0,
-                                       KEY_QUERY_VALUE, &raw);
-  const UniqueRegKey key(raw);
-  if (opened == ERROR_FILE_NOT_FOUND || opened == ERROR_PATH_NOT_FOUND) {
-    return 0;
+NativeHostPresence nativeHostPresence(const ExtensionInstallConfig &config) {
+  QString path;
+  const RegistryReadStatus status =
+      readRegistryDefault(config.native_host_key_path, &path);
+  switch (status) {
+  case RegistryReadStatus::NotFound:
+    return NativeHostPresence::Absent;
+  case RegistryReadStatus::Invalid:
+    return NativeHostPresence::Invalid;
+  case RegistryReadStatus::Error:
+    return NativeHostPresence::Error;
+  case RegistryReadStatus::Ok:
+    return manifestMatches(path, config) ? NativeHostPresence::Valid
+                                         : NativeHostPresence::Invalid;
   }
-  if (opened != ERROR_SUCCESS) {
-    return -1;
-  }
-
-  DWORD type = 0;
-  DWORD bytes = 0;
-  LSTATUS status =
-      RegQueryValueExW(key.get(), nullptr, nullptr, &type, nullptr, &bytes);
-  if (status != ERROR_SUCCESS || (type != REG_SZ && type != REG_EXPAND_SZ) ||
-      bytes < sizeof(wchar_t)) {
-    return 2;
-  }
-  std::vector<wchar_t> value(bytes / sizeof(wchar_t) + 1, L'\0');
-  status = RegQueryValueExW(key.get(), nullptr, nullptr, &type,
-                            reinterpret_cast<BYTE *>(value.data()), &bytes);
-  if (status != ERROR_SUCCESS) {
-    return -1;
-  }
-  const QString path = QString::fromWCharArray(value.data());
-  return manifestMatches(path, config) ? 1 : 2;
+  return NativeHostPresence::Error;
 }
 
 bool removeNativeHostKey(const QString &subkey, QString *error) {
+  if (!isValidRegistryKeyPath(subkey)) {
+    setError(error, QStringLiteral("Refusing to delete unsafe registry key: %1")
+                        .arg(subkey));
+    return false;
+  }
   const std::wstring keyName = wide(subkey);
-  const LSTATUS status = RegDeleteTreeW(HKEY_CURRENT_USER, keyName.c_str());
+  // RegDeleteKeyW deletes only a leaf key (never a subtree recursively), so a
+  // misconfigured override can never wipe an ancestor registry hierarchy.
+  const LSTATUS status = RegDeleteKeyW(HKEY_CURRENT_USER, keyName.c_str());
   if (status == ERROR_SUCCESS || status == ERROR_FILE_NOT_FOUND ||
       status == ERROR_PATH_NOT_FOUND) {
     return true;
   }
-  *error = QStringLiteral("registry removal failed (%1): %2")
-               .arg(status)
-               .arg(subkey);
+  setError(error, QStringLiteral("registry removal failed (%1): %2")
+                      .arg(status)
+                      .arg(subkey));
   return false;
 }
 
-#endif
+#else
 
-#ifndef Q_OS_WIN
-int nativeHostPresence(const ExtensionInstallConfig &config) {
+NativeHostPresence nativeHostPresence(const ExtensionInstallConfig &config) {
   const QString path = hostManifestPath(config);
-  if (!QFileInfo::exists(path)) {
-    return 0;
+  const QFileInfo info(path);
+  if (!info.exists() && !info.isSymLink()) {
+    return NativeHostPresence::Absent;
   }
-  return manifestMatches(path, config) ? 1 : 2;
+  return manifestMatches(path, config) ? NativeHostPresence::Valid
+                                       : NativeHostPresence::Invalid;
 }
+
 #endif
 
 } // namespace
@@ -408,19 +592,38 @@ ExtensionInstallResult BrowserExtensionInstaller::install() {
   }
 #endif
 #ifdef Q_OS_WIN
+  if (!isValidRegistryKeyPath(config_.native_host_key_path)) {
+    return {false, QStringLiteral("Invalid native host registry key"),
+            config_.native_host_key_path};
+  }
+  const QString resolvedExe = resolvedFilePath(config_.host_exe_path);
+  if (!isLocalDrivePath(config_.host_exe_path) ||
+      (!resolvedExe.isEmpty() && !isLocalDrivePath(resolvedExe))) {
+    return {false,
+            QStringLiteral("Native host executable must live on a local drive"),
+            config_.host_exe_path};
+  }
+  if (config_.data_dir.isEmpty() || !isLocalDrivePath(config_.data_dir)) {
+    return {false, QStringLiteral("Data directory must live on a local drive"),
+            config_.data_dir};
+  }
   if (!QDir().mkpath(config_.data_dir)) {
     return {false, QStringLiteral("Could not create data directory"),
             config_.data_dir};
   }
 
   const QString manifestPath = hostManifestPath(config_);
+  const bool hadManifest = QFileInfo::exists(manifestPath);
   QString error;
   if (!writeFileAtomic(manifestPath, hostManifestBytes(config_), &error)) {
     return {false, QStringLiteral("Could not write native host manifest"),
             error};
   }
-  if (!writeRegistryDefault(config_.native_host_key_path, manifestPath,
-                            &error)) {
+  if (!writeRegistryDefault(config_.native_host_key_path,
+                            QDir::toNativeSeparators(manifestPath), &error)) {
+    if (!hadManifest) {
+      QFile::remove(manifestPath);
+    }
     return {false, QStringLiteral("Could not register native host"), error};
   }
 #else
@@ -469,9 +672,12 @@ ExtensionInstallResult BrowserExtensionInstaller::uninstall() const {
   // the reply then said "unregistered" for a machine it had not changed. A
   // caller checking whether the extension is still wired up would read that as
   // proof it had just been taken apart.
-  const bool was_registered = nativeHostPresence(config_) > 0;
+  const NativeHostPresence presence = nativeHostPresence(config_);
+  const bool was_registered = presence == NativeHostPresence::Valid ||
+                              presence == NativeHostPresence::Invalid;
   const QString manifestPath = hostManifestPath(config_);
-  const bool had_manifest = QFileInfo(manifestPath).isFile();
+  const QFileInfo manifestInfo(manifestPath);
+  const bool had_manifest = manifestInfo.isFile() || manifestInfo.isSymLink();
 #ifdef Q_OS_WIN
   QString error;
   if (!removeNativeHostKey(config_.native_host_key_path, &error)) {
@@ -502,14 +708,14 @@ ExtensionInstallResult BrowserExtensionInstaller::uninstall() const {
 
 ExtensionInstallState BrowserExtensionInstaller::state() const {
   const bool extension = extensionPresent();
-  const int host = nativeHostPresence(config_);
-  if (host < 0) {
+  const NativeHostPresence host = nativeHostPresence(config_);
+  if (host == NativeHostPresence::Error) {
     return ExtensionInstallState::Error;
   }
-  if (extension && host == 1) {
+  if (extension && host == NativeHostPresence::Valid) {
     return ExtensionInstallState::Prepared;
   }
-  if (!extension && host == 0) {
+  if (!extension && host == NativeHostPresence::Absent) {
     return ExtensionInstallState::NotPrepared;
   }
   return ExtensionInstallState::Partial;
@@ -530,7 +736,8 @@ bool sameExecutable(const QString &first, const QString &second) {
 #endif
   const auto resolved = [](const QString &path) {
     const QString file = resolvedFilePath(path);
-    return file.isEmpty() ? QDir::cleanPath(path) : file;
+    return file.isEmpty() ? QDir::cleanPath(QDir::fromNativeSeparators(path))
+                          : file;
   };
   return resolved(first).compare(resolved(second), pathCase) == 0;
 }
@@ -556,10 +763,10 @@ QString nativeHostRegistrationNote(const QString &registered_exe,
 }
 
 bool BrowserExtensionInstaller::refreshOwnRegistration() {
-  // Only a registration that is there and is not current (2): nothing to do
-  // for a current one, nothing to create for a missing one, and an unreadable
-  // one is not this call's to judge.
-  if (nativeHostPresence(config_) != 2) {
+  // Only a registration that is there and is not current (Invalid): nothing to
+  // do for a current one, nothing to create for a missing one, and an
+  // unreadable one is not this call's to judge.
+  if (nativeHostPresence(config_) != NativeHostPresence::Invalid) {
     return false;
   }
   // Another copy's registration is that copy's: rewriting it would point
@@ -576,42 +783,19 @@ bool BrowserExtensionInstaller::refreshOwnRegistration() {
 QString BrowserExtensionInstaller::registeredHostExecutable() const {
 #ifdef Q_OS_WIN
   // The registry names a manifest; the manifest names the executable.
-  HKEY raw = nullptr;
-  const std::wstring keyName = wide(config_.native_host_key_path);
-  const LSTATUS opened = RegOpenKeyExW(HKEY_CURRENT_USER, keyName.c_str(), 0,
-                                       KEY_QUERY_VALUE, &raw);
-  const UniqueRegKey key(raw);
-  if (opened != ERROR_SUCCESS) {
+  QString manifestPath;
+  if (readRegistryDefault(config_.native_host_key_path, &manifestPath) !=
+      RegistryReadStatus::Ok) {
     return QString();
   }
-  DWORD type = 0;
-  DWORD bytes = 0;
-  if (RegQueryValueExW(key.get(), nullptr, nullptr, &type, nullptr, &bytes) !=
-          ERROR_SUCCESS ||
-      (type != REG_SZ && type != REG_EXPAND_SZ) || bytes < sizeof(wchar_t)) {
-    return QString();
-  }
-  std::vector<wchar_t> value(bytes / sizeof(wchar_t) + 1, L'\0');
-  if (RegQueryValueExW(key.get(), nullptr, nullptr, &type,
-                       reinterpret_cast<BYTE *>(value.data()),
-                       &bytes) != ERROR_SUCCESS) {
-    return QString();
-  }
-  const QString manifestPath = QString::fromWCharArray(value.data());
 #else
   const QString manifestPath = hostManifestPath(config_);
 #endif
-  QFile file(manifestPath);
-  if (!file.open(QIODevice::ReadOnly)) {
+  QJsonObject object;
+  if (!readBoundedManifest(manifestPath, &object)) {
     return QString();
   }
-  QJsonParseError parseError;
-  const QJsonDocument document =
-      QJsonDocument::fromJson(file.readAll(), &parseError);
-  if (parseError.error != QJsonParseError::NoError || !document.isObject()) {
-    return QString();
-  }
-  return document.object().value(QStringLiteral("path")).toString();
+  return object.value(QStringLiteral("path")).toString();
 }
 
 QString BrowserExtensionInstaller::stateString() const {

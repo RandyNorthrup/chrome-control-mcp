@@ -11,18 +11,22 @@
 
 #include <QByteArray>
 #include <QCoreApplication>
+#include <QDir>
 #include <QFile>
 #include <QFileInfo>
 #include <QtEndian>
 
 #include <array>
 #include <atomic>
-#include <chrono>
 #include <cerrno>
+#include <chrono>
+#include <csignal>
 #include <cstring>
+#include <mutex>
 #include <system_error>
 #include <thread>
 
+#include <fcntl.h>
 #include <poll.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
@@ -32,6 +36,38 @@
 
 namespace chrome_control_mcp {
 namespace {
+
+void ignoreSigpipeOnce() {
+  static std::once_flag once;
+  std::call_once(once, [] {
+    struct sigaction sa{};
+    sa.sa_handler = SIG_IGN;
+    sigemptyset(&sa.sa_mask);
+    (void)sigaction(SIGPIPE, &sa, nullptr);
+  });
+}
+
+void setNoSigpipe(int fd) {
+#ifdef SO_NOSIGPIPE
+  const int one = 1;
+  (void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#else
+  (void)fd;
+#endif
+}
+
+void setCloseOnExec(int fd) {
+  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg) -- POSIX fcntl is
+  // variadic.
+  const int flags = fcntl(fd, F_GETFD);
+  if (flags >= 0) {
+    // NOLINTBEGIN(cppcoreguidelines-pro-type-vararg)
+    (void)fcntl(fd, F_SETFD,
+                static_cast<int>(static_cast<unsigned int>(flags) |
+                                 static_cast<unsigned int>(FD_CLOEXEC)));
+    // NOLINTEND(cppcoreguidelines-pro-type-vararg)
+  }
+}
 
 QString errnoText(int value) {
   return QString::fromStdString(
@@ -83,9 +119,18 @@ bool socketWriteAll(int socket_fd, const char *buffer, qsizetype size) {
 class WakePipe {
 public:
   WakePipe() {
-    if (::pipe(ends_.data()) != 0) {
+#ifdef __linux__
+    if (::pipe2(ends_.data(), O_CLOEXEC) != 0) {
       ends_ = {-1, -1};
     }
+#else
+    if (::pipe(ends_.data()) != 0) {
+      ends_ = {-1, -1};
+    } else {
+      setCloseOnExec(ends_.at(0));
+      setCloseOnExec(ends_.at(1));
+    }
+#endif
   }
   WakePipe(const WakePipe &) = delete;
   WakePipe &operator=(const WakePipe &) = delete;
@@ -128,6 +173,8 @@ bool awaitBrowserReply(NativeIpcHandle pipe, const BrowserReadFn &browser_read,
   });
 
   bool socketOk = true;
+  bool cancelSent = false;
+  bool browserWriteFailed = false;
   while (!finished.load(std::memory_order_acquire)) {
     // Forwarded from the thread that owns the socket, never from the one that
     // read them; the ownership split is what makes this safe without
@@ -146,22 +193,43 @@ bool awaitBrowserReply(NativeIpcHandle pipe, const BrowserReadFn &browser_read,
     if (ready < 0 && errno == EINTR) {
       continue;
     }
+    if (ready < 0) {
+      socketOk = false;
+      break;
+    }
+    if (ready == 0) {
+      continue;
+    }
     const pollfd &socket = descriptors.at(0);
-    if (ready < 0 || pollReportedEnd(socket.revents)) {
+    // Check POLLIN before POLLHUP/POLLERR: if the server wrote a cancel frame
+    // and closed its end immediately, both flags can arrive together and the
+    // cancel must still be drained and forwarded.
+    if (pollReported(socket.revents, POLLIN)) {
+      QJsonObject frame;
+      if (!relayReadPipeFrame(pipe, &frame) ||
+          frame.value(QStringLiteral("type")).toString() !=
+              QLatin1String("cancel")) {
+        socketOk = false;
+        break;
+      }
+      if (!browser_write(frame)) {
+        browserWriteFailed = true;
+        socketOk = false;
+        break;
+      }
+      cancelSent = true;
+      continue;
+    }
+    if (pollReportedEnd(socket.revents)) {
       socketOk = false;
       break;
     }
-    if (ready == 0 || !pollReported(socket.revents, POLLIN)) {
-      continue; // nothing from the server: a tick, or the reply's wake
-    }
-    QJsonObject frame;
-    if (!relayReadPipeFrame(pipe, &frame) ||
-        frame.value(QStringLiteral("type")).toString() !=
-            QLatin1String("cancel") ||
-        !browser_write(frame)) {
-      socketOk = false;
-      break;
-    }
+  }
+
+  if (!socketOk && !cancelSent && !browserWriteFailed &&
+      !finished.load(std::memory_order_acquire)) {
+    (void)browser_write(
+        QJsonObject{{QStringLiteral("type"), QStringLiteral("cancel")}});
   }
 
   reader.join();
@@ -177,7 +245,11 @@ bool browserInputClosed(NativeIpcHandle input) {
   pollfd watched{};
   watched.fd = input;
   watched.events = POLLIN;
-  if (::poll(&watched, 1, 0) <= 0) {
+  int ready = ::poll(&watched, 1, 0);
+  while (ready < 0 && errno == EINTR) {
+    ready = ::poll(&watched, 1, 0);
+  }
+  if (ready <= 0) {
     return false; // nothing to report: still there, or cannot tell
   }
   if (pollReportedEnd(watched.revents)) {
@@ -205,13 +277,14 @@ bool browserInputClosed(NativeIpcHandle input) {
 
 bool relayReadPipeFrame(NativeIpcHandle pipe, QJsonObject *out) {
   char header[kNativeFrameHeaderBytes];
-  if (!socketReadExact(pipe, header, kNativeFrameHeaderBytes) ||
-      parseFrame(QByteArray(header, kNativeFrameHeaderBytes)).status ==
-          NativeFrame::Status::Error) {
+  if (!socketReadExact(pipe, header, kNativeFrameHeaderBytes)) {
     return false;
   }
   const quint32 length =
       qFromLittleEndian<quint32>(reinterpret_cast<const uchar *>(header));
+  if (length == 0 || length > static_cast<quint32>(kMaxNativeMessageBytes)) {
+    return false;
+  }
   return readFrameBody(
       [pipe](char *buffer, qsizetype size) {
         return socketReadExact(pipe, buffer, size);
@@ -221,11 +294,15 @@ bool relayReadPipeFrame(NativeIpcHandle pipe, QJsonObject *out) {
 
 bool relayWritePipeFrame(NativeIpcHandle pipe, const QJsonObject &message) {
   const QByteArray frame = encodeFrame(message);
+  if (frame.isEmpty()) {
+    return false;
+  }
   return socketWriteAll(pipe, frame.constData(), frame.size());
 }
 
 NativeIpcHandle relayConnect(const QString &rendezvous_path, QString *token_out,
                              int *protocol_out, QString *error) {
+  ignoreSigpipeOnce();
   RendezvousRecord record;
   if (!readRendezvousRecord(rendezvous_path, &record, error)) {
     return kInvalidNativeIpcHandle;
@@ -234,6 +311,11 @@ NativeIpcHandle relayConnect(const QString &rendezvous_path, QString *token_out,
     setError(error,
              QStringLiteral(
                  "Rendezvous record is missing the endpoint or server pid."));
+    return kInvalidNativeIpcHandle;
+  }
+  if (QDir::isRelativePath(record.pipe_name)) {
+    setError(error, QStringLiteral(
+                        "Rendezvous record names an invalid socket endpoint."));
     return kInvalidNativeIpcHandle;
   }
   if (!isOwnExecutable(static_cast<pid_t>(record.app_pid))) {
@@ -256,25 +338,52 @@ NativeIpcHandle relayConnect(const QString &rendezvous_path, QString *token_out,
     setError(error, QStringLiteral("Bridge socket path is too long."));
     return kInvalidNativeIpcHandle;
   }
+#ifdef __linux__
+  const int socketFd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+#else
   const int socketFd = socket(AF_UNIX, SOCK_STREAM, 0);
+#endif
   if (socketFd < 0) {
     setError(error, QStringLiteral("Could not create bridge socket: %1")
                         .arg(errnoText(errno)));
     return kInvalidNativeIpcHandle;
   }
+#ifndef __linux__
+  setCloseOnExec(socketFd);
+#endif
+  setNoSigpipe(socketFd);
+
   sockaddr_un address{};
   address.sun_family = AF_UNIX;
   std::memcpy(address.sun_path, endpoint.constData(),
               static_cast<size_t>(endpoint.size() + 1));
-  int connected = connect(socketFd, reinterpret_cast<sockaddr *>(&address),
-                          sizeof(address));
-  while (connected != 0 && errno == EINTR) {
-    connected = connect(socketFd, reinterpret_cast<sockaddr *>(&address),
-                        sizeof(address));
+  int connect_err = 0;
+  if (connect(socketFd, reinterpret_cast<sockaddr *>(&address),
+              sizeof(address)) != 0) {
+    if (errno == EINTR) {
+      // Per POSIX, an interrupted connect() continues asynchronously; wait for
+      // writability and read SO_ERROR rather than calling connect() again.
+      pollfd pfd{socketFd, POLLOUT, 0};
+      int waited = ::poll(&pfd, 1, -1);
+      while (waited < 0 && errno == EINTR) {
+        waited = ::poll(&pfd, 1, -1);
+      }
+      if (waited <= 0) {
+        connect_err = errno != 0 ? errno : EIO;
+      } else {
+        socklen_t err_len = sizeof(connect_err);
+        if (getsockopt(socketFd, SOL_SOCKET, SO_ERROR, &connect_err,
+                       &err_len) != 0) {
+          connect_err = errno;
+        }
+      }
+    } else {
+      connect_err = errno;
+    }
   }
-  if (connected != 0) {
+  if (connect_err != 0) {
     setError(error, QStringLiteral("Cannot open the bridge socket: %1")
-                        .arg(errnoText(errno)));
+                        .arg(errnoText(connect_err)));
     close(socketFd);
     return kInvalidNativeIpcHandle;
   }

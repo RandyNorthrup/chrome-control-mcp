@@ -62,7 +62,11 @@ function listener() {
   return {
     addListener: (fn) => fns.push(fn),
     removeListener: () => {},
-    fire: (...args) => fns.forEach((fn) => fn(...args)),
+    fire: (...args) => {
+      for (const fn of fns) {
+        fn(...args);
+      }
+    },
   };
 }
 

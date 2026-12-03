@@ -9,6 +9,8 @@
 #include <QStringList>
 #include <QVector>
 
+#include <memory>
+
 /// @file browser_uploads.h
 /// @brief Reading the files browser_upload attaches, and the rules about which
 /// files may be read at all.
@@ -26,7 +28,7 @@ namespace chrome_control_mcp::browser {
 /// holds until a paste, and any file sent to an extension older than 1.11.0,
 /// which holds every piece in its worker. Base64 inflates by a third, and the
 /// extension refuses more than 24 MiB of it.
-inline constexpr qint64 kMaxUploadFileBytes = 16 * 1024 * 1024;
+inline constexpr qint64 kMaxUploadFileBytes = qint64{16} * 1024 * 1024;
 /// browser_upload's cap when CHROME_CONTROL_MCP_UPLOAD_MAX_MB is unset. Its
 /// pieces go straight into the page (1.11.0), so nothing holds a whole file.
 inline constexpr qint64 kDefaultUploadCapBytes = 2LL * 1024 * 1024 * 1024;
@@ -39,7 +41,8 @@ inline constexpr int kMaxUploadFiles = 8;
 /// to Chrome may not exceed 1 MiB, and the frame carries JSON around this.
 inline constexpr int kUploadChunkBase64Chars = 512 * 1024;
 /// The bytes one piece carries: what kUploadChunkBase64Chars of base64 holds.
-inline constexpr qint64 kUploadPieceBytes = kUploadChunkBase64Chars / 4 * 3;
+inline constexpr qint64 kUploadPieceBytes =
+    qint64{kUploadChunkBase64Chars} / 4 * 3;
 
 /// One file, read and ready to send.
 struct UploadFile {
@@ -70,12 +73,18 @@ struct UploadCap {
 /// kMaxUploadFileBytes, the bound before the cap existed, and says why.
 [[nodiscard]] UploadCap uploadCapFromValue(const QString &value);
 
+/// Opaque handle to an already-verified open file descriptor/HANDLE, kept open
+/// from planUploadFiles() through UploadPieceReader so a symlink/junction swap
+/// between check and read cannot redirect the upload outside allowed roots.
+struct UploadHandle;
+
 /// One file checked but not read.
 struct UploadSource {
   QString path; ///< Canonical; it stops here and never reaches the browser.
   QString name; ///< The file's own name, as the page will see it.
   QString mime; ///< Guessed from the suffix; empty when unknown.
   qint64 size{0};
+  std::shared_ptr<UploadHandle> handle;
 };
 
 /// The outcome of checking a call's files: either every file, or the first
@@ -111,6 +120,7 @@ public:
   bool next(QString *base64, QString *error);
 
 private:
+  std::shared_ptr<UploadHandle> handle_;
   QFile file_;
   QString name_;
   qint64 size_{0};

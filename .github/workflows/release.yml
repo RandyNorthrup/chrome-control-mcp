@@ -7,7 +7,7 @@ on:
       - "v*"
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-${{ github.ref }}
@@ -17,6 +17,7 @@ jobs:
   build:
     name: ${{ matrix.name }} archive
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -51,11 +52,14 @@ jobs:
             cmake-args: -G Ninja -DCMAKE_BUILD_TYPE=Release
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
+          package-manager-cache: false
 
       # Before twenty minutes of building: a release whose notes have no headline, or whose
       # changelog names a day other than the one it is tagged on, would publish a page that says the
@@ -65,14 +69,19 @@ jobs:
         shell: bash
         run: node scripts/release_notes.mjs "$GITHUB_REF_NAME" --date "$(git log -1 --format=%cs)" --check
 
-      - uses: jurplel/install-qt-action@v4
+      - uses: jurplel/install-qt-action@b344308e4483fc892e0d27b3cd1b173ebdd95f06 # v4.5.0
         with:
           version: "6.10.0"
           arch: ${{ matrix.qt-arch }}
           cache: true
 
       - name: Configure
-        run: cmake -S . -B build ${{ matrix.cmake-args }} -DBUILD_TESTING=ON
+        shell: bash
+        env:
+          CMAKE_ARGS: ${{ matrix.cmake-args }}
+        run: |
+          read -r -a args <<< "$CMAKE_ARGS"
+          cmake -S . -B build "${args[@]}" -DBUILD_TESTING=ON
 
       - name: Build
         run: cmake --build build --config Release --parallel
@@ -82,6 +91,9 @@ jobs:
 
       - name: Stage release
         shell: pwsh
+        env:
+          MATRIX_PACKAGE: ${{ matrix.package }}
+          MATRIX_ARCHIVE: ${{ matrix.archive }}
         run: |
           $cmake = Get-Content CMakeLists.txt -Raw
           if ($cmake -notmatch 'project\(chrome_control_mcp VERSION ([0-9]+\.[0-9]+\.[0-9]+)') {
@@ -92,7 +104,7 @@ jobs:
             throw "Tag $env:GITHUB_REF_NAME does not match project version $version"
           }
 
-          $packageRoot = "chrome-control-mcp-v$version-${{ matrix.package }}"
+          $packageRoot = "chrome-control-mcp-v$version-$env:MATRIX_PACKAGE"
           $stagePath = Join-Path 'package' $packageRoot
           New-Item -ItemType Directory -Force -Path $stagePath | Out-Null
           cmake --install build --config Release --prefix $stagePath
@@ -148,8 +160,9 @@ jobs:
                 }
                 Copy-Item $source (Join-Path $stagePath $_.Name)
               }
+            $icuCommit = '680f521746a3bd6a86f25f25ee50a62d88b489cf'
             Invoke-WebRequest `
-              'https://raw.githubusercontent.com/unicode-org/icu/release-73-2/icu4c/LICENSE' `
+              "https://raw.githubusercontent.com/unicode-org/icu/$icuCommit/icu4c/LICENSE" `
               -OutFile (Join-Path $licenses 'icu4c-LICENSE.txt')
           } elseif ($IsMacOS) {
             $frameworks = Join-Path $stagePath 'Frameworks'
@@ -168,11 +181,13 @@ jobs:
           }
           node scripts/mcp_smoke.mjs $executable
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node scripts/mcp_smoke.mjs --read-only $executable
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           New-Item -ItemType Directory -Force -Path 'release-assets' | Out-Null
           Push-Location package
           try {
-            if ('${{ matrix.archive }}' -eq 'zip') {
+            if ($env:MATRIX_ARCHIVE -eq 'zip') {
               cmake -E tar cf "../release-assets/$packageRoot.zip" --format=zip $packageRoot
             } else {
               cmake -E tar czf "../release-assets/$packageRoot.tar.gz" `
@@ -198,14 +213,26 @@ jobs:
             printf '%s\n' "$dependencies"
             ! grep -F 'not found' <<<"$dependencies"
           else
-            otool -L "$executable"
+            dependencies="$(otool -L "$executable")"
+            printf '%s\n' "$dependencies"
+            bad="$(printf '%s\n' "$dependencies" | tail -n +2 | awk '{print $1}' | grep -vE '^(@rpath/|@loader_path/|/usr/lib/|/System/Library/)' || true)"
+            if [ -n "$bad" ]; then
+              echo "Unexpected non-system macOS library dependencies:"
+              printf '%s\n' "$bad"
+              exit 1
+            fi
           fi
 
       - name: Package VS Code extension
         shell: pwsh
+        env:
+          MATRIX_PACKAGE: ${{ matrix.package }}
+          MATRIX_VSCE_TARGET: ${{ matrix.vsce-target }}
         run: |
           $cmake = Get-Content CMakeLists.txt -Raw
-          $null = $cmake -match 'project\(chrome_control_mcp VERSION ([0-9]+\.[0-9]+\.[0-9]+)'
+          if ($cmake -notmatch 'project\(chrome_control_mcp VERSION ([0-9]+\.[0-9]+\.[0-9]+)') {
+            throw 'Could not read project version from CMakeLists.txt'
+          }
           $version = $Matches[1]
           $extension = Get-Content vscode/package.json -Raw | ConvertFrom-Json
           if ($extension.version -ne $version) {
@@ -213,14 +240,14 @@ jobs:
                    "match project version $version; the marketplace package and " +
                    "the release archive must be the same build")
           }
-          $stagePath = Join-Path 'package' "chrome-control-mcp-v$version-${{ matrix.package }}"
+          $stagePath = Join-Path 'package' "chrome-control-mcp-v$version-$env:MATRIX_PACKAGE"
           npm ci --prefix vscode
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          node vscode/scripts/package.mjs --target ${{ matrix.vsce-target }} --payload $stagePath
+          node vscode/scripts/package.mjs --target $env:MATRIX_VSCE_TARGET --payload $stagePath
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Copy-Item dist/*.vsix release-assets/
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-${{ matrix.package }}
           path: release-assets/*
@@ -238,14 +265,20 @@ jobs:
     if: github.ref_type == 'tag'
     needs: [build, live]
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write # publish GitHub release and upload assets
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
+          package-manager-cache: false
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: release-*
           path: release-assets
@@ -256,7 +289,7 @@ jobs:
         run: |
           # The updater looks its archive up by name in this file, so it covers
           # every published artifact, marketplace packages included.
-          sha256sum chrome-control-mcp-* > SHA256SUMS.txt
+          LC_ALL=C sha256sum chrome-control-mcp-* > SHA256SUMS.txt
 
       - name: Publish release
         env:
@@ -280,14 +313,18 @@ jobs:
     if: github.ref_type == 'tag'
     needs: publish
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
+          package-manager-cache: false
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: release-*
           path: release-assets
@@ -299,8 +336,7 @@ jobs:
           VSCE_PAT: ${{ secrets.VSCE_PAT }}
         run: |
           if [ -z "$VSCE_PAT" ]; then
-            echo "::notice::VSCE_PAT is not configured, so the marketplace step
-              was skipped. The GitHub release is published either way."
+            echo "::notice::VSCE_PAT is not configured, so the marketplace step was skipped. The GitHub release is published either way."
             exit 0
           fi
           npm ci
@@ -320,20 +356,23 @@ jobs:
     if: github.ref_type == 'tag'
     needs: publish
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
+          package-manager-cache: false
 
       - name: Build, upload and submit
         env:
           CWS_SERVICE_ACCOUNT_JSON: ${{ secrets.CWS_SERVICE_ACCOUNT_JSON }}
         run: |
           if [ -z "$CWS_SERVICE_ACCOUNT_JSON" ]; then
-            echo "::notice::CWS_SERVICE_ACCOUNT_JSON is not configured, so the Chrome Web
-              Store step was skipped. The GitHub release is published either way."
+            echo "::notice::CWS_SERVICE_ACCOUNT_JSON is not configured, so the Chrome Web Store step was skipped. The GitHub release is published either way."
             exit 0
           fi
           node scripts/store_package.mjs --version "${GITHUB_REF_NAME#v}" \

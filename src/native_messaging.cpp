@@ -16,6 +16,9 @@ constexpr int kLengthPrefixBytes = 4;
 
 QByteArray encodeFrame(const QJsonObject &message) {
   const QByteArray body = QJsonDocument(message).toJson(QJsonDocument::Compact);
+  if (body.isEmpty() || body.size() > kMaxNativeMessageBytes) {
+    return {};
+  }
   QByteArray frame;
   frame.reserve(kLengthPrefixBytes + body.size());
   const quint32 length =
@@ -23,6 +26,37 @@ QByteArray encodeFrame(const QJsonObject &message) {
   frame.append(reinterpret_cast<const char *>(&length), kLengthPrefixBytes);
   frame.append(body);
   return frame;
+}
+
+bool parseFrameBody(const QByteArray &body, QJsonObject *out, QString *error) {
+  if (body.isEmpty()) {
+    if (error != nullptr) {
+      *error = QStringLiteral("Native message length is zero");
+    }
+    return false;
+  }
+  if (body.size() > kMaxNativeMessageBytes) {
+    if (error != nullptr) {
+      *error =
+          QStringLiteral("Native message length %1 exceeds the %2-byte cap")
+              .arg(body.size())
+              .arg(kMaxNativeMessageBytes);
+    }
+    return false;
+  }
+  QJsonParseError parse_error;
+  const QJsonDocument doc = QJsonDocument::fromJson(body, &parse_error);
+  if (parse_error.error != QJsonParseError::NoError || !doc.isObject()) {
+    if (error != nullptr) {
+      *error = QStringLiteral("Native message is not a JSON object: %1")
+                   .arg(parse_error.errorString());
+    }
+    return false;
+  }
+  if (out != nullptr) {
+    *out = doc.object();
+  }
+  return true;
 }
 
 NativeFrame parseFrame(const QByteArray &buffer) {
@@ -51,17 +85,13 @@ NativeFrame parseFrame(const QByteArray &buffer) {
     frame.status = NativeFrame::Status::NeedMore;
     return frame;
   }
-  QJsonParseError parse_error;
-  const QJsonDocument doc = QJsonDocument::fromJson(
-      buffer.mid(kLengthPrefixBytes, static_cast<int>(length)), &parse_error);
-  if (parse_error.error != QJsonParseError::NoError || !doc.isObject()) {
+  const QByteArray bodyView = QByteArray::fromRawData(
+      buffer.constData() + kLengthPrefixBytes, static_cast<qsizetype>(length));
+  if (!parseFrameBody(bodyView, &frame.message, &frame.error)) {
     frame.status = NativeFrame::Status::Error;
-    frame.error = QStringLiteral("Native message is not a JSON object: %1")
-                      .arg(parse_error.errorString());
     return frame;
   }
   frame.status = NativeFrame::Status::Ok;
-  frame.message = doc.object();
   frame.consumed = total;
   return frame;
 }

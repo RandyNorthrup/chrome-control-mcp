@@ -1427,8 +1427,12 @@ test("a drag that fails mid-path raises no unhandled rejection", async () => {
     );
 
     // Let every microtask settle; an unhandled rejection would be reported by now.
-    await new Promise((resolve) => setImmediate(resolve));
-    await new Promise((resolve) => setImmediate(resolve));
+    await new Promise((resolve) => {
+      setImmediate(resolve);
+    });
+    await new Promise((resolve) => {
+      setImmediate(resolve);
+    });
     assert.deepEqual(
       seen.map((error) => String(error && error.message)),
       [],
@@ -1922,6 +1926,9 @@ test("originsMatch compares origins, and falls back to equality only when unpars
   assert.equal(w.originsMatch("", "https://x.example/"), false);
   assert.equal(w.originsMatch(null, null), false);
   assert.equal(w.originsMatch("not-a-url", "not-a-url"), true);
+  // Opaque origins serialize to the string "null" and must never match each other.
+  assert.equal(w.originsMatch("file:///a", "file:///b"), false);
+  assert.equal(w.originsMatch("data:text/html,a", "about:blank"), false);
 });
 
 test("defaultDialogAccept only auto-accepts dialogs with nothing to decide", () => {
@@ -2490,7 +2497,9 @@ test("raceDeadline leaves no unhandled rejection behind an abandoned command", a
     });
     assert.equal((await w.raceDeadline(abandoned, 10)).timedOut, true);
     fail(new Error("the debugger detached after we gave up"));
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    await new Promise((resolve) => {
+      setTimeout(resolve, 50);
+    });
   } finally {
     process.off("unhandledRejection", record);
   }

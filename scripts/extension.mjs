@@ -7,6 +7,7 @@ import path from "node:path";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
 
+const TIMEOUT_MS = 30_000;
 const operations = new Set(["status", "install", "uninstall"]);
 const operation = process.argv[2] || "status";
 if (!operations.has(operation)) {
@@ -23,18 +24,29 @@ const executable = path.resolve(
 );
 
 const child = spawn(executable, [], {
-  env: { ...process.env, CHROME_CONTROL_MCP_MODE: "1" },
+  env: { ...process.env },
   stdio: ["pipe", "pipe", "pipe"],
   windowsHide: true,
 });
 let stderr = "";
 let response;
+let parseError = null;
 child.stderr.setEncoding("utf8");
 child.stderr.on("data", (chunk) => {
   stderr += chunk;
 });
-readline.createInterface({ input: child.stdout }).once("line", (line) => {
-  response = JSON.parse(line);
+child.stdin.on("error", (error) => {
+  if (error.code !== "EPIPE") {
+    parseError = error;
+  }
+});
+const lines = readline.createInterface({ input: child.stdout });
+lines.once("line", (line) => {
+  try {
+    response = JSON.parse(line);
+  } catch (error) {
+    parseError = error;
+  }
 });
 
 child.stdin.end(
@@ -47,9 +59,27 @@ child.stdin.end(
 );
 
 const exitCode = await new Promise((resolve, reject) => {
-  child.once("error", reject);
-  child.once("close", resolve);
+  const timer = setTimeout(() => {
+    child.kill();
+    reject(new Error(`MCP server timed out after ${TIMEOUT_MS} ms`));
+  }, TIMEOUT_MS);
+  child.once("error", (error) => {
+    clearTimeout(timer);
+    reject(error);
+  });
+  child.once("close", (code) => {
+    clearTimeout(timer);
+    resolve(code);
+  });
 });
+lines.close();
+
+if (parseError) {
+  throw new Error(
+    `Failed to communicate with MCP server (${parseError.message}): ${stderr}`,
+    { cause: parseError },
+  );
+}
 assert.equal(exitCode, 0, `MCP server failed: ${stderr}`);
 assert.ok(response, "MCP server returned no response");
 if (response.error) {

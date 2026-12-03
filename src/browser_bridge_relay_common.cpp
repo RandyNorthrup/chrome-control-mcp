@@ -27,6 +27,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <iostream>
@@ -35,6 +36,12 @@
 #include <mutex>
 #include <thread>
 #include <utility>
+
+#ifndef Q_OS_WIN
+#include <cerrno>
+#include <poll.h>
+#include <unistd.h>
+#endif
 
 namespace chrome_control_mcp {
 namespace {
@@ -51,35 +58,55 @@ constexpr int kExitFlushLockBudgetMs = 1000;
 // Chrome reads a length prefix out of the middle of a body and kills the host.
 //
 // Timed, so the exit path can give up on a wedged writer. Never destroyed: the
-// exit watcher is a detached thread that may still reach for it while static
-// destructors run after the relay returns.
+// exit watcher may still reach for it right before std::_Exit(0).
 std::timed_mutex &stdoutLock() {
   static auto *const lock = new std::timed_mutex;
   return *lock;
 }
 
+[[noreturn]] void flushStdoutAndExitNow() {
+  if (stdoutLock().try_lock_for(
+          std::chrono::milliseconds(kExitFlushLockBudgetMs))) {
+    static_cast<void>(std::fflush(stdout));
+  }
+  std::_Exit(0);
+}
+
 bool stdinReadExact(char *buffer, qsizetype size) {
   qsizetype offset = 0;
   while (offset < size) {
+#ifdef Q_OS_WIN
     std::cin.read(buffer + offset, static_cast<std::streamsize>(size - offset));
     const std::streamsize received = std::cin.gcount();
     if (received <= 0) {
       return false;
     }
     offset += static_cast<qsizetype>(received);
+#else
+    const ssize_t received = ::read(STDIN_FILENO, buffer + offset,
+                                    static_cast<size_t>(size - offset));
+    if (received < 0 && errno == EINTR) {
+      continue;
+    }
+    if (received <= 0) {
+      return false;
+    }
+    offset += static_cast<qsizetype>(received);
+#endif
   }
   return true;
 }
 
 bool readStdinFrame(QJsonObject *out) {
   char header[kNativeFrameHeaderBytes];
-  if (!stdinReadExact(header, kNativeFrameHeaderBytes) ||
-      parseFrame(QByteArray(header, kNativeFrameHeaderBytes)).status ==
-          NativeFrame::Status::Error) {
+  if (!stdinReadExact(header, kNativeFrameHeaderBytes)) {
     return false;
   }
   const quint32 length =
       qFromLittleEndian<quint32>(reinterpret_cast<const uchar *>(header));
+  if (length == 0 || length > static_cast<quint32>(kMaxNativeMessageBytes)) {
+    return false;
+  }
   return readFrameBody(
       [](char *buffer, qsizetype size) { return stdinReadExact(buffer, size); },
       length, out);
@@ -87,6 +114,9 @@ bool readStdinFrame(QJsonObject *out) {
 
 bool writeStdoutFrame(const QJsonObject &message) {
   const QByteArray frame = encodeFrame(message);
+  if (frame.isEmpty()) {
+    return false;
+  }
   // Chrome terminates a native host that emits a host->browser frame over 1
   // MiB. Refuse to write an oversized frame (report failure so relayPumpOnce
   // tears the pipe down) rather than letting Chrome kill the host mid-stream.
@@ -105,21 +135,41 @@ bool writeStdoutFrame(const QJsonObject &message) {
          std::fflush(stdout) == 0;
 }
 
+enum class AttachOutcome : std::uint8_t { Attached, Invalid, TimedOut };
+
 // Wait for the extension's answer to `bridge_offers`, giving up after
 // @p timeout_ms and filling @p wanted with the session it named.
-//
-// The read runs on its own thread because a blocking std::cin.read cannot be
-// cancelled: on timeout the thread is ABANDONED rather than joined, and its
-// buffer is kept alive by the shared state it owns, so nothing it may still
-// write into has been destroyed. That is only safe because the sole caller
-// exits the process immediately afterwards -- the fields the thread writes are
-// never read on this path.
-// The extension's answer to the offer: which server it wants, and -- from 1.9.0
-// on -- its own manifest version, and from 1.10.0 its Chrome profile, which
-// travel on to that server.
-bool awaitAttachSession(int timeout_ms, QString *wanted,
-                        QString *extension_version,
-                        BridgePeerProfile *profile) {
+AttachOutcome awaitAttachSession(int timeout_ms, QString *wanted,
+                                 QString *extension_version,
+                                 BridgePeerProfile *profile) {
+  QJsonObject frame;
+#ifndef Q_OS_WIN
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+  while (true) {
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= deadline) {
+      return AttachOutcome::TimedOut;
+    }
+    const int wait_ms = static_cast<int>(
+        std::chrono::ceil<std::chrono::milliseconds>(deadline - now).count());
+    pollfd pfd{STDIN_FILENO, POLLIN, 0};
+    const int ready = ::poll(&pfd, 1, wait_ms);
+    if (ready < 0 && errno == EINTR) {
+      continue;
+    }
+    if (ready == 0) {
+      return AttachOutcome::TimedOut;
+    }
+    if (ready < 0) {
+      return AttachOutcome::Invalid;
+    }
+    break;
+  }
+  if (!readStdinFrame(&frame)) {
+    return AttachOutcome::Invalid;
+  }
+#else
   struct Pending {
     std::atomic<bool> done{false};
     bool ok{false};
@@ -138,24 +188,72 @@ bool awaitAttachSession(int timeout_ms, QString *wanted,
     std::this_thread::sleep_for(std::chrono::milliseconds(5));
   }
   if (!pending->done.load(std::memory_order_acquire)) {
+    // On timeout the reader remains blocked in std::cin.read; the caller exits
+    // via flushStdoutAndExitNow() so static destructors never run under it.
     reader.detach();
-    return false;
+    return AttachOutcome::TimedOut;
   }
   reader.join();
-  if (!pending->ok || pending->frame.value(QStringLiteral("type")).toString() !=
-                          QLatin1String("attach_session")) {
+  if (!pending->ok) {
+    return AttachOutcome::Invalid;
+  }
+  frame = std::move(pending->frame);
+#endif
+  if (frame.value(QStringLiteral("type")).toString() !=
+      QLatin1String("attach_session")) {
     // Anything other than the answer to the question just asked leaves the
     // stream out of step; there is no way back to a known state from here.
-    return false;
+    return AttachOutcome::Invalid;
   }
-  *wanted = pending->frame.value(QStringLiteral("session")).toString();
+  *wanted = frame.value(QStringLiteral("session")).toString();
   *extension_version =
-      bridgeVersionOrEmpty(pending->frame.value(QStringLiteral("version")));
-  *profile = peerProfileFromJson(
-      pending->frame.value(QStringLiteral("profile_name")),
-      pending->frame.value(QStringLiteral("profile_email")));
-  return true;
+      bridgeVersionOrEmpty(frame.value(QStringLiteral("version")));
+  *profile = peerProfileFromJson(frame.value(QStringLiteral("profile_name")),
+                                 frame.value(QStringLiteral("profile_email")));
+  return AttachOutcome::Attached;
 }
+
+class BrowserExitWatcher {
+public:
+  BrowserExitWatcher() : thread_([this] { run(); }) {}
+  ~BrowserExitWatcher() { stop(); }
+  BrowserExitWatcher(const BrowserExitWatcher &) = delete;
+  BrowserExitWatcher &operator=(const BrowserExitWatcher &) = delete;
+  BrowserExitWatcher(BrowserExitWatcher &&) = delete;
+  BrowserExitWatcher &operator=(BrowserExitWatcher &&) = delete;
+
+  void stop() {
+    {
+      const std::lock_guard<std::mutex> lock(mutex_);
+      stopping_ = true;
+    }
+    cv_.notify_all();
+    if (thread_.joinable()) {
+      thread_.join();
+    }
+  }
+
+private:
+  void run() {
+    const NativeIpcHandle input = browserStdInHandle();
+    BrowserExitConfirmation confirmation;
+    std::unique_lock<std::mutex> lock(mutex_);
+    while (!cv_.wait_for(lock,
+                         std::chrono::milliseconds(kBrowserPresencePollMs),
+                         [this] { return stopping_; })) {
+      lock.unlock();
+      if (confirmation.observe(browserInputClosed(input))) {
+        flushStdoutAndExitNow();
+      }
+      lock.lock();
+    }
+  }
+
+  std::mutex mutex_;
+  std::condition_variable cv_;
+  bool stopping_{false};
+  std::thread thread_;
+};
 
 } // namespace
 
@@ -210,7 +308,7 @@ QStringList rendezvousServerIds(const QStringList &records) {
 BridgeServerWatcher::BridgeServerWatcher(QStringList offered, ListFn list_live,
                                          BrowserWriteFn write, int interval_ms)
     : reported_(std::move(offered)), list_live_(std::move(list_live)),
-      write_(std::move(write)), interval_ms_(interval_ms) {
+      write_(std::move(write)), interval_ms_(std::max(1, interval_ms)) {
   thread_ = std::thread([this] { run(); });
 }
 
@@ -257,19 +355,14 @@ void BridgeServerWatcher::run() {
 
 bool readFrameBody(const ReadExactFn &read_exact, quint32 length,
                    QJsonObject *out) {
-  QByteArray frame(kNativeFrameHeaderBytes, Qt::Uninitialized);
-  qToLittleEndian<quint32>(length, reinterpret_cast<uchar *>(frame.data()));
+  if (length == 0 || length > static_cast<quint32>(kMaxNativeMessageBytes)) {
+    return false;
+  }
   QByteArray body(static_cast<qsizetype>(length), Qt::Uninitialized);
   if (!read_exact(body.data(), body.size())) {
     return false;
   }
-  frame.append(body);
-  const NativeFrame parsed = parseFrame(frame);
-  if (parsed.status != NativeFrame::Status::Ok) {
-    return false;
-  }
-  *out = parsed.message;
-  return true;
+  return parseFrameBody(body, out);
 }
 
 bool relayHandshake(NativeIpcHandle pipe, const QString &token, int protocol,
@@ -396,23 +489,7 @@ void watchForBrowserExit() {
       std::this_thread::sleep_for(
           std::chrono::milliseconds(kBrowserPresencePollMs));
       if (confirmation.observe(browserInputClosed(input))) {
-        // Flush what is already buffered, then leave without unwinding: the
-        // pump thread may be mid-write on the pipe, and running static
-        // destructors underneath it is the one way this could turn a clean
-        // exit into a crash. The server sees its client drop, which is exactly
-        // what happened.
-        //
-        // The flush is taken under the stdout lock so it cannot land inside a
-        // frame another thread is writing, and the lock is never released --
-        // nothing should start a frame on the way out. It is waited for only
-        // briefly: a writer that holds it longer is wedged on a pipe nobody
-        // reads, it has nothing worth flushing, and waiting on it would leave
-        // this process holding the server's pipe.
-        if (stdoutLock().try_lock_for(
-                std::chrono::milliseconds(kExitFlushLockBudgetMs))) {
-          static_cast<void>(std::fflush(nullptr));
-        }
-        std::_Exit(0);
+        flushStdoutAndExitNow();
       }
     }
   }).detach();
@@ -433,11 +510,9 @@ QStringList liveServerIds() {
 } // namespace
 
 int runBrowserRelay() {
-  // Armed before anything else. The pump is where an unnoticed Chrome is
-  // fatal -- that read blocks forever -- but every earlier phase can strand a
-  // process too, and there is no phase in which carrying on without a browser
-  // is the right answer.
-  watchForBrowserExit();
+  // Armed before anything else, and stopped cleanly on normal return so the
+  // watcher thread never races static destruction.
+  const BrowserExitWatcher exit_watcher;
   QString token;
   int protocol = 0;
   QString error;
@@ -453,16 +528,19 @@ int runBrowserRelay() {
   const QStringList records =
       liveRendezvousRecords(browserBridgeRendezvousRecords(&error));
   const QStringList offered = rendezvousServerIds(records);
-  (void)writeStdoutFrame(QJsonObject{
-      {QStringLiteral("type"), QStringLiteral("bridge_offers")},
-      {QStringLiteral("protocol"), kBrowserBridgeProtocol},
-      {QStringLiteral("servers"), QJsonArray::fromStringList(offered)}});
+  if (!writeStdoutFrame(QJsonObject{
+          {QStringLiteral("type"), QStringLiteral("bridge_offers")},
+          {QStringLiteral("protocol"), kBrowserBridgeProtocol},
+          {QStringLiteral("servers"), QJsonArray::fromStringList(offered)}})) {
+    return 0;
+  }
 
   QString wanted;
   QString extension_version;
   BridgePeerProfile profile;
-  if (!awaitAttachSession(kRelayAttachTimeoutMs, &wanted, &extension_version,
-                          &profile)) {
+  const AttachOutcome attached = awaitAttachSession(
+      kRelayAttachTimeoutMs, &wanted, &extension_version, &profile);
+  if (attached != AttachOutcome::Attached) {
     // An extension older than this relay treats the offer as an unknown frame
     // type and never answers. The protocol version is never exchanged on this
     // path, so the message has to carry the diagnosis itself.
@@ -473,6 +551,11 @@ int runBrowserRelay() {
                         "bridge offer within %1 ms. It is older than this "
                         "server; reload it from the managed install.")
              .arg(kRelayAttachTimeoutMs)}});
+    if (attached == AttachOutcome::TimedOut) {
+      // On Windows a timed-out attach leaves a detached stdin reader thread;
+      // exit without running static destructors underneath it.
+      flushStdoutAndExitNow();
+    }
     return 0;
   }
 
@@ -511,10 +594,13 @@ int runBrowserRelay() {
     closeNativeIpcHandle(pipe);
     return 0;
   }
-  (void)writeStdoutFrame(
-      QJsonObject{{QStringLiteral("type"), QStringLiteral("bridge_ready")},
-                  {QStringLiteral("protocol"), protocol},
-                  {QStringLiteral("version"), installed}});
+  if (!writeStdoutFrame(
+          QJsonObject{{QStringLiteral("type"), QStringLiteral("bridge_ready")},
+                      {QStringLiteral("protocol"), protocol},
+                      {QStringLiteral("version"), installed}})) {
+    closeNativeIpcHandle(pipe);
+    return 0;
+  }
   const BrowserReadFn reader = [](QJsonObject *out) {
     return readStdinFrame(out);
   };

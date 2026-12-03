@@ -6,6 +6,8 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+
 $repoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 if (-not $Executable) {
     $isWindowsPlatform = [Runtime.InteropServices.RuntimeInformation]::IsOSPlatform(
@@ -37,9 +39,20 @@ $request = @{
     params = @{ name = $toolName; arguments = @{} }
 } | ConvertTo-Json -Compress -Depth 8
 
-$responseText = $request | & $Executable
-if ($LASTEXITCODE -ne 0) { throw "MCP server exited with code $LASTEXITCODE." }
-$response = $responseText | ConvertFrom-Json
-if ($response.error) { throw $response.error.message }
-if ($response.result.isError) { throw $response.result.content[0].text }
+$OutputEncoding = [Text.UTF8Encoding]::new($false)
+$responseLines = @($request | & $Executable)
+if ($LASTEXITCODE -ne 0) {
+    throw "MCP server exited with code $LASTEXITCODE."
+}
+$firstLine = ($responseLines | Where-Object { $_ -and $_.Trim() } | Select-Object -First 1)
+if (-not $firstLine) {
+    throw 'MCP server returned no response.'
+}
+$response = $firstLine | ConvertFrom-Json
+if ($response.PSObject.Properties['error'] -and $response.error) {
+    throw $response.error.message
+}
+if ($response.result.PSObject.Properties['isError'] -and $response.result.isError) {
+    throw $response.result.content[0].text
+}
 $response.result.content[0].text | ConvertFrom-Json

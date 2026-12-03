@@ -3,7 +3,7 @@ default_install_hook_types: [pre-commit]
 
 repos:
   - repo: https://github.com/pre-commit/pre-commit-hooks
-    rev: v6.0.0
+    rev: 3e8a8703264a2f4a69428a0aa4dcb512790b2c8c # frozen: v6.0.0
     hooks:
       - id: trailing-whitespace
       - id: end-of-file-fixer
@@ -22,12 +22,12 @@ repos:
       - id: detect-private-key
 
   - repo: https://github.com/gitleaks/gitleaks
-    rev: v8.30.1
+    rev: 83d9cd684c87d95d656c1458ef04895a7f1cbd8e # frozen: v8.30.1
     hooks:
       - id: gitleaks
 
   - repo: https://github.com/pre-commit/mirrors-clang-format
-    rev: v19.1.7
+    rev: f9a52e87b6cdcb01b0a62b8611d9ba9f2dad0067 # frozen: v19.1.7
     hooks:
       - id: clang-format
         args: [--dry-run, --Werror]
@@ -35,21 +35,21 @@ repos:
 
   - repo: local
     hooks:
-      # Invisible bidirectional controls (LRM, RLM, the embeddings and overrides, the isolates)
+      # Invisible bidirectional controls (ALM, LRM, RLM, the embeddings and overrides, the isolates)
       # make source read differently from how it compiles, and GCC's -Wbidi-chars rejects them;
       # a test that needs one builds it from a code point. pygrep matches bytes, so the
       # pattern is their UTF-8 spelling, in ASCII escapes a Windows command line carries intact.
       - id: no-bidirectional-characters
         name: No invisible bidirectional characters
         language: pygrep
-        entry: '\xe2\x80[\x8e\x8f\xaa-\xae]|\xe2\x81[\xa6-\xa9]'
+        entry: '\xd8\x9c|\xe2\x80[\x8e\x8f\xaa-\xae]|\xe2\x81[\xa6-\xa9]'
         types: [text]
 
       - id: prettier
         name: Prettier
         entry: npm exec -- prettier --check
         language: system
-        types_or: [javascript, json, markdown, yaml]
+        types_or: [javascript, ts, html, json, markdown, yaml]
 
       - id: eslint
         name: ESLint

@@ -181,13 +181,21 @@ ToolResult updateApply() {
     ExtensionInstallConfig installer_config;
     installer_config.host_exe_path = applied.executable_path;
     BrowserExtensionInstaller installer(installer_config);
-    const QString registered = installer.registeredHostExecutable();
-    const QString expected = installer.config().host_exe_path;
-    if (!registered.isEmpty() &&
-        registered.compare(expected, Qt::CaseInsensitive) != 0) {
+    const QString registered = QDir::cleanPath(
+        QDir::fromNativeSeparators(installer.registeredHostExecutable()));
+    const QString expected = QDir::cleanPath(
+        QDir::fromNativeSeparators(installer.config().host_exe_path));
+    constexpr Qt::CaseSensitivity path_case =
+#ifdef Q_OS_WIN
+        Qt::CaseInsensitive;
+#else
+        Qt::CaseSensitive;
+#endif
+    if (!registered.isEmpty() && registered.compare(expected, path_case) != 0) {
       const ExtensionInstallResult result = installer.install();
       registration.insert(QStringLiteral("rewritten"), result.ok);
-      registration.insert(QStringLiteral("now_points_at"), expected);
+      registration.insert(QStringLiteral("now_points_at"),
+                          QDir::toNativeSeparators(expected));
       if (!result.ok) {
         registration.insert(QStringLiteral("error"), installerError(result));
       }
@@ -205,6 +213,13 @@ ToolResult updateApply() {
             "paths and needs no clicks.")
             .arg(QDir::toNativeSeparators(applied.executable_path),
                  QDir::toNativeSeparators(applied.extension_path));
+  } else if (applied.newer_installed) {
+    next_step =
+        QStringLiteral(
+            "Version %1 is already installed and current, which is newer than "
+            "this running copy (%2). Restart the MCP server in your client to "
+            "pick up %1.")
+            .arg(applied.installed_version, serverVersion());
   } else if (applied.restart_required) {
     next_step =
         QStringLiteral(
@@ -259,7 +274,7 @@ QJsonObject toolEntry(const QString &name, const QString &description) {
 } // namespace
 
 QJsonArray toolCatalog() {
-  return QJsonArray{
+  static const QJsonArray kCatalog{
       toolEntry(
           QStringLiteral("browser_extension_install"),
           QStringLiteral(
@@ -307,6 +322,7 @@ QJsonArray toolCatalog() {
               "command path changes). Takes effect when the client next starts "
               "the server.")),
   };
+  return kCatalog;
 }
 
 ToolResult invokeTool(const QString &name, const QJsonObject &arguments) {

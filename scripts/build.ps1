@@ -9,7 +9,12 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $repoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
-$buildPath = Join-Path $repoRoot $BuildDirectory
+$buildPath = if ([IO.Path]::IsPathRooted($BuildDirectory)) {
+    [IO.Path]::GetFullPath($BuildDirectory)
+}
+else {
+    Join-Path $repoRoot $BuildDirectory
+}
 $isWindowsPlatform = [Runtime.InteropServices.RuntimeInformation]::IsOSPlatform(
     [Runtime.InteropServices.OSPlatform]::Windows
 )
@@ -19,7 +24,8 @@ if (-not $QtRoot -and $env:QTDIR) {
 }
 if ($isWindowsPlatform -and -not $QtRoot) {
     $candidates = Get-ChildItem -LiteralPath 'C:\Qt' -Directory -ErrorAction SilentlyContinue |
-        Sort-Object Name -Descending |
+        Where-Object { $_.Name -match '^\d+\.\d+(\.\d+)?$' } |
+        Sort-Object { [version]$_.Name } -Descending |
         ForEach-Object { Join-Path $_.FullName 'msvc2022_64' } |
         Where-Object { Test-Path -LiteralPath (Join-Path $_ 'lib\cmake\Qt6\Qt6Config.cmake') }
     $QtRoot = $candidates | Select-Object -First 1

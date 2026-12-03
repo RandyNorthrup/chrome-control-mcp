@@ -174,6 +174,11 @@ struct ExtensionCommand {
 /// a command that never touched one (nothing to reconcile).
 [[nodiscard]] bool commandIsTabScoped(const QString &cmd);
 
+/// True iff the browser tool @p tool accepts a `profile` argument for
+/// multi-profile routing. Single source of truth shared between the contract
+/// and BrowserControl.
+[[nodiscard]] bool toolTakesProfile(const QString &tool);
+
 /// Read a Chrome tab id: a positive JSON integer no larger than a 32-bit int,
 /// which is what chrome.tabs hands out. Anything else -- a string, a fraction,
 /// zero, a negative, a magnitude past int32 -- is refused rather than coerced,

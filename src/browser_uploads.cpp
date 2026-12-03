@@ -3,6 +3,8 @@
 
 #include "chrome_control_mcp/browser_uploads.h"
 
+#include "chrome_control_mcp/error_out.h"
+
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -10,8 +12,126 @@
 #include <QMimeType>
 
 #include <algorithm>
+#include <limits>
+#include <mutex>
+#include <vector>
+
+#ifdef Q_OS_WIN
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <cerrno>
+#include <cstring>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#ifdef Q_OS_MACOS
+#include <sys/param.h>
+#endif
+#endif
 
 namespace chrome_control_mcp::browser {
+
+struct UploadHandle {
+#ifdef Q_OS_WIN
+  HANDLE handle{INVALID_HANDLE_VALUE};
+  std::mutex mutex;
+
+  explicit UploadHandle(HANDLE h) : handle(h) {}
+  ~UploadHandle() {
+    if (handle != INVALID_HANDLE_VALUE && handle != nullptr) {
+      CloseHandle(handle);
+    }
+  }
+#else
+  int fd{-1};
+
+  explicit UploadHandle(int descriptor) : fd(descriptor) {}
+  ~UploadHandle() {
+    if (fd >= 0) {
+      ::close(fd);
+    }
+  }
+#endif
+
+  UploadHandle(const UploadHandle &) = delete;
+  UploadHandle &operator=(const UploadHandle &) = delete;
+  UploadHandle(UploadHandle &&) = delete;
+  UploadHandle &operator=(UploadHandle &&) = delete;
+
+  bool readAt(qint64 offset, qint64 max_bytes, QByteArray *out,
+              const QString &name, QString *error) {
+    out->clear();
+    if (max_bytes <= 0) {
+      return true;
+    }
+    if (max_bytes > std::numeric_limits<int>::max()) {
+      setError(error,
+               QStringLiteral("Cannot read %1: chunk too large.").arg(name));
+      return false;
+    }
+    QByteArray buffer(static_cast<qsizetype>(max_bytes), Qt::Uninitialized);
+    qint64 total = 0;
+#ifdef Q_OS_WIN
+    const std::lock_guard<std::mutex> lock(mutex);
+    LARGE_INTEGER pos{};
+    pos.QuadPart = offset;
+    if (SetFilePointerEx(handle, pos, nullptr, FILE_BEGIN) == FALSE) {
+      setError(error, QStringLiteral("Cannot read %1: seek failed (err=%2)")
+                          .arg(name)
+                          .arg(GetLastError()));
+      return false;
+    }
+    while (total < max_bytes) {
+      DWORD got = 0;
+      const DWORD chunk = static_cast<DWORD>(max_bytes - total);
+      if (ReadFile(handle, buffer.data() + total, chunk, &got, nullptr) ==
+          FALSE) {
+        const DWORD err = GetLastError();
+        if (err == ERROR_HANDLE_EOF) {
+          break;
+        }
+        setError(error, QStringLiteral("Cannot read %1: read failed (err=%2)")
+                            .arg(name)
+                            .arg(err));
+        return false;
+      }
+      if (got == 0) {
+        break;
+      }
+      total += static_cast<qint64>(got);
+    }
+#else
+    while (total < max_bytes) {
+      const ssize_t got = ::pread(fd, buffer.data() + total,
+                                  static_cast<size_t>(max_bytes - total),
+                                  static_cast<off_t>(offset + total));
+      if (got < 0) {
+        if (errno == EINTR) {
+          continue;
+        }
+        setError(error,
+                 QStringLiteral("Cannot read %1: %2")
+                     .arg(name, QString::fromLocal8Bit(std::strerror(errno))));
+        return false;
+      }
+      if (got == 0) {
+        break;
+      }
+      total += static_cast<qint64>(got);
+    }
+#endif
+    buffer.truncate(static_cast<qsizetype>(total));
+    *out = std::move(buffer);
+    return true;
+  }
+};
+
 namespace {
 
 // The separator an operator writes between roots: what the platform already
@@ -24,27 +144,108 @@ constexpr QChar rootsSeparator() {
 #endif
 }
 
+#ifdef Q_OS_WIN
+QString physicalPathOfHandle(HANDLE handle) {
+  const DWORD needed = GetFinalPathNameByHandleW(
+      handle, nullptr, 0, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+  if (needed == 0) {
+    return {};
+  }
+  std::vector<wchar_t> buffer(needed);
+  const DWORD written = GetFinalPathNameByHandleW(
+      handle, buffer.data(), needed, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+  if (written == 0 || written >= needed) {
+    return {};
+  }
+  QString path =
+      QString::fromWCharArray(buffer.data(), static_cast<int>(written));
+  if (path.startsWith(QLatin1String("\\\\?\\UNC\\"), Qt::CaseInsensitive)) {
+    path = QStringLiteral("//") + path.mid(8);
+  } else if (path.startsWith(QLatin1String("\\\\?\\"))) {
+    path = path.mid(4);
+  }
+  return QDir::cleanPath(QDir::fromNativeSeparators(path));
+}
+
+// Resolve every symlink AND NTFS directory junction along @p path via the OS
+// kernel. QFileInfo::canonicalFilePath() does not follow NTFS junctions, so a
+// junction inside an allowed upload root would otherwise escape confinement.
+QString canonicalUploadPath(const QString &path) {
+  const std::wstring wide = QDir::toNativeSeparators(path).toStdWString();
+  HANDLE handle = CreateFileW(
+      wide.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+      nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+  if (handle == INVALID_HANDLE_VALUE) {
+    return {};
+  }
+  const QString resolved = physicalPathOfHandle(handle);
+  CloseHandle(handle);
+  return resolved;
+}
+#else
+QString canonicalUploadPath(const QString &path) {
+  return QFileInfo(path).canonicalFilePath();
+}
+
+QString canonicalPathOfDescriptor(int fd, const QString &fallback_path,
+                                  const struct stat &opened_stat) {
+  QString candidate;
+#ifdef Q_OS_LINUX
+  const QString proc_link = QStringLiteral("/proc/self/fd/%1").arg(fd);
+  const QString target = QFileInfo(proc_link).symLinkTarget();
+  if (!target.isEmpty() && !target.endsWith(QLatin1String(" (deleted)"))) {
+    candidate = QFileInfo(target).canonicalFilePath();
+  }
+#elif defined(Q_OS_MACOS)
+  char path_buf[MAXPATHLEN] = {0};
+  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg) -- POSIX fcntl is
+  // variadic.
+  if (::fcntl(fd, F_GETPATH, path_buf) == 0 && path_buf[0] != '\0') {
+    candidate = QFileInfo(QFile::decodeName(path_buf)).canonicalFilePath();
+  }
+#endif
+  if (candidate.isEmpty()) {
+    candidate = QFileInfo(fallback_path).canonicalFilePath();
+  }
+  if (candidate.isEmpty()) {
+    return {};
+  }
+  struct stat path_stat{};
+  if (::stat(QFile::encodeName(candidate).constData(), &path_stat) != 0 ||
+      path_stat.st_dev != opened_stat.st_dev ||
+      path_stat.st_ino != opened_stat.st_ino) {
+    return {};
+  }
+  return candidate;
+}
+#endif
+
 // A directory prefix test that cannot be fooled by a name that merely starts
 // with the root's characters: "C:/work-secrets" is not inside "C:/work".
 bool insideRoot(const QString &canonical_path, const QString &root) {
-  const QString canonical_root = QFileInfo(root).canonicalFilePath();
+  const QString canonical_root = canonicalUploadPath(root);
   if (canonical_root.isEmpty()) {
     return false; // a root that does not exist admits nothing
   }
+  const QString resolved_target = canonicalUploadPath(canonical_path);
+  const QString target =
+      resolved_target.isEmpty()
+          ? QDir::cleanPath(QDir::fromNativeSeparators(canonical_path))
+          : resolved_target;
   const Qt::CaseSensitivity sensitivity =
 #ifdef Q_OS_WIN
       Qt::CaseInsensitive;
 #else
       Qt::CaseSensitive;
 #endif
-  if (canonical_path.compare(canonical_root, sensitivity) == 0) {
+  if (target.compare(canonical_root, sensitivity) == 0) {
     return true;
   }
   QString prefix = canonical_root;
   if (!prefix.endsWith(QLatin1Char('/'))) {
     prefix.append(QLatin1Char('/'));
   }
-  return canonical_path.startsWith(prefix, sensitivity);
+  return target.startsWith(prefix, sensitivity);
 }
 
 } // namespace
@@ -121,11 +322,69 @@ UploadPlan planUploadFiles(const QStringList &paths, const QString &roots,
           QStringLiteral("%1 needs an absolute path: %2").arg(tool, path);
       return plan;
     }
-    const QString canonical = info.canonicalFilePath();
-    if (canonical.isEmpty() || !info.exists() || !info.isFile()) {
+    if (!info.exists() || !info.isFile()) {
       plan.error = QStringLiteral("No such file: %1").arg(path);
       return plan;
     }
+
+    QString canonical;
+    qint64 size = 0;
+    std::shared_ptr<UploadHandle> handle;
+#ifdef Q_OS_WIN
+    const std::wstring wide = QDir::toNativeSeparators(path).toStdWString();
+    HANDLE raw_handle =
+        CreateFileW(wide.c_str(), GENERIC_READ,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (raw_handle == INVALID_HANDLE_VALUE) {
+      plan.error = QStringLiteral("Cannot read %1: error %2")
+                       .arg(path)
+                       .arg(GetLastError());
+      return plan;
+    }
+    handle = std::make_shared<UploadHandle>(raw_handle);
+    BY_HANDLE_FILE_INFORMATION file_info{};
+    LARGE_INTEGER file_size{};
+    if (GetFileType(raw_handle) != FILE_TYPE_DISK ||
+        GetFileInformationByHandle(raw_handle, &file_info) == FALSE ||
+        (file_info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 ||
+        GetFileSizeEx(raw_handle, &file_size) == FALSE ||
+        file_size.QuadPart < 0) {
+      plan.error = QStringLiteral("No such file: %1").arg(path);
+      return plan;
+    }
+    canonical = physicalPathOfHandle(raw_handle);
+    if (canonical.isEmpty()) {
+      plan.error = QStringLiteral("No such file: %1").arg(path);
+      return plan;
+    }
+    size = static_cast<qint64>(file_size.QuadPart);
+#else
+    const QByteArray encoded = QFile::encodeName(path);
+    // NOLINTBEGIN(cppcoreguidelines-pro-type-vararg) -- POSIX open is variadic.
+    int fd = ::open(encoded.constData(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    while (fd < 0 && errno == EINTR) {
+      fd = ::open(encoded.constData(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    }
+    // NOLINTEND(cppcoreguidelines-pro-type-vararg)
+    if (fd < 0) {
+      plan.error = QStringLiteral("Cannot read %1: %2")
+                       .arg(path, QString::fromLocal8Bit(std::strerror(errno)));
+      return plan;
+    }
+    handle = std::make_shared<UploadHandle>(fd);
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) {
+      plan.error = QStringLiteral("No such file: %1").arg(path);
+      return plan;
+    }
+    canonical = canonicalPathOfDescriptor(fd, path, st);
+    if (canonical.isEmpty()) {
+      plan.error = QStringLiteral("No such file: %1").arg(path);
+      return plan;
+    }
+    size = static_cast<qint64>(st.st_size);
+#endif
     if (!uploadPathAllowed(canonical, roots)) {
       plan.error =
           QStringLiteral(
@@ -133,13 +392,6 @@ UploadPlan planUploadFiles(const QStringList &paths, const QString &roots,
               .arg(canonical);
       return plan;
     }
-    QFile file(canonical);
-    if (!file.open(QIODevice::ReadOnly)) {
-      plan.error = QStringLiteral("Cannot read %1: %2")
-                       .arg(canonical, file.errorString());
-      return plan;
-    }
-    const qint64 size = file.size();
     if (size > max_bytes) {
       plan.error =
           QStringLiteral("%1 is %2 bytes; %3 carries at most %4.%5")
@@ -154,36 +406,59 @@ UploadPlan planUploadFiles(const QStringList &paths, const QString &roots,
     plan.files.append({.path = canonical,
                        .name = info.fileName(),
                        .mime = uploadMimeForName(info.fileName()),
-                       .size = size});
+                       .size = size,
+                       .handle = std::move(handle)});
   }
   plan.ok = true;
   return plan;
 }
 
 UploadPieceReader::UploadPieceReader(const UploadSource &source)
-    : file_(source.path), name_(source.name), size_(source.size),
+    : handle_(source.handle), file_(source.path), name_(source.name),
+      size_(source.size),
       total_(static_cast<int>(std::max<qint64>(
           1, (source.size + kUploadPieceBytes - 1) / kUploadPieceBytes))) {}
 
 bool UploadPieceReader::next(QString *base64, QString *error) {
-  if (sent_ >= total_) {
-    *error = QStringLiteral("%1 has no more pieces.").arg(name_);
+  if (base64 == nullptr) {
+    setError(error, QStringLiteral("Upload output buffer is null."));
     return false;
   }
-  if (!file_.isOpen() && !file_.open(QIODevice::ReadOnly)) {
-    *error =
-        QStringLiteral("Cannot read %1: %2").arg(name_, file_.errorString());
+  if (sent_ >= total_) {
+    setError(error, QStringLiteral("%1 has no more pieces.").arg(name_));
     return false;
   }
   const qint64 want = std::min(kUploadPieceBytes, size_ - read_);
-  const QByteArray piece = file_.read(want);
-  // The last piece must end the file exactly: a short read, or bytes past the
-  // size that was checked, mean this is no longer the file that was checked.
   const bool last = sent_ + 1 == total_;
-  if (piece.size() != want || (last && !file_.atEnd())) {
-    *error = QStringLiteral("%1 changed while it was being sent; nothing was "
+  // On the last piece, ask for one extra byte: getting it means the file grew
+  // past the size that was checked, and getting fewer than `want` means it
+  // shrank. Either way this is no longer the file that was checked.
+  const qint64 probe = last ? want + 1 : want;
+  QByteArray piece;
+  if (handle_) {
+    if (!handle_->readAt(read_, probe, &piece, name_, error)) {
+      return false;
+    }
+  } else {
+    if (!file_.isOpen() && !file_.open(QIODevice::ReadOnly)) {
+      setError(
+          error,
+          QStringLiteral("Cannot read %1: %2").arg(name_, file_.errorString()));
+      return false;
+    }
+    if (!file_.seek(read_)) {
+      setError(
+          error,
+          QStringLiteral("Cannot read %1: %2").arg(name_, file_.errorString()));
+      return false;
+    }
+    piece = file_.read(probe);
+  }
+  if (piece.size() != want) {
+    setError(error,
+             QStringLiteral("%1 changed while it was being sent; nothing was "
                             "assigned.")
-                 .arg(name_);
+                 .arg(name_));
     return false;
   }
   read_ += piece.size();
@@ -203,34 +478,20 @@ UploadBatch readUploadFiles(const QStringList &paths, const QString &roots,
     return batch;
   }
   for (const UploadSource &source : plan.files) {
-    QFile file(source.path);
-    if (!file.open(QIODevice::ReadOnly)) {
-      batch.error = QStringLiteral("Cannot read %1: %2")
-                        .arg(source.path, file.errorString());
-      return batch;
-    }
-    const QByteArray contents = file.readAll();
-    if (contents.size() != source.size) {
-      batch.error =
-          QStringLiteral("Could not read all of %1.").arg(source.path);
-      return batch;
-    }
-    const QByteArray encoded = contents.toBase64();
+    UploadPieceReader reader(source);
     UploadFile upload;
     upload.name = source.name;
     upload.mime = source.mime;
     upload.size = source.size;
-    // An empty file still needs one (empty) piece: the extension counts the
-    // pieces it was promised, and zero of them would never assemble.
-    for (qsizetype offset = 0; offset < encoded.size();
-         offset += kUploadChunkBase64Chars) {
-      upload.chunks.append(
-          QString::fromLatin1(encoded.mid(offset, kUploadChunkBase64Chars)));
+    upload.chunks.reserve(reader.total());
+    for (int i = 0; i < reader.total(); ++i) {
+      QString chunk;
+      if (!reader.next(&chunk, &batch.error)) {
+        return batch;
+      }
+      upload.chunks.append(std::move(chunk));
     }
-    if (upload.chunks.isEmpty()) {
-      upload.chunks.append(QString());
-    }
-    batch.files.append(upload);
+    batch.files.append(std::move(upload));
   }
   batch.ok = true;
   return batch;

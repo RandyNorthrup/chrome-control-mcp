@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 import { execFile } from "node:child_process";
-import * as fs from "node:fs";
+import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { promisify } from "node:util";
 import * as vscode from "vscode";
@@ -16,10 +16,35 @@ const SERVER_LABEL = "Chrome Control MCP";
 interface InstallReport {
   ok: boolean;
   error?: string;
+  note?: string;
   version?: string;
   command?: string;
   extension_path?: string;
   native_host?: string;
+}
+
+function parseInstallReport(raw: unknown): InstallReport | null {
+  if (typeof raw !== "string") {
+    return null;
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return null;
+  }
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    if (
+      typeof parsed === "object" &&
+      parsed !== null &&
+      "ok" in parsed &&
+      typeof (parsed as { ok: unknown }).ok === "boolean"
+    ) {
+      return parsed as InstallReport;
+    }
+  } catch {
+    // Non-JSON output falls back to the process error message.
+  }
+  return null;
 }
 
 /**
@@ -43,14 +68,23 @@ function bundledExecutable(context: vscode.ExtensionContext): string {
  * through it on Linux and macOS. Setting it is cheap and idempotent; failing to
  * set it is not fatal on its own, because the file may already be executable.
  */
-function ensureExecutable(file: string): void {
+async function ensureExecutable(file: string): Promise<void> {
   if (process.platform === "win32") {
     return;
   }
   try {
-    fs.chmodSync(file, 0o755);
+    await fs.chmod(file, 0o755);
   } catch {
     // Reported later by the spawn itself, with a message that names the cause.
+  }
+}
+
+async function fileExists(file: string): Promise<boolean> {
+  try {
+    await fs.access(file);
+    return true;
+  } catch {
+    return false;
   }
 }
 
@@ -70,56 +104,118 @@ function ensureExecutable(file: string): void {
 async function ensureInstalled(
   executable: string,
   log: vscode.LogOutputChannel,
+  signal?: AbortSignal,
 ): Promise<InstallReport> {
-  ensureExecutable(executable);
+  if (!(await fileExists(executable))) {
+    const reason =
+      `No server binary is bundled for ${process.platform}. Install the ` +
+      `Chrome Control MCP extension from the marketplace, which serves a ` +
+      `build for your platform.`;
+    log.error(reason);
+    return { ok: false, error: reason };
+  }
+
+  await ensureExecutable(executable);
   try {
     const { stdout } = await execFileAsync(executable, ["--install"], {
       timeout: 120000,
       windowsHide: true,
+      ...(signal ? { signal } : {}),
     });
-    const report = JSON.parse(stdout.trim()) as InstallReport;
+    const report = parseInstallReport(stdout);
+    if (!report) {
+      const reason = `Unexpected output from ${executable} --install`;
+      log.error(reason);
+      return { ok: false, error: reason };
+    }
     if (report.ok) {
       log.info(
         `Chrome Control MCP ${report.version} ready at ${report.command}`,
       );
+      if (report.note) {
+        log.info(report.note);
+      }
     } else {
       log.error(`Install failed: ${report.error ?? "no reason given"}`);
     }
     return report;
   } catch (error) {
+    // `chrome_control_mcp --install` prints its structured JSON report on stdout
+    // even when it exits non-zero; preserve `report.error` instead of losing it
+    // behind Node's generic "Command failed" message.
+    const report = parseInstallReport(
+      error && typeof error === "object" && "stdout" in error
+        ? (error as { stdout?: unknown }).stdout
+        : undefined,
+    );
+    if (report) {
+      log.error(`Install failed: ${report.error ?? "no reason given"}`);
+      return report;
+    }
     const reason = error instanceof Error ? error.message : String(error);
     log.error(`Could not run ${executable}: ${reason}`);
     return { ok: false, error: reason };
   }
 }
 
-export async function activate(
-  context: vscode.ExtensionContext,
-): Promise<void> {
+export function activate(context: vscode.ExtensionContext): void {
   const log = vscode.window.createOutputChannel("Chrome Control MCP", {
     log: true,
   });
   context.subscriptions.push(log);
 
-  const executable = bundledExecutable(context);
-  if (!fs.existsSync(executable)) {
-    log.error(
-      `No server binary is bundled for ${process.platform}. Install the ` +
-        `Chrome Control MCP extension from the marketplace, which serves a ` +
-        `build for your platform.`,
-    );
-    return;
-  }
+  const abortController = new AbortController();
+  context.subscriptions.push({
+    dispose: () => {
+      abortController.abort();
+    },
+  });
 
-  let installed = await ensureInstalled(executable, log);
+  const executable = bundledExecutable(context);
   const didChange = new vscode.EventEmitter<void>();
   context.subscriptions.push(didChange);
+
+  let installed: InstallReport | null = null;
+  let inFlight: Promise<InstallReport> | null = null;
+
+  const runInstall = (force: boolean): Promise<InstallReport> => {
+    if (!force && inFlight) {
+      return inFlight;
+    }
+    const start = async (): Promise<InstallReport> => {
+      if (inFlight) {
+        await inFlight;
+      }
+      const report = await ensureInstalled(
+        executable,
+        log,
+        abortController.signal,
+      );
+      installed = report;
+      if (!abortController.signal.aborted) {
+        didChange.fire();
+      }
+      return report;
+    };
+    const promise = start().finally(() => {
+      if (inFlight === promise) {
+        inFlight = null;
+      }
+    });
+    inFlight = promise;
+    return promise;
+  };
+
+  // Start installation in the background so editor startup is never blocked,
+  // while both the MCP provider and commands wait on the same in-flight result.
+  void runInstall(false);
 
   context.subscriptions.push(
     vscode.lm.registerMcpServerDefinitionProvider(PROVIDER_ID, {
       onDidChangeMcpServerDefinitions: didChange.event,
-      provideMcpServerDefinitions: () => {
-        if (!installed.ok || !installed.command) {
+      provideMcpServerDefinitions: async () => {
+        const current = installed ?? (await runInstall(false));
+        if (!current.ok || !current.command) {
           return [];
         }
         // The command is the stable link, never a version directory, so this
@@ -129,10 +225,10 @@ export async function activate(
         return [
           new vscode.McpStdioServerDefinition(
             SERVER_LABEL,
-            installed.command,
+            current.command,
             [],
             {},
-            installed.version,
+            current.version,
           ),
         ];
       },
@@ -142,15 +238,14 @@ export async function activate(
 
   context.subscriptions.push(
     vscode.commands.registerCommand("chromeControlMcp.repair", async () => {
-      installed = await ensureInstalled(executable, log);
-      didChange.fire();
-      if (installed.ok) {
+      const report = await runInstall(true);
+      if (report.ok) {
         void vscode.window.showInformationMessage(
-          `Chrome Control MCP ${installed.version} is installed at ${installed.command}.`,
+          `Chrome Control MCP ${report.version} is installed at ${report.command}.`,
         );
       } else {
         void vscode.window.showErrorMessage(
-          `Chrome Control MCP could not be installed: ${installed.error ?? "no reason given"}`,
+          `Chrome Control MCP could not be installed: ${report.error ?? "no reason given"}`,
         );
       }
     }),
@@ -160,9 +255,17 @@ export async function activate(
     vscode.commands.registerCommand(
       "chromeControlMcp.openExtensionFolder",
       async () => {
-        if (!installed.ok || !installed.extension_path) {
+        const current = installed ?? (await runInstall(false));
+        if (!current.ok || !current.extension_path) {
           void vscode.window.showErrorMessage(
             "Chrome Control MCP is not installed yet. Run “Chrome Control MCP: Repair install” first.",
+          );
+          return;
+        }
+        const manifestPath = path.join(current.extension_path, "manifest.json");
+        if (!(await fileExists(manifestPath))) {
+          void vscode.window.showErrorMessage(
+            `Extension folder is missing at ${current.extension_path}. Run “Chrome Control MCP: Repair install” first.`,
           );
           return;
         }
@@ -170,14 +273,26 @@ export async function activate(
         // branded Chrome 137 and later ignore --load-extension, and policy
         // installation needs a Web Store listing. Opening the folder and saying
         // the three clicks is the whole of what can be done from here.
-        await vscode.env.clipboard.writeText(installed.extension_path);
+        try {
+          await vscode.env.clipboard.writeText(current.extension_path);
+        } catch (error) {
+          log.warn(
+            `Could not copy extension path to clipboard: ${error instanceof Error ? error.message : String(error)}`,
+          );
+        }
         void vscode.window.showInformationMessage(
-          `Folder path copied. In Chrome open chrome://extensions, turn on Developer mode, choose Load unpacked, and pick ${installed.extension_path}. This is a one-time step; updates reuse the same folder.`,
+          `Folder path copied. In Chrome open chrome://extensions, turn on Developer mode, choose Load unpacked, and pick ${current.extension_path}. This is a one-time step; updates reuse the same folder.`,
         );
-        await vscode.commands.executeCommand(
-          "revealFileInOS",
-          vscode.Uri.file(path.join(installed.extension_path, "manifest.json")),
-        );
+        try {
+          await vscode.commands.executeCommand(
+            "revealFileInOS",
+            vscode.Uri.file(manifestPath),
+          );
+        } catch (error) {
+          log.warn(
+            `Could not reveal extension folder in OS file manager: ${error instanceof Error ? error.message : String(error)}`,
+          );
+        }
       },
     ),
   );

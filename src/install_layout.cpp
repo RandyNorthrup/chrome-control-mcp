@@ -6,6 +6,7 @@
 #include "chrome_control_mcp/browser_extension_installer.h"
 
 #include <QDir>
+#include <QFile>
 #include <QFileInfo>
 #include <QStandardPaths>
 #include <QVersionNumber>
@@ -21,6 +22,10 @@
 // FSCTL_SET_REPARSE_POINT, which windows.h alone does not declare.
 #include <winioctl.h>
 
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <limits>
 #include <vector>
 #else
 #include <cerrno>
@@ -37,6 +42,7 @@
 #endif
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <thread>
 #include <utility>
@@ -76,6 +82,34 @@ QString parentPath(const QString &path) {
     return {};
   }
   return QDir::cleanPath(parent);
+}
+
+bool isWindowsReservedDeviceName(const QString &name) {
+  const qsizetype dot = name.indexOf(QLatin1Char('.'));
+  const QString stem = (dot >= 0 ? name.left(dot) : name).toUpper();
+  static constexpr std::array<const char *, 22> kReserved = {
+      "CON",  "PRN",  "AUX",  "NUL",  "COM1", "COM2", "COM3", "COM4",
+      "COM5", "COM6", "COM7", "COM8", "COM9", "LPT1", "LPT2", "LPT3",
+      "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"};
+  return std::any_of(
+      kReserved.begin(), kReserved.end(),
+      [&stem](const char *device) { return stem == QLatin1String(device); });
+}
+
+struct ParsedVersion {
+  QVersionNumber number;
+  QString suffix;
+  QString raw;
+};
+
+ParsedVersion parseVersionKey(const QString &raw) {
+  qsizetype suffix_index = 0;
+  QVersionNumber number = QVersionNumber::fromString(raw, &suffix_index);
+  return ParsedVersion{
+      .number = std::move(number),
+      .suffix = raw.mid(suffix_index),
+      .raw = raw,
+  };
 }
 
 } // namespace
@@ -120,6 +154,9 @@ QString defaultInstallRoot() {
   if (base.isEmpty()) {
     base = QDir::homePath();
   }
+  if (base.isEmpty()) {
+    return {};
+  }
 #ifdef Q_OS_WIN
   // %LOCALAPPDATA%\Programs is where per-user, non-elevated applications
   // install on Windows; following it keeps the install out of the roaming
@@ -139,12 +176,16 @@ bool isSafeVersionName(const QString &name) {
   if (name.isEmpty() || name.size() > 64) {
     return false;
   }
-  // A leading dot is reserved. It rules out "." and ".." -- which are made of
-  // otherwise allowed characters but name the versions directory and its parent
-  // -- and it is what keeps this function from mistaking the updater's own
-  // scratch directories (".staging-1.3.2", ".removing-1.0.0") for installed
-  // versions while an update is in flight or a prune is retrying.
-  if (name.startsWith(QLatin1Char('.'))) {
+  // A leading dot is reserved (rules out ".", ".." and updater scratch dirs),
+  // a trailing dot aliases another name on Windows, ".." can never appear
+  // inside a version label, and Windows reserved device names (CON, NUL, ...)
+  // cannot safely name directories.
+  if (name.startsWith(QLatin1Char('.')) || name.endsWith(QLatin1Char('.')) ||
+      name.contains(QLatin1String("..")) || isWindowsReservedDeviceName(name)) {
+    return false;
+  }
+  const QChar first = name.at(0);
+  if (first.unicode() > 0x7F || !first.isLetterOrNumber()) {
     return false;
   }
   return std::all_of(name.cbegin(), name.cend(), [](const QChar character) {
@@ -169,17 +210,22 @@ QString installRootForExecutable(const QString &executable_path) {
   }
   if (sameDirectoryName(QFileInfo(directory).fileName(),
                         kInstallCurrentDirectoryName)) {
-    return parentPath(directory);
+    const QString root = parentPath(directory);
+    return parentPath(root).isEmpty() ? QString{} : root;
   }
   // A launch through `current/` can be reported by the operating system as the
   // versioned directory the link resolved to, so that shape names the same
   // install and must be recognized too.
+  if (!isSafeVersionName(QFileInfo(directory).fileName())) {
+    return {};
+  }
   const QString parent = parentPath(directory);
   if (parent.isEmpty() || !sameDirectoryName(QFileInfo(parent).fileName(),
                                              kInstallVersionsDirectoryName)) {
     return {};
   }
-  return parentPath(parent);
+  const QString root = parentPath(parent);
+  return parentPath(root).isEmpty() ? QString{} : root;
 }
 
 QString stableExecutablePath(const QString &executable_path) {
@@ -226,26 +272,35 @@ QStringList installedVersions(const InstallLayout &layout) {
   if (!directory.exists()) {
     return {};
   }
-  QStringList names =
-      directory.entryList(QDir::Dirs | QDir::NoDotAndDotDot, QDir::NoSort);
-  names.erase(std::remove_if(
-                  names.begin(), names.end(),
-                  [](const QString &name) { return !isSafeVersionName(name); }),
-              names.end());
+  const QStringList raw_names = directory.entryList(
+      QDir::Dirs | QDir::NoDotAndDotDot | QDir::NoSymLinks, QDir::NoSort);
+  QList<ParsedVersion> parsed;
+  parsed.reserve(raw_names.size());
+  for (const QString &name : raw_names) {
+    if (isSafeVersionName(name)) {
+      parsed.append(parseVersionKey(name));
+    }
+  }
   // Version order, not lexical order: sorting "1.10.0" as text puts it below
-  // "1.9.0", which would make the newest install look like the oldest and let
-  // pruning delete it.
-  std::sort(names.begin(), names.end(),
-            [](const QString &left, const QString &right) {
-              const QVersionNumber left_version =
-                  QVersionNumber::fromString(left);
-              const QVersionNumber right_version =
-                  QVersionNumber::fromString(right);
-              if (left_version != right_version) {
-                return right_version < left_version;
+  // "1.9.0", and a final release ("1.16.0") ranks newer than its prerelease
+  // ("1.16.0-rc.1").
+  std::sort(parsed.begin(), parsed.end(),
+            [](const ParsedVersion &left, const ParsedVersion &right) {
+              if (left.number != right.number) {
+                return right.number < left.number;
               }
-              return left > right;
+              const bool left_final = left.suffix.isEmpty();
+              const bool right_final = right.suffix.isEmpty();
+              if (left_final != right_final) {
+                return left_final;
+              }
+              return left.raw > right.raw;
             });
+  QStringList names;
+  names.reserve(parsed.size());
+  for (ParsedVersion &entry : parsed) {
+    names.append(std::move(entry.raw));
+  }
   return names;
 }
 
@@ -270,9 +325,13 @@ QString currentVersion(const InstallLayout &layout) {
   if (target.isEmpty()) {
     return {};
   }
+  if (parentPath(target).compare(layout.versions, pathCaseSensitivity()) != 0) {
+    return {};
+  }
   const QString name = QFileInfo(target).fileName();
   return isSafeVersionName(name) ? name : QString{};
 }
+
 namespace {
 
 #ifdef Q_OS_WIN
@@ -299,6 +358,12 @@ constexpr DWORD kReparseHeaderBytes = 8;
 // The four WORD offsets and lengths that precede PathBuffer and are counted by
 // ReparseDataLength.
 constexpr WORD kMountPointFixedBytes = 8;
+// NTFS caps reparse data buffers at 16 KiB (MAXIMUM_REPARSE_DATA_BUFFER_SIZE).
+constexpr size_t kMaxReparseBufferBytes = 16384;
+
+static_assert(offsetof(MountPointReparseBuffer, PathBuffer) ==
+                  kReparseHeaderBytes + kMountPointFixedBytes,
+              "MountPointReparseBuffer header layout mismatch");
 
 QString lastWindowsError(const QString &action) {
   const DWORD code = GetLastError();
@@ -310,11 +375,43 @@ QString lastWindowsError(const QString &action) {
 bool writeJunction(const QString &link, const QString &target, QString *error) {
   const std::wstring link_native =
       QDir::toNativeSeparators(link).toStdWString();
-  const std::wstring target_native =
-      QDir::toNativeSeparators(target).toStdWString();
+  std::wstring target_native = QDir::toNativeSeparators(target).toStdWString();
+  if (target_native.starts_with(L"\\\\?\\")) {
+    target_native.erase(0, 4);
+  }
+  if (target_native.starts_with(L"\\\\")) {
+    if (error != nullptr) {
+      *error = QStringLiteral("Refusing to point the current link at a UNC "
+                              "path: %1")
+                   .arg(QDir::toNativeSeparators(target));
+    }
+    return false;
+  }
   // A junction stores an NT object path as its substitute name; the print name
   // is the ordinary path tools show the user.
   const std::wstring substitute = L"\\??\\" + target_native;
+
+  const size_t path_characters =
+      substitute.size() + 1 + target_native.size() + 1;
+  if (path_characters >
+      (kMaxReparseBufferBytes - kReparseHeaderBytes - kMountPointFixedBytes) /
+          sizeof(wchar_t)) {
+    if (error != nullptr) {
+      *error = QStringLiteral("Target path is too long for an NTFS junction");
+    }
+    return false;
+  }
+  const size_t path_bytes = path_characters * sizeof(wchar_t);
+  const size_t data_length_size = kMountPointFixedBytes + path_bytes;
+  if (data_length_size > std::numeric_limits<WORD>::max() ||
+      kReparseHeaderBytes + data_length_size > kMaxReparseBufferBytes) {
+    if (error != nullptr) {
+      *error = QStringLiteral("Target path exceeds reparse buffer limit");
+    }
+    return false;
+  }
+  const auto data_length = static_cast<WORD>(data_length_size);
+  const DWORD total_bytes = kReparseHeaderBytes + data_length;
 
   if (CreateDirectoryW(link_native.c_str(), nullptr) == 0) {
     if (error != nullptr) {
@@ -323,30 +420,27 @@ bool writeJunction(const QString &link, const QString &target, QString *error) {
     return false;
   }
 
-  const size_t path_characters =
-      substitute.size() + 1 + target_native.size() + 1;
-  const size_t path_bytes = path_characters * sizeof(wchar_t);
-  const WORD data_length =
-      static_cast<WORD>(kMountPointFixedBytes + path_bytes);
-  const DWORD total_bytes = kReparseHeaderBytes + data_length;
-
-  std::vector<char> storage(total_bytes, '\0');
-  auto *reparse = reinterpret_cast<MountPointReparseBuffer *>(storage.data());
-  reparse->ReparseTag = IO_REPARSE_TAG_MOUNT_POINT;
-  reparse->ReparseDataLength = data_length;
-  reparse->Reserved = 0;
-  reparse->SubstituteNameOffset = 0;
-  reparse->SubstituteNameLength =
+  std::vector<std::byte> storage(total_bytes, std::byte{0});
+  MountPointReparseBuffer header{};
+  header.ReparseTag = IO_REPARSE_TAG_MOUNT_POINT;
+  header.ReparseDataLength = data_length;
+  header.Reserved = 0;
+  header.SubstituteNameOffset = 0;
+  header.SubstituteNameLength =
       static_cast<WORD>(substitute.size() * sizeof(wchar_t));
-  reparse->PrintNameOffset =
+  header.PrintNameOffset =
       static_cast<WORD>((substitute.size() + 1) * sizeof(wchar_t));
-  reparse->PrintNameLength =
+  header.PrintNameLength =
       static_cast<WORD>(target_native.size() * sizeof(wchar_t));
-  std::copy(substitute.begin(), substitute.end(), reparse->PathBuffer);
-  std::copy(target_native.begin(), target_native.end(),
-            reparse->PathBuffer + substitute.size() + 1);
+  std::memcpy(storage.data(), &header,
+              offsetof(MountPointReparseBuffer, PathBuffer));
+  std::memcpy(storage.data() + offsetof(MountPointReparseBuffer, PathBuffer),
+              substitute.data(), substitute.size() * sizeof(wchar_t));
+  std::memcpy(storage.data() + offsetof(MountPointReparseBuffer, PathBuffer) +
+                  (substitute.size() + 1) * sizeof(wchar_t),
+              target_native.data(), target_native.size() * sizeof(wchar_t));
 
-  const HANDLE handle = CreateFileW(
+  HANDLE handle = CreateFileW(
       link_native.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
       FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
   if (handle == INVALID_HANDLE_VALUE) {
@@ -372,6 +466,17 @@ bool writeJunction(const QString &link, const QString &target, QString *error) {
   return true;
 }
 
+bool removeReparseOrFileLink(const std::wstring &native) {
+  const DWORD attrs = GetFileAttributesW(native.c_str());
+  if (attrs == INVALID_FILE_ATTRIBUTES) {
+    return true;
+  }
+  if ((attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+    return RemoveDirectoryW(native.c_str()) != 0;
+  }
+  return DeleteFileW(native.c_str()) != 0;
+}
+
 #endif // Q_OS_WIN
 
 #ifndef Q_OS_WIN
@@ -381,6 +486,15 @@ bool writeJunction(const QString &link, const QString &target, QString *error) {
 // for exactly this.
 QString describeErrno(int value) {
   return QString::fromStdString(std::generic_category().message(value));
+}
+
+void tightenDirectoryPermissions(const QString &path) {
+  const QByteArray encoded = QFile::encodeName(path);
+  struct stat st{};
+  if (::lstat(encoded.constData(), &st) == 0 && S_ISDIR(st.st_mode) &&
+      st.st_uid == ::geteuid()) {
+    (void)::chmod(encoded.constData(), S_IRWXU);
+  }
 }
 #endif
 
@@ -424,6 +538,13 @@ QString notLockedError(const char *what) {
              "%1 requires the install lock for this root; refusing to run "
              "without it")
       .arg(QLatin1String(what));
+}
+
+bool isScratchDirectoryName(const QString &name) {
+  return name.startsWith(QLatin1String(".removing-")) ||
+         name.startsWith(QLatin1String(".discard-")) ||
+         name.startsWith(QLatin1String(".staging-")) ||
+         name.startsWith(QLatin1String(".adopting-"));
 }
 
 } // namespace
@@ -505,6 +626,7 @@ InstallLock InstallLock::acquire(const InstallLayout &layout, int wait_ms,
     }
     return lock;
   }
+  const bool root_existed = QFileInfo::exists(layout.root);
   if (!QDir().mkpath(layout.root)) {
     if (error != nullptr) {
       *error = QStringLiteral("Could not create the install root at %1")
@@ -512,6 +634,13 @@ InstallLock InstallLock::acquire(const InstallLayout &layout, int wait_ms,
     }
     return lock;
   }
+#ifndef Q_OS_WIN
+  if (!root_existed) {
+    tightenDirectoryPermissions(layout.root);
+  }
+#else
+  Q_UNUSED(root_existed);
+#endif
   const QString path = installLockPath(layout);
   const auto deadline = std::chrono::steady_clock::now() +
                         std::chrono::milliseconds(std::max(0, wait_ms));
@@ -520,11 +649,25 @@ InstallLock InstallLock::acquire(const InstallLayout &layout, int wait_ms,
   while (true) {
     // Share nothing: the open handle IS the lock, so a second opener -- in
     // this process or any other -- is refused until it is closed, and the
-    // operating system closes it if the holder dies.
-    const HANDLE handle =
-        CreateFileW(native.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
-                    OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    // operating system closes it if the holder dies. Refuse reparse points so
+    // a planted symlink cannot redirect the lock file.
+    HANDLE handle = CreateFileW(
+        native.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
     if (handle != INVALID_HANDLE_VALUE) {
+      BY_HANDLE_FILE_INFORMATION info{};
+      constexpr DWORD kDisallowedLockAttributes =
+          static_cast<DWORD>(FILE_ATTRIBUTE_REPARSE_POINT) |
+          static_cast<DWORD>(FILE_ATTRIBUTE_DIRECTORY);
+      if (GetFileInformationByHandle(handle, &info) == 0 ||
+          (info.dwFileAttributes & kDisallowedLockAttributes) != 0) {
+        CloseHandle(handle);
+        if (error != nullptr) {
+          *error = QStringLiteral("Refusing a non-regular install lock at %1")
+                       .arg(QDir::toNativeSeparators(path));
+        }
+        return lock;
+      }
       lock.root_ = layout.root;
       lock.handle_ = handle;
       return lock;
@@ -537,25 +680,39 @@ InstallLock InstallLock::acquire(const InstallLayout &layout, int wait_ms,
       }
       return lock;
     }
-    if (std::chrono::steady_clock::now() >= deadline) {
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= deadline) {
       break;
     }
-    Sleep(kInstallLockRetryMs);
+    const auto remaining =
+        std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now);
+    std::this_thread::sleep_for(
+        std::min(remaining, std::chrono::milliseconds(kInstallLockRetryMs)));
   }
 #else
-  const QByteArray native = path.toLocal8Bit();
+  const QByteArray native = QFile::encodeName(path);
   // POSIX open is variadic, and the mode argument is required whenever O_CREAT
   // is set. There is no non-variadic spelling of it: creat() fixes the flags to
   // O_WRONLY|O_TRUNC, which would truncate a lock file another process holds.
+  // O_NOFOLLOW ensures a planted symlink at .install.lock is never followed.
   // NOLINTBEGIN(cppcoreguidelines-pro-type-vararg)
-  const int descriptor =
-      ::open(native.constData(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+  const int descriptor = ::open(
+      native.constData(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
   // NOLINTEND(cppcoreguidelines-pro-type-vararg)
   if (descriptor < 0) {
     const int failure = errno;
     if (error != nullptr) {
       *error = QStringLiteral("Could not open the install lock at %1: %2")
                    .arg(QDir::toNativeSeparators(path), describeErrno(failure));
+    }
+    return lock;
+  }
+  struct stat st{};
+  if (::fstat(descriptor, &st) != 0 || !S_ISREG(st.st_mode)) {
+    ::close(descriptor);
+    if (error != nullptr) {
+      *error = QStringLiteral("Refusing a non-regular install lock at %1")
+                   .arg(QDir::toNativeSeparators(path));
     }
     return lock;
   }
@@ -569,7 +726,10 @@ InstallLock InstallLock::acquire(const InstallLayout &layout, int wait_ms,
       return lock;
     }
     const int failure = errno;
-    if (failure != EWOULDBLOCK && failure != EINTR) {
+    if (failure == EINTR) {
+      continue;
+    }
+    if (failure != EWOULDBLOCK) {
       ::close(descriptor);
       if (error != nullptr) {
         *error =
@@ -578,11 +738,15 @@ InstallLock InstallLock::acquire(const InstallLayout &layout, int wait_ms,
       }
       return lock;
     }
-    if (std::chrono::steady_clock::now() >= deadline) {
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= deadline) {
       ::close(descriptor);
       break;
     }
-    std::this_thread::sleep_for(std::chrono::milliseconds(kInstallLockRetryMs));
+    const auto remaining =
+        std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now);
+    std::this_thread::sleep_for(
+        std::min(remaining, std::chrono::milliseconds(kInstallLockRetryMs)));
   }
 #endif
   if (error != nullptr) {
@@ -617,7 +781,12 @@ bool pointCurrentAtVersion(const InstallLock &lock, const InstallLayout &layout,
     }
     return false;
   }
-  if (!QFileInfo(target).isDir()) {
+  const QFileInfo target_info(target);
+  bool target_is_link = target_info.isSymLink();
+#ifdef Q_OS_WIN
+  target_is_link = target_is_link || target_info.isJunction();
+#endif
+  if (!target_info.isDir() || target_is_link) {
     if (error != nullptr) {
       *error = QStringLiteral("Version %1 is not installed at %2")
                    .arg(version, QDir::toNativeSeparators(target));
@@ -636,22 +805,16 @@ bool pointCurrentAtVersion(const InstallLock &lock, const InstallLayout &layout,
   }
 
 #ifdef Q_OS_WIN
-  // Build the new junction beside the old one and move it into place, rather
-  // than removing the old one and hoping the new one can be created. Windows
-  // cannot replace a directory entry in a single operation, so something has to
-  // give; what must not give is the link itself. Creating first means a failure
-  // to create leaves the previous version still reachable, where deleting first
-  // would leave the install with no `current` at all -- and everything outside
-  // this program reaches it through that name, so losing it takes the MCP
-  // command, the extension folder, and the native-messaging registration with
-  // it at once.
-  //
-  // The gap is now one MoveFileW between removing the old entry and renaming
-  // the new one in, and a failure there leaves the staged junction on disk,
-  // named in the error, already pointing at the right version.
+  // Build the new junction beside the old one, park the previous link instead
+  // of deleting it upfront, move the staged junction into place, and roll back
+  // the parked link if the move fails. That keeps `current` reachable even if
+  // MoveFileW fails transiently (e.g. due to antivirus scanning).
   const QString staged = layout.current + QStringLiteral(".swap");
+  const QString parked = layout.current + QStringLiteral(".prev");
   const std::wstring staged_native =
       QDir::toNativeSeparators(staged).toStdWString();
+  const std::wstring parked_native =
+      QDir::toNativeSeparators(parked).toStdWString();
   const std::wstring link_native =
       QDir::toNativeSeparators(layout.current).toStdWString();
 
@@ -661,24 +824,35 @@ bool pointCurrentAtVersion(const InstallLock &lock, const InstallLayout &layout,
   }
 
   const QFileInfo existing(layout.current);
-  if (existing.isJunction() || existing.isSymLink() || existing.exists()) {
-    if (RemoveDirectoryW(link_native.c_str()) == 0) {
+  const bool had_existing =
+      existing.isJunction() || existing.isSymLink() || existing.exists();
+  if (had_existing) {
+    removeReparseOrFileLink(parked_native);
+    if (MoveFileW(link_native.c_str(), parked_native.c_str()) == 0) {
       if (error != nullptr) {
         *error = lastWindowsError(
-            QStringLiteral("Removing the previous current link"));
+            QStringLiteral("Parking the previous current link"));
       }
       RemoveDirectoryW(staged_native.c_str());
       return false;
     }
   }
   if (MoveFileW(staged_native.c_str(), link_native.c_str()) == 0) {
+    const QString move_error =
+        lastWindowsError(QStringLiteral("Moving the new current link into "
+                                        "place; it is staged at %1")
+                             .arg(QDir::toNativeSeparators(staged)));
+    if (had_existing) {
+      // Restore the previous link so the install remains usable.
+      (void)MoveFileW(parked_native.c_str(), link_native.c_str());
+    }
     if (error != nullptr) {
-      *error =
-          lastWindowsError(QStringLiteral("Moving the new current link into "
-                                          "place; it is staged at %1")
-                               .arg(QDir::toNativeSeparators(staged)));
+      *error = move_error;
     }
     return false;
+  }
+  if (had_existing) {
+    (void)removeReparseOrFileLink(parked_native);
   }
   return true;
 #else
@@ -686,9 +860,9 @@ bool pointCurrentAtVersion(const InstallLock &lock, const InstallLayout &layout,
   // and rename over the old, so a reader sees either the previous version or
   // the new one and never a missing link.
   const QString staged = layout.current + QStringLiteral(".swap");
-  const QByteArray staged_native = staged.toLocal8Bit();
-  const QByteArray target_native = target.toLocal8Bit();
-  const QByteArray current_native = layout.current.toLocal8Bit();
+  const QByteArray staged_native = QFile::encodeName(staged);
+  const QByteArray target_native = QFile::encodeName(target);
+  const QByteArray current_native = QFile::encodeName(layout.current);
   ::unlink(staged_native.constData());
   if (::symlink(target_native.constData(), staged_native.constData()) != 0) {
     const int failure = errno;
@@ -716,14 +890,34 @@ int pruneInstalledVersions(const InstallLock &lock, const InstallLayout &layout,
   if (layout.isEmpty() || !lock.guards(layout)) {
     return 0;
   }
+  QDir versions_directory(layout.versions);
+  // Sweep leftover dot-prefixed scratch directories from prior interrupted
+  // updates or prunes (while holding the install lock, no other update runs).
+  const QStringList hidden_entries = versions_directory.entryList(
+      QDir::Dirs | QDir::Hidden | QDir::NoDotAndDotDot | QDir::NoSymLinks,
+      QDir::NoSort);
+  for (const QString &entry : hidden_entries) {
+    if (isScratchDirectoryName(entry)) {
+      (void)QDir(versions_directory.filePath(entry)).removeRecursively();
+    }
+  }
+
+  const QString active_version = currentVersion(layout);
+  const auto matchesKept = [&](const QString &name) {
+    return (!keep_version.isEmpty() &&
+            name.compare(keep_version, pathCaseSensitivity()) == 0) ||
+           (!active_version.isEmpty() &&
+            name.compare(active_version, pathCaseSensitivity()) == 0);
+  };
   QStringList candidates = installedVersions(layout);
-  candidates.removeAll(keep_version);
+  candidates.erase(
+      std::remove_if(candidates.begin(), candidates.end(), matchesKept),
+      candidates.end());
   const qsizetype keep =
       std::max(qsizetype{0}, static_cast<qsizetype>(keep_recent));
   if (candidates.size() <= keep) {
     return 0;
   }
-  QDir versions_directory(layout.versions);
   int removed = 0;
   for (qsizetype i = keep; i < candidates.size(); ++i) {
     const QString &name = candidates.at(i);
@@ -733,7 +927,11 @@ int pruneInstalledVersions(const InstallLock &lock, const InstallLayout &layout,
     // rename always succeeds and unlinking an open file is safe anyway.
     // The parked name starts with a dot so a prune that cannot finish leaves
     // behind something installedVersions will not mistake for a version.
-    const QString parked = QStringLiteral(".removing-") + name;
+    QString parked = QStringLiteral(".removing-") + name;
+    if (QFileInfo::exists(versions_directory.filePath(parked))) {
+      parked += QStringLiteral("-%1").arg(static_cast<qint64>(
+          std::chrono::steady_clock::now().time_since_epoch().count()));
+    }
     if (!versions_directory.rename(name, parked)) {
       continue;
     }

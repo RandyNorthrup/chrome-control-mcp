@@ -20,6 +20,9 @@
 namespace chrome_control_mcp {
 
 QString processImage(pid_t pid) {
+  if (pid <= 0) {
+    return {};
+  }
 #ifdef Q_OS_LINUX
   return QFileInfo(QStringLiteral("/proc/%1/exe").arg(pid)).symLinkTarget();
 #elif defined(Q_OS_MACOS)
@@ -38,7 +41,8 @@ PeerIdentity peerIdentity(int socket_fd) {
   ucred credentials{};
   socklen_t size = sizeof(credentials);
   if (getsockopt(socket_fd, SOL_SOCKET, SO_PEERCRED, &credentials, &size) !=
-      0) {
+          0 ||
+      size != sizeof(credentials) || credentials.pid <= 0) {
     return {};
   }
   return {.pid = credentials.pid, .uid = credentials.uid};
@@ -50,7 +54,8 @@ PeerIdentity peerIdentity(int socket_fd) {
   }
   pid_t pid = -1;
   socklen_t size = sizeof(pid);
-  if (getsockopt(socket_fd, SOL_LOCAL, LOCAL_PEERPID, &pid, &size) != 0) {
+  if (getsockopt(socket_fd, SOL_LOCAL, LOCAL_PEERPID, &pid, &size) != 0 ||
+      size != sizeof(pid) || pid <= 0) {
     return {};
   }
   return {.pid = pid, .uid = uid};

@@ -234,9 +234,9 @@ async function devtoolsAnswers(devtools) {
     try {
       await Promise.race([
         probe(),
-        new Promise((_, reject) =>
-          setTimeout(() => reject(new Error("no answer in 5000 ms")), 5000),
-        ),
+        new Promise((_, reject) => {
+          setTimeout(() => reject(new Error("no answer in 5000 ms")), 5000);
+        }),
       ]);
       return `${label} answered DevTools in ${Date.now() - started} ms`;
     } catch (error) {

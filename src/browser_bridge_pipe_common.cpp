@@ -16,6 +16,7 @@
 #include "chrome_control_mcp/error_out.h"
 #include "chrome_control_mcp/native_ipc.h"
 
+#include <QDir>
 #include <QFile>
 #include <QFileInfo>
 #include <QRegularExpression>
@@ -73,6 +74,8 @@ BrowserBridgePipeServer::BrowserBridgePipeServer()
 
 BrowserBridgePipeServer::BrowserBridgePipeServer(Options options)
     : options_(std::move(options)) {
+  options_.io_timeout_ms = std::max(1, options_.io_timeout_ms);
+  options_.max_exchange_ms = std::max(1, options_.max_exchange_ms);
   rendezvous_path_ = options_.rendezvous_path.isEmpty()
                          ? browserBridgeRendezvousPath(&rendezvous_error_)
                          : options_.rendezvous_path;
@@ -92,9 +95,11 @@ QStringList peerRecords(const QString &own_path) {
 } // namespace
 
 int sweepStaleRendezvousRecords(const QString &own_path) {
+  const QString own_clean =
+      QDir::cleanPath(QFileInfo(own_path).absoluteFilePath());
   int removed = 0;
   for (const QString &record : peerRecords(own_path)) {
-    if (record.compare(own_path, kRendezvousPathCase) == 0) {
+    if (record.compare(own_clean, kRendezvousPathCase) == 0) {
       continue;
     }
     if (liveBridgeOwnerExists(record)) {
@@ -121,7 +126,7 @@ bool BrowserBridgePipeServer::ensurePublished(QString *error) {
   const bool present =
       readRendezvousRecord(rendezvous_path_, &current, nullptr);
   if (present && current.app_pid == self && current.pipe_name == pipe_name_ &&
-      current.token == token_) {
+      current.token == token_ && current.protocol == options_.protocol) {
     return true; // still ours, word for word
   }
   // Missing, ours but rewritten, or left by a server that has exited: publish
@@ -246,7 +251,7 @@ BrowserBridgePipeServer::sendCommandAwaitReply(quint64 connection_id,
             .reply = {},
             .error = QStringLiteral("Browser not connected.")};
   }
-  if (connection->has_request) {
+  if (connection->has_request || connection->in_flight) {
     return {.ok = false,
             .reply = {},
             .error =
@@ -259,6 +264,7 @@ BrowserBridgePipeServer::sendCommandAwaitReply(quint64 connection_id,
   connection->request_frame = frame;
   connection->request_frame.insert(QStringLiteral("progress"), true);
   connection->has_request = true;
+  connection->in_flight = true;
   connection->has_response = false;
   cv_.notify_all();
   // Wake on the reply, or on any sign the connection has ended: its thread
@@ -284,6 +290,7 @@ BrowserBridgePipeServer::sendCommandAwaitReply(quint64 connection_id,
                           "Browser connection closed before it replied.")};
   }
   connection->has_request = false;
+  connection->in_flight = false;
   connection->has_response = false;
   return result;
 }

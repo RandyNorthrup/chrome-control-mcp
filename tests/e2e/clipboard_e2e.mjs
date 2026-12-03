@@ -24,7 +24,9 @@ import { startFixtureServer } from "./fixture_server.mjs";
 import { McpClient, refFor } from "./mcp_client.mjs";
 
 const sleep = (milliseconds) =>
-  new Promise((resolve) => setTimeout(resolve, milliseconds));
+  new Promise((resolve) => {
+    setTimeout(resolve, milliseconds);
+  });
 
 // Select All is Command+A on macOS; Control+A there moves to the start of the paragraph, exactly
 // as it does for a person typing. The clipboard chords themselves are Control or Meta everywhere.

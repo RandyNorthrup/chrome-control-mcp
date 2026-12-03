@@ -237,6 +237,8 @@ public:
 
   BrowserBridgePipeServer(const BrowserBridgePipeServer &) = delete;
   BrowserBridgePipeServer &operator=(const BrowserBridgePipeServer &) = delete;
+  BrowserBridgePipeServer(BrowserBridgePipeServer &&) = delete;
+  BrowserBridgePipeServer &operator=(BrowserBridgePipeServer &&) = delete;
 
   /// Create the hardened pipe, write the rendezvous record, and start the I/O
   /// thread. Returns false (fail-closed) with @p error set if the pipe cannot
@@ -308,6 +310,8 @@ private:
     BridgePeerProfile profile;
     quint64 browser_pid{0};
     bool has_request{false};
+    bool in_flight{
+        false}; ///< True from request submission until response return.
     bool has_response{false};
     QJsonObject request_frame;
     Exchange response;
@@ -336,9 +340,11 @@ private:
   // max_exchange_ms bounds the whole wait regardless. False with @p why set
   // when either budget is spent, saying WHICH -- silence and a command that ran
   // too long are different faults and want different answers from the caller.
+  // @p timed_out (when non-null) is set to true only when the wait ended by
+  // timeout/ceiling rather than peer close, malformed frame, or shutdown.
   [[nodiscard]] bool awaitReply(NativeIpcHandle handle,
                                 const QJsonObject &request, QJsonObject *reply,
-                                QString *why);
+                                QString *why, bool *timed_out = nullptr);
   // Verifies the peer on @p handle and, when the Chrome-ancestor check is on,
   // says which Chrome process started it.
   bool verifyPeer(NativeIpcHandle handle, quint64 *browser_pid,

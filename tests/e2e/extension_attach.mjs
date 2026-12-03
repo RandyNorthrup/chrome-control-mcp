@@ -51,6 +51,8 @@ export async function waitForExtensionAttached(
           `${deadlineMs / 1000} s; is it loaded in chrome://extensions?`,
       );
     }
-    await new Promise((resolve) => setTimeout(resolve, POLL_MS));
+    await new Promise((resolve) => {
+      setTimeout(resolve, POLL_MS);
+    });
   }
 }

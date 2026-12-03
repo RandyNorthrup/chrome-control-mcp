@@ -150,6 +150,9 @@ private slots:
   void buildCommand_actionSnapshotOnEveryActionTool();
   void buildCommand_fillFormResolvesEachField();
   void buildCommand_fillFormRefusesMalformedFields();
+  void buildCommand_hoverRefOrCoordinatesAndModifiers();
+  void buildCommand_recordStartRejectsUnsafeFilename();
+  void renderFind_rejectsReDoSVerbsAndBackreferences();
 };
 
 void BrowserContractTests::
@@ -2384,6 +2387,69 @@ void BrowserContractTests::buildCommand_agentIsValidatedAndCopied() {
                        {QStringLiteral("agent"), QStringLiteral("x")}},
            {})
            .ok);
+}
+
+void BrowserContractTests::buildCommand_hoverRefOrCoordinatesAndModifiers() {
+  const QJsonObject refs{{QStringLiteral("e1"), boundRef(42, 7)}};
+  const ExtensionCommand by_ref = buildExtensionCommand(
+      QStringLiteral("browser_hover"),
+      QJsonObject{{QStringLiteral("ref"), QStringLiteral("e1")},
+                  {QStringLiteral("modifiers"), QStringLiteral("Shift")}},
+      refs);
+  QVERIFY2(by_ref.ok, qPrintable(by_ref.error));
+  QCOMPARE(by_ref.command.value(QStringLiteral("backendNodeId")).toInt(), 42);
+  QCOMPARE(by_ref.command.value(QStringLiteral("modifiers")).toString(),
+           QStringLiteral("Shift"));
+
+  const ExtensionCommand by_xy = buildExtensionCommand(
+      QStringLiteral("browser_hover"),
+      QJsonObject{{QStringLiteral("x"), 100}, {QStringLiteral("y"), 200}}, {});
+  QVERIFY2(by_xy.ok, qPrintable(by_xy.error));
+
+  const ExtensionCommand both = buildExtensionCommand(
+      QStringLiteral("browser_hover"),
+      QJsonObject{{QStringLiteral("ref"), QStringLiteral("e1")},
+                  {QStringLiteral("x"), 100},
+                  {QStringLiteral("y"), 200}},
+      refs);
+  QVERIFY(!both.ok);
+
+  const ExtensionCommand empty_ref = buildExtensionCommand(
+      QStringLiteral("browser_hover"),
+      QJsonObject{{QStringLiteral("ref"), QStringLiteral("")}}, refs);
+  QVERIFY(!empty_ref.ok);
+}
+
+void BrowserContractTests::buildCommand_recordStartRejectsUnsafeFilename() {
+  for (const QString &bad :
+       {QStringLiteral("../escape.webm"), QStringLiteral("C:/abs/clip.webm"),
+        QStringLiteral("runs/a:b.webm"), QStringLiteral("bad\nname.webm")}) {
+    const ExtensionCommand res = buildExtensionCommand(
+        QStringLiteral("browser_record_start"),
+        QJsonObject{{QStringLiteral("filename"), bad}}, {});
+    QVERIFY2(!res.ok, qPrintable(bad));
+  }
+  const ExtensionCommand ok = buildExtensionCommand(
+      QStringLiteral("browser_record_start"),
+      QJsonObject{{QStringLiteral("filename"), QStringLiteral("runs/ok.webm")}},
+      {});
+  QVERIFY2(ok.ok, qPrintable(ok.error));
+}
+
+void BrowserContractTests::renderFind_rejectsReDoSVerbsAndBackreferences() {
+  for (const QString &pattern :
+       {QStringLiteral("(*LIMIT_MATCH=999999)foo"), QStringLiteral("(a)\\1"),
+        QStringLiteral("(?R)"), QStringLiteral("(?1)")}) {
+    chrome_control_mcp::browser::FindQuery query;
+    const QString err = chrome_control_mcp::browser::findQueryFrom(
+        QJsonObject{{QStringLiteral("regex"), pattern}}, &query);
+    QVERIFY2(!err.isEmpty(), qPrintable(pattern));
+  }
+  chrome_control_mcp::browser::FindQuery safe;
+  const QString ok_err = chrome_control_mcp::browser::findQueryFrom(
+      QJsonObject{{QStringLiteral("regex"), QStringLiteral("sign\\s+in")}},
+      &safe);
+  QVERIFY2(ok_err.isEmpty(), qPrintable(ok_err));
 }
 
 QTEST_MAIN(BrowserContractTests)

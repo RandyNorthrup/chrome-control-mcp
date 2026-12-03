@@ -7,6 +7,7 @@
 #include "chrome_control_mcp/browser_control.h"
 #include "chrome_control_mcp/mcp_tools.h"
 
+#include <QHash>
 #include <QJsonArray>
 #include <QJsonValue>
 #include <QLatin1String>
@@ -14,6 +15,7 @@
 #include <QRegularExpression>
 #include <QSet>
 
+#include <cmath>
 #include <optional>
 
 namespace chrome_control_mcp {
@@ -165,7 +167,7 @@ QJsonArray fullToolCatalog(const BrowserControl *browser,
                            const McpServerPolicy &policy) {
   QJsonArray tools = toolCatalog();
   if (browser != nullptr) {
-    const QJsonArray browser_tools = browser->toolCatalog();
+    const QJsonArray browser_tools = BrowserControl::toolCatalog();
     for (const QJsonValue tool : browser_tools) {
       tools.append(tool);
     }
@@ -226,13 +228,16 @@ bool mcpJsonMatchesType(const QString &type, const QJsonValue &value) {
     return value.isObject();
   }
   if (type == QLatin1String("number")) {
-    return value.isDouble();
+    return value.isDouble() && std::isfinite(value.toDouble());
   }
   if (type == QLatin1String("integer")) {
     if (!value.isDouble()) {
       return false;
     }
     const double raw = value.toDouble();
+    if (!std::isfinite(raw)) {
+      return false;
+    }
     // Bound the magnitude BEFORE the qint64 cast: casting an out-of-range
     // double (e.g. 1e300) to an integer is UB. 9.0e15 is the largest value
     // still exactly representable as a double, so anything beyond +/-that range
@@ -297,13 +302,20 @@ QString schemaTypeError(const QJsonObject &schema, const QJsonObject &args) {
 // tool is not in the native catalog. Browser tools validate their own args
 // downstream, so they are not looked up here.
 std::optional<QJsonObject> nativeToolInputSchema(const QString &name) {
-  for (const QJsonValue tool : toolCatalog()) {
-    const QJsonObject entry = tool.toObject();
-    if (entry.value(QStringLiteral("name")).toString() == name) {
-      return entry.value(QStringLiteral("inputSchema")).toObject();
+  static const QHash<QString, QJsonObject> kSchemas = [] {
+    QHash<QString, QJsonObject> schemas;
+    for (const QJsonValue tool : toolCatalog()) {
+      const QJsonObject entry = tool.toObject();
+      schemas.insert(entry.value(QStringLiteral("name")).toString(),
+                     entry.value(QStringLiteral("inputSchema")).toObject());
     }
+    return schemas;
+  }();
+  const auto it = kSchemas.constFind(name);
+  if (it == kSchemas.constEnd()) {
+    return std::nullopt;
   }
-  return std::nullopt;
+  return it.value();
 }
 
 std::optional<QJsonObject> handleToolsCall(const QJsonValue &id,
@@ -349,7 +361,7 @@ std::optional<QJsonObject> handleToolsCall(const QJsonValue &id,
                        "saves a file, which the read-only security profile "
                        "does not permit; take a view screenshot instead"));
   }
-  if (browser != nullptr && browser->handles(name)) {
+  if (browser != nullptr && BrowserControl::handles(name)) {
     // invoke first: it is what notices a new connection and its versions.
     const ToolResult result = browser->invoke(name, arguments);
     return resultResponse(
@@ -412,7 +424,6 @@ bool mcpToolIsReadOnly(const QString &tool_name) {
   // (move focus, dispatch hover, scroll into view), so they are not passive
   // inspectors.
   static const QSet<QString> kReadOnly{
-      QStringLiteral("assert_text_visible"),
       QStringLiteral("browser_box"),
       // Reporting what the page already said and already fetched. Neither can
       // change what the page does or what the user sees; `clear` discards this
@@ -431,30 +442,6 @@ bool mcpToolIsReadOnly(const QString &tool_name) {
       QStringLiteral("browser_update_status"),
       QStringLiteral("browser_wait_for"),
       QStringLiteral("browser_windows"),
-      QStringLiteral("capture_monitor"),
-      QStringLiteral("capture_screen"),
-      QStringLiteral("capture_window"),
-      QStringLiteral("compare_screenshots"),
-      QStringLiteral("find_text_on_screen"),
-      QStringLiteral("get_pixel_color"),
-      QStringLiteral("get_window_info"),
-      QStringLiteral("get_window_snapshot"),
-      QStringLiteral("health_check"),
-      QStringLiteral("list_monitors"),
-      QStringLiteral("list_windows"),
-      QStringLiteral("mouse_position"),
-      QStringLiteral("ocr_region"),
-      QStringLiteral("ocr_region_structured"),
-      QStringLiteral("ocr_screen"),
-      QStringLiteral("ocr_screen_structured"),
-      QStringLiteral("ocr_window"),
-      QStringLiteral("uia_find_control"),
-      QStringLiteral("uia_get_control_value"),
-      QStringLiteral("uia_get_focused"),
-      QStringLiteral("uia_inspect_window"),
-      QStringLiteral("wait_for_idle"),
-      QStringLiteral("wait_for_text"),
-      QStringLiteral("wait_for_window"),
   };
   return kReadOnly.contains(tool_name.trimmed());
 }
@@ -464,17 +451,31 @@ QString redactMcpSensitiveText(const QString &text) {
     return text;
   }
   QString redacted = text;
-  // key = value / key: value where key names a secret (password, token, secret,
-  // api key, client_secret, ...). Capture the key + separator, replace the
-  // value with a marker. An optional closing quote after the key and an
-  // optional opening quote before the value let this also catch quoted-JSON
-  // forms like "token":"secret"; the value stops at a quote, whitespace, comma,
-  // or closing brace so structural punctuation is not swallowed.
-  static const QRegularExpression kAssignment(
+  // Match secret-bearing key names including compound forms (access_token,
+  // apiKey, clientSecret, private_key, etc.) across escaped JSON (\"k\":\"v\"),
+  // double/single-quoted values (preserving multi-word values and closing
+  // quotes/escapes), unquoted key=value/key:value pairs, and Bearer /
+  // Authorization: Basic headers.
+  static const QRegularExpression kEscapedJsonQuoted(
       QStringLiteral(
-          R"RX((\b(?:pass(?:word)?|pwd|secret|token|api[_-]?key|access[_-]?key|client[_-]?secret|bearer)\b"?(?:\s*[:=]\s*|\s+)"?)([^"\s,}]+))RX"),
+          R"RX((\b[A-Za-z0-9_.-]*(?:pass(?:word|wd|phrase)?|pwd|secret|token|api[_ -]?key|access[_ -]?key|private[_ -]?key)\b\\?"\s*[:=]\s*\\")(?:[^"\\]|\\(?!"))*)RX"),
       QRegularExpression::CaseInsensitiveOption);
-  redacted.replace(kAssignment, QStringLiteral("\\1[REDACTED]"));
+  static const QRegularExpression kDoubleQuoted(
+      QStringLiteral(
+          R"RX((\b[A-Za-z0-9_.-]*(?:pass(?:word|wd|phrase)?|pwd|secret|token|api[_ -]?key|access[_ -]?key|private[_ -]?key)\b"?\s*[:=]\s*")(?:[^"\\]|\\.)*)RX"),
+      QRegularExpression::CaseInsensitiveOption);
+  static const QRegularExpression kSingleQuoted(
+      QStringLiteral(
+          R"RX((\b[A-Za-z0-9_.-]*(?:pass(?:word|wd|phrase)?|pwd|secret|token|api[_ -]?key|access[_ -]?key|private[_ -]?key)\b'?\s*[:=]\s*')(?:[^'\\]|\\.)*)RX"),
+      QRegularExpression::CaseInsensitiveOption);
+  static const QRegularExpression kUnquotedOrAuth(
+      QStringLiteral(
+          R"RX(((?:\b[A-Za-z0-9_.-]*(?:pass(?:word|wd|phrase)?|pwd|secret|token|api[_ -]?key|access[_ -]?key|private[_ -]?key)\b["']?\s*[:=]\s*|\bauthorization\b["']?\s*[:=]\s*(?:basic|bearer)\s+|\bbearer\s+))(?!\[REDACTED\]|\\")([^"'\s,;}\]]+))RX"),
+      QRegularExpression::CaseInsensitiveOption);
+  redacted.replace(kEscapedJsonQuoted, QStringLiteral("\\1[REDACTED]"));
+  redacted.replace(kDoubleQuoted, QStringLiteral("\\1[REDACTED]"));
+  redacted.replace(kSingleQuoted, QStringLiteral("\\1[REDACTED]"));
+  redacted.replace(kUnquotedOrAuth, QStringLiteral("\\1[REDACTED]"));
   return redacted;
 }
 

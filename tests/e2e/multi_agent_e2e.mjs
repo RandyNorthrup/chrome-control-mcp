@@ -22,7 +22,9 @@ import { startFixtureServer } from "./fixture_server.mjs";
 import { McpClient, refFor } from "./mcp_client.mjs";
 
 const sleep = (milliseconds) =>
-  new Promise((resolve) => setTimeout(resolve, milliseconds));
+  new Promise((resolve) => {
+    setTimeout(resolve, milliseconds);
+  });
 
 // How long a second server may take to be attached. A relay already attached reports a new
 // server within about a second; without that report the extension's own probe is minutes away.

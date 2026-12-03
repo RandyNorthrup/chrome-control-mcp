@@ -84,6 +84,24 @@ private:
   HANDLE event_;
 };
 
+bool isLocalNamedPipePath(const QString &name) {
+  static constexpr QLatin1String kPipePrefix("\\\\.\\pipe\\");
+  if (!name.startsWith(kPipePrefix, Qt::CaseInsensitive)) {
+    return false;
+  }
+  const QString tail = name.mid(kPipePrefix.size());
+  if (tail.isEmpty()) {
+    return false;
+  }
+  for (const QChar ch : tail) {
+    if (ch == QLatin1Char('\\') || ch == QLatin1Char('/') ||
+        ch == QLatin1Char('\0')) {
+      return false;
+    }
+  }
+  return true;
+}
+
 } // namespace
 
 NativeIpcHandle browserStdInHandle() { return GetStdHandle(STD_INPUT_HANDLE); }
@@ -108,12 +126,11 @@ bool relayReadPipeFrame(HANDLE pipe, QJsonObject *out) {
   if (!pipeReadExact(pipe, header, kNativeFrameHeaderBytes)) {
     return false;
   }
-  if (parseFrame(QByteArray(header, kNativeFrameHeaderBytes)).status ==
-      NativeFrame::Status::Error) {
-    return false;
-  }
   const quint32 length =
       qFromLittleEndian<quint32>(reinterpret_cast<const uchar *>(header));
+  if (length == 0 || length > static_cast<quint32>(kMaxNativeMessageBytes)) {
+    return false;
+  }
   return readFrameBody(
       [pipe](char *buffer, qsizetype size) {
         return pipeReadExact(pipe, buffer, static_cast<DWORD>(size));
@@ -123,6 +140,9 @@ bool relayReadPipeFrame(HANDLE pipe, QJsonObject *out) {
 
 bool relayWritePipeFrame(HANDLE pipe, const QJsonObject &message) {
   const QByteArray frame = encodeFrame(message);
+  if (frame.isEmpty()) {
+    return false;
+  }
   return pipeWriteAll(pipe, frame.constData(),
                       static_cast<DWORD>(frame.size()));
 }
@@ -137,6 +157,11 @@ HANDLE relayConnect(const QString &rendezvous_path, QString *token_out,
     setError(error,
              QStringLiteral(
                  "Rendezvous record is missing the pipe name or server pid."));
+    return INVALID_HANDLE_VALUE;
+  }
+  if (!isLocalNamedPipePath(record.pipe_name)) {
+    setError(error, QStringLiteral(
+                        "Rendezvous record names an invalid pipe endpoint."));
     return INVALID_HANDLE_VALUE;
   }
   // Early sanity: the recorded server pid should be our own binary (a clear
@@ -156,7 +181,7 @@ HANDLE relayConnect(const QString &rendezvous_path, QString *token_out,
   const std::wstring wide = record.pipe_name.toStdWString();
   // SECURITY_IDENTIFICATION: the server may identify us but never impersonate
   // us.
-  const HANDLE pipe = CreateFileW(
+  HANDLE pipe = CreateFileW(
       wide.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
       SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr);
   if (pipe == INVALID_HANDLE_VALUE) {
@@ -166,9 +191,10 @@ HANDLE relayConnect(const QString &rendezvous_path, QString *token_out,
   }
   // Bind identity to the ACTUAL connected pipe, not just the recorded pid: a
   // rewritten record could cite our real pid while naming a foreign pipe. The
-  // process serving THIS handle must be our binary, or we refuse and close.
+  // process serving THIS handle must match record.app_pid AND be our binary.
   ULONG server_pid = 0;
   if (GetNamedPipeServerProcessId(pipe, &server_pid) == FALSE ||
+      static_cast<qint64>(server_pid) != record.app_pid ||
       !isOwnExecutable(static_cast<quint32>(server_pid))) {
     setError(error, bridgeImageMismatchText(
                         processImage(static_cast<quint32>(server_pid)),
@@ -199,6 +225,8 @@ bool awaitBrowserReply(NativeIpcHandle pipe, const BrowserReadFn &browser_read,
   });
 
   bool pipe_ok = true;
+  bool cancel_sent = false;
+  bool browser_write_failed = false;
   while (!finished.load(std::memory_order_acquire)) {
     // Forwarded from the thread that owns the pipe, never from the one that
     // read them: a synchronous handle with a blocking read on it is no place
@@ -234,9 +262,20 @@ bool awaitBrowserReply(NativeIpcHandle pipe, const BrowserReadFn &browser_read,
       break;
     }
     if (!browser_write(frame)) {
+      browser_write_failed = true;
       pipe_ok = false; // Chrome closed the port
       break;
     }
+    cancel_sent = true;
+  }
+
+  // If the server disappeared mid-exchange without having sent a cancel, send a
+  // single best-effort cancel so a long-polling extension handler does not keep
+  // reader.join() blocked for minutes.
+  if (!pipe_ok && !cancel_sent && !browser_write_failed &&
+      !finished.load(std::memory_order_acquire)) {
+    (void)browser_write(
+        QJsonObject{{QStringLiteral("type"), QStringLiteral("cancel")}});
   }
 
   reader.join();

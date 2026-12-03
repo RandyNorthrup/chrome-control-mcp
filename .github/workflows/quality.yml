@@ -2,6 +2,8 @@ name: Quality
 
 on:
   push:
+  pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -11,7 +13,8 @@ permissions:
 # The default branch is judged by its last push, so none of its runs may be cancelled: each of its
 # commits gets a group of its own.
 concurrency:
-  group: quality-${{ github.ref_name == github.event.repository.default_branch && github.sha || github.ref }}
+  group: >-
+    quality-${{ github.event_name == 'push' && github.ref_name == github.event.repository.default_branch && github.sha || github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -23,26 +26,33 @@ jobs:
   # branch that is the push before, whose run was not cancelled (see concurrency). On any other
   # branch it is where the branch left the default branch: comparing with the push before would let
   # a push of documents, landing while the run for a push of code is still going, cancel that run
-  # and then build nothing itself. A tag, or a base that cannot be found, counts as code.
+  # and then build nothing itself. A tag, manual dispatch, or a base that cannot be found, counts as
+  # code.
   changes:
     name: What changed
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       code: ${{ steps.diff.outputs.code }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - id: diff
         shell: bash
         env:
+          EVENT_NAME: ${{ github.event_name }}
           BEFORE: ${{ github.event.before }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           code=true
           base=
-          if [ "$GITHUB_REF_TYPE" = "branch" ] && [ -n "$DEFAULT_BRANCH" ]; then
+          if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$PR_BASE_SHA" ]; then
+            base="$PR_BASE_SHA"
+          elif [ "$EVENT_NAME" = "push" ] && [ "$GITHUB_REF_TYPE" = "branch" ] && [ -n "$DEFAULT_BRANCH" ]; then
             if [ "$GITHUB_REF_NAME" = "$DEFAULT_BRANCH" ]; then
               base="$BEFORE"
             else
@@ -51,7 +61,9 @@ jobs:
           fi
           if [ -n "$base" ] && [ "$base" != "0000000000000000000000000000000000000000" ] &&
             git cat-file -e "$base^{commit}" 2>/dev/null; then
-            if ! git diff --name-only "$base" "$GITHUB_SHA" | grep -vE '\.md$|^docs/' | grep -q .; then
+            changed="$(git diff --name-only "$base" "$GITHUB_SHA")"
+            non_docs="$(printf '%s\n' "$changed" | grep -vE '^\s*$|\.md$|^docs/' || true)"
+            if [ -z "$non_docs" ]; then
               code=false
             fi
           fi
@@ -63,25 +75,36 @@ jobs:
     name: Format, lint, and secret scan
     needs: changes
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            vscode/package-lock.json
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
+
+      - name: Cache pre-commit environments
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/pre-commit
+          key: pre-commit-${{ runner.os }}-py3.13-${{ hashFiles('.pre-commit-config.yaml') }}
 
       - name: Install JavaScript tools
         run: npm ci
 
       - name: Install pre-commit
-        run: python -m pip install pre-commit
+        run: python -m pip install pre-commit==4.5.1
 
       - name: Audit JavaScript dependencies
         run: npm audit --audit-level=low
@@ -110,13 +133,46 @@ jobs:
         if: needs.changes.outputs.code == 'false'
         run: node --test tests/test_release_versions.mjs tests/test_vscode_payload.mjs
 
+  workflow-security:
+    name: Workflow security and lint
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      security-events: write # upload zizmor SARIF results
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run zizmor workflow security audit
+        uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
+        with:
+          advanced-security: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+
+      - name: Run actionlint
+        shell: bash
+        run: |
+          version="1.7.12"
+          sha256="8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8"
+          archive="$RUNNER_TEMP/actionlint_${version}_linux_amd64.tar.gz"
+          curl -fsSL "https://github.com/rhysd/actionlint/releases/download/v${version}/actionlint_${version}_linux_amd64.tar.gz" -o "$archive"
+          echo "${sha256}  ${archive}" | sha256sum -c -
+          tar -xzf "$archive" -C "$RUNNER_TEMP" actionlint
+          "$RUNNER_TEMP/actionlint"
+
   powershell-analysis:
     name: PowerShell static analysis
     needs: changes
     if: needs.changes.outputs.code == 'true'
     runs-on: windows-latest
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install PSScriptAnalyzer
         shell: pwsh
@@ -133,16 +189,22 @@ jobs:
     needs: changes
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      security-events: write # upload Semgrep SARIF results
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
 
       # Keep the Python pinned above: left to itself the action switches the job to the newest
       # 3.x, and semgrep-core segfaults at start-up under Python 3.15.
-      - uses: jurplel/install-qt-action@v4
+      - uses: jurplel/install-qt-action@b344308e4483fc892e0d27b3cd1b173ebdd95f06 # v4.5.0
         with:
           version: "6.10.0"
           arch: linux_gcc_64
@@ -178,15 +240,34 @@ jobs:
           --error-exitcode=1 --quiet
 
       - name: Run Semgrep
-        run: >-
-          semgrep scan --config auto --error --metrics=on
-          src include browser/extension scripts tests
+        id: semgrep
+        shell: bash
+        run: |
+          set +e
+          semgrep scan --config auto --error --metrics=on \
+            --sarif-output=semgrep.sarif \
+            src include browser/extension scripts tests vscode/src vscode/scripts tools .github/workflows
+          status=$?
+          echo "exit_code=$status" >> "$GITHUB_OUTPUT"
+          exit 0
+
+      - name: Upload Semgrep SARIF
+        if: always() && hashFiles('semgrep.sarif') != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          sarif_file: semgrep.sarif
+          category: semgrep
+
+      - name: Enforce Semgrep gate
+        if: steps.semgrep.outputs.exit_code != '0'
+        run: exit 1
 
   native-build:
     name: ${{ matrix.name }} build and tests
     needs: changes
     if: needs.changes.outputs.code == 'true'
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -207,16 +288,23 @@ jobs:
             cmake-args: -G Ninja -DCMAKE_BUILD_TYPE=Release
             executable: build/chrome_control_mcp
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - uses: jurplel/install-qt-action@v4
+      - uses: jurplel/install-qt-action@b344308e4483fc892e0d27b3cd1b173ebdd95f06 # v4.5.0
         with:
           version: "6.10.0"
           arch: ${{ matrix.qt-arch }}
           cache: true
 
       - name: Configure
-        run: cmake -S . -B build ${{ matrix.cmake-args }} -DBUILD_TESTING=ON
+        shell: bash
+        env:
+          CMAKE_ARGS: ${{ matrix.cmake-args }}
+        run: |
+          read -r -a args <<< "$CMAKE_ARGS"
+          cmake -S . -B build "${args[@]}" -DBUILD_TESTING=ON
 
       - name: Build
         run: cmake --build build --config Release --parallel
@@ -239,15 +327,18 @@ jobs:
       # server, which this job has.
       - name: Smoke the built server
         shell: bash
+        env:
+          SERVER_EXECUTABLE: ${{ matrix.executable }}
         run: |
-          node scripts/mcp_smoke.mjs "${{ matrix.executable }}"
-          node scripts/mcp_smoke.mjs --read-only "${{ matrix.executable }}"
+          node scripts/mcp_smoke.mjs "$SERVER_EXECUTABLE"
+          node scripts/mcp_smoke.mjs --read-only "$SERVER_EXECUTABLE"
 
   sanitizers:
     name: ${{ matrix.name }}
     needs: changes
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -257,21 +348,30 @@ jobs:
           - name: TSan
             cmake-option: -DENABLE_TSAN=ON
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - uses: jurplel/install-qt-action@v4
+      - uses: jurplel/install-qt-action@b344308e4483fc892e0d27b3cd1b173ebdd95f06 # v4.5.0
         with:
           version: "6.10.0"
           arch: linux_gcc_64
           cache: true
 
       - name: Configure
+        shell: bash
+        env:
+          CMAKE_OPTION: ${{ matrix.cmake-option }}
         run: >-
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug
-          -DBUILD_TESTING=ON ${{ matrix.cmake-option }}
+          -DBUILD_TESTING=ON "$CMAKE_OPTION"
 
       - name: Build
         run: cmake --build build --parallel
 
       - name: Test
+        env:
+          ASAN_OPTIONS: detect_leaks=1:strict_string_checks=1:detect_stack_use_after_return=1:check_initialization_order=1:strict_init_order=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+          TSAN_OPTIONS: halt_on_error=1:second_deadlock_stack=1
         run: ctest --test-dir build --output-on-failure

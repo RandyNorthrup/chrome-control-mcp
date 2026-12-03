@@ -49,6 +49,34 @@ function base64url(value) {
   return Buffer.from(value).toString("base64url");
 }
 
+const PUBLISHER_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
+const ITEM_ID_RE = /^[a-p]{32}$/;
+const POLL_TRANSIENT_RETRIES = 3;
+
+function validateEndpointUrl(raw, label) {
+  let parsed;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    throw new CwsError(`${label} is not a valid URL: ${String(raw)}`);
+  }
+  const isLoopback =
+    parsed.hostname === "127.0.0.1" ||
+    parsed.hostname === "localhost" ||
+    parsed.hostname === "::1" ||
+    parsed.hostname === "[::1]";
+  if (
+    parsed.protocol !== "https:" &&
+    !(parsed.protocol === "http:" && isLoopback)
+  ) {
+    throw new CwsError(`${label} must use https: (${raw})`);
+  }
+  if (parsed.username || parsed.password) {
+    throw new CwsError(`${label} must not contain credentials`);
+  }
+  return parsed.toString();
+}
+
 // The service-account key, from its JSON: the account's address, private key and token endpoint.
 export function parseServiceAccount(json) {
   let account;
@@ -58,6 +86,9 @@ export function parseServiceAccount(json) {
     throw new CwsError("the service-account key is not JSON");
   }
   if (
+    typeof account !== "object" ||
+    account === null ||
+    Array.isArray(account) ||
     typeof account.client_email !== "string" ||
     typeof account.private_key !== "string"
   ) {
@@ -65,10 +96,15 @@ export function parseServiceAccount(json) {
       "the service-account key has no client_email or private_key",
     );
   }
+  const tokenUri = account.token_uri ?? DEFAULT_TOKEN_URI;
+  if (typeof tokenUri !== "string") {
+    throw new CwsError("the service-account key has an invalid token_uri");
+  }
+  validateEndpointUrl(tokenUri, "token_uri");
   return {
     clientEmail: account.client_email,
     privateKey: account.private_key,
-    tokenUri: account.token_uri ?? DEFAULT_TOKEN_URI,
+    tokenUri,
   };
 }
 
@@ -117,23 +153,39 @@ export function googleMessage(status, text) {
 
 async function call(fetchImpl, what, url, init) {
   let response;
+  let text;
   try {
     response = await fetchImpl(url, {
       ...init,
       signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
     });
+    text = await response.text();
   } catch (error) {
     throw new CwsError(`${what} failed: ${error.message}`);
   }
-  const text = await response.text();
   if (!response.ok) {
-    throw new CwsError(
+    const err = new CwsError(
       `${what} was refused: ${googleMessage(response.status, text)}`,
     );
+    err.httpStatus = response.status;
+    throw err;
   }
   try {
-    return text ? JSON.parse(text) : {};
-  } catch {
+    const parsed = text ? JSON.parse(text) : {};
+    if (
+      typeof parsed !== "object" ||
+      parsed === null ||
+      Array.isArray(parsed)
+    ) {
+      throw new CwsError(
+        `${what} answered with an unexpected JSON payload: ${text.slice(0, 200)}`,
+      );
+    }
+    return parsed;
+  } catch (error) {
+    if (error instanceof CwsError) {
+      throw error;
+    }
     throw new CwsError(
       `${what} answered with something that is not JSON: ${text.slice(0, 200)}`,
     );
@@ -166,6 +218,13 @@ export class StoreItem {
     item = ITEM_ID,
     base = API_BASE,
   }) {
+    if (typeof publisher !== "string" || !PUBLISHER_ID_RE.test(publisher)) {
+      throw new CwsError(`invalid publisher ID: ${String(publisher)}`);
+    }
+    if (typeof item !== "string" || !ITEM_ID_RE.test(item)) {
+      throw new CwsError(`invalid item ID: ${String(item)}`);
+    }
+    validateEndpointUrl(base, "API base");
     this.fetchImpl = fetchImpl;
     this.token = token;
     this.name = `publishers/${publisher}/items/${item}`;
@@ -235,6 +294,7 @@ export async function uploadPackage(
     throw uploadFailure(reply);
   }
   const deadline = Date.now() + pollTimeoutMs;
+  let consecutiveErrors = 0;
   for (;;) {
     if (Date.now() >= deadline) {
       throw new CwsError(
@@ -242,9 +302,24 @@ export async function uploadPackage(
       );
     }
     await sleep(pollIntervalMs);
-    const status = await item.fetchStatus();
+    let status;
+    try {
+      status = await item.fetchStatus();
+      consecutiveErrors = 0;
+    } catch (error) {
+      const transient =
+        error instanceof CwsError &&
+        (error.httpStatus === undefined ||
+          error.httpStatus === 429 ||
+          error.httpStatus >= 500);
+      consecutiveErrors += 1;
+      if (!transient || consecutiveErrors > POLL_TRANSIENT_RETRIES) {
+        throw error;
+      }
+      continue;
+    }
     if (status.lastAsyncUploadState === "SUCCEEDED") {
-      return null;
+      return reply.crxVersion ?? null;
     }
     if (!IN_PROGRESS.has(status.lastAsyncUploadState)) {
       throw uploadFailure(status);
@@ -306,7 +381,10 @@ export async function run({
   item = ITEM_ID,
   base = API_BASE,
   expectedPublicKey = null,
-  sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  sleep = (ms) =>
+    new Promise((resolve) => {
+      setTimeout(resolve, ms);
+    }),
   pollIntervalMs,
   pollTimeoutMs,
   log = console.log,
@@ -317,6 +395,9 @@ export async function run({
   if (mode === "dry-run") {
     const status = await store.fetchStatus();
     let keyNote = "";
+    if (!status.publicKey && expectedPublicKey) {
+      throw new CwsError("The store status returned no publicKey to verify");
+    }
     if (status.publicKey) {
       // The ID the item's own key gives it is what Chrome and the native host see, so that is
       // what is checked; the key's wrapping (PEM armour, line breaks) is not.

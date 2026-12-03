@@ -13,13 +13,40 @@ if(ENABLE_ASAN_UBSAN AND ENABLE_TSAN)
     message(FATAL_ERROR "ENABLE_ASAN_UBSAN and ENABLE_TSAN cannot be combined")
 endif()
 
+include(CheckCXXCompilerFlag)
+
 function(enable_project_quality target)
     if(MSVC)
-        target_compile_options(${target} PRIVATE /W4 /WX /permissive- /utf-8)
+        target_compile_options(${target} PRIVATE
+            /W4 /WX /permissive- /utf-8 /GS /sdl /guard:cf
+        )
+        get_target_property(target_type ${target} TYPE)
+        if(target_type STREQUAL "EXECUTABLE")
+            target_link_options(${target} PRIVATE
+                /GUARD:CF /DYNAMICBASE /HIGHENTROPYVA /NXCOMPAT
+            )
+        endif()
     elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
         target_compile_options(${target} PRIVATE
             -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion -Werror
+            -Wformat=2 -Wformat-security -Wshadow -Wnull-dereference
+            -Wnon-virtual-dtor -Woverloaded-virtual
+            -fstack-protector-strong
         )
+        check_cxx_compiler_flag(-ftrivial-auto-var-init=zero CCMCP_HAS_AUTO_VAR_INIT)
+        if(CCMCP_HAS_AUTO_VAR_INIT)
+            target_compile_options(${target} PRIVATE -ftrivial-auto-var-init=zero)
+        endif()
+        if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+            check_cxx_compiler_flag(-fstack-clash-protection CCMCP_HAS_STACK_CLASH)
+            if(CCMCP_HAS_STACK_CLASH)
+                target_compile_options(${target} PRIVATE -fstack-clash-protection)
+            endif()
+            get_target_property(target_type ${target} TYPE)
+            if(target_type STREQUAL "EXECUTABLE")
+                target_link_options(${target} PRIVATE -Wl,-z,relro,-z,now -Wl,-z,noexecstack)
+            endif()
+        endif()
     endif()
 
     if(ENABLE_ASAN_UBSAN)
@@ -141,6 +168,8 @@ endif()
 # step of the executable: that step runs only when the executable relinks, so a change to the
 # extension alone built "successfully" and left Chrome loading the previous copy.
 add_custom_target(stage_browser_extension ALL
+    COMMAND ${CMAKE_COMMAND} -E remove_directory
+            "$<TARGET_FILE_DIR:chrome_control_mcp>/extension"
     COMMAND ${CMAKE_COMMAND} -E copy_directory
             "${CMAKE_CURRENT_SOURCE_DIR}/browser/extension"
             "$<TARGET_FILE_DIR:chrome_control_mcp>/extension"
@@ -238,68 +267,37 @@ if(BUILD_TESTING)
         add_test(NAME ${target} COMMAND ${target} -o "${target}.txt,txt" -o "-,txt")
     endfunction()
 
-    add_executable(test_browser_contract
-        tests/test_browser_contract.cpp
-        src/browser_contract.cpp
-    )
-    target_link_libraries(test_browser_contract PRIVATE Qt6::Core Qt6::Test)
+    add_executable(test_browser_contract tests/test_browser_contract.cpp)
+    target_link_libraries(test_browser_contract PRIVATE chrome_control_mcp_core Qt6::Core Qt6::Test)
     configure_qt_test(test_browser_contract)
     # The views over one capture: slimming, the snapshot's options and elision,
     # browser_find, browser_read's paging, and those through the session.
-    add_executable(test_browser_views
-        tests/test_browser_views.cpp
-        src/browser_contract.cpp
-        src/browser_bridge.cpp
-    )
-    target_link_libraries(test_browser_views PRIVATE Qt6::Core Qt6::Test)
+    add_executable(test_browser_views tests/test_browser_views.cpp)
+    target_link_libraries(test_browser_views PRIVATE chrome_control_mcp_core Qt6::Core Qt6::Test)
     configure_qt_test(test_browser_views)
     # Windows only: the question it answers -- does a junction make one file
     # look like two processes -- does not exist where the install layout uses
     # a symbolic link and both sides already resolve it.
     if(WIN32)
-        add_executable(test_windows_process_identity
-            tests/test_windows_process_identity.cpp
-            ${CCMCP_PROCESS_IDENTITY_SOURCE}
-        )
-        target_link_libraries(test_windows_process_identity PRIVATE Qt6::Core Qt6::Test)
+        add_executable(test_windows_process_identity tests/test_windows_process_identity.cpp)
+        target_link_libraries(test_windows_process_identity PRIVATE chrome_control_mcp_core Qt6::Core Qt6::Test)
         configure_qt_test(test_windows_process_identity)
     endif()
 
-    add_executable(test_native_messaging
-        tests/test_native_messaging.cpp
-        src/native_messaging.cpp
-    )
-    target_link_libraries(test_native_messaging PRIVATE Qt6::Core Qt6::Test)
+    add_executable(test_native_messaging tests/test_native_messaging.cpp)
+    target_link_libraries(test_native_messaging PRIVATE chrome_control_mcp_core Qt6::Core Qt6::Test)
     configure_qt_test(test_native_messaging)
 
-    add_executable(test_browser_bridge
-        tests/test_browser_bridge.cpp
-        src/browser_bridge.cpp
-        src/browser_contract.cpp
-    )
-    target_link_libraries(test_browser_bridge PRIVATE Qt6::Core Qt6::Test)
+    add_executable(test_browser_bridge tests/test_browser_bridge.cpp)
+    target_link_libraries(test_browser_bridge PRIVATE chrome_control_mcp_core Qt6::Core Qt6::Test)
     configure_qt_test(test_browser_bridge)
 
-    add_executable(test_install_layout
-        tests/test_install_layout.cpp
-        src/install_layout.cpp
-    )
-    target_link_libraries(test_install_layout PRIVATE Qt6::Core Qt6::Test)
+    add_executable(test_install_layout tests/test_install_layout.cpp)
+    target_link_libraries(test_install_layout PRIVATE chrome_control_mcp_core Qt6::Core Qt6::Test)
     configure_qt_test(test_install_layout)
 
-    add_executable(test_updater
-        tests/test_updater.cpp
-        src/updater.cpp
-        src/install_layout.cpp
-        src/browser_extension_installer.cpp
-    )
-    target_link_libraries(test_updater PRIVATE Qt6::Core Qt6::Network Qt6::Test)
-    if(WIN32)
-        target_link_libraries(test_updater PRIVATE advapi32)
-    endif()
-    target_compile_definitions(test_updater PRIVATE
-        CHROME_CONTROL_MCP_VERSION="${PROJECT_VERSION}"
-    )
+    add_executable(test_updater tests/test_updater.cpp)
+    target_link_libraries(test_updater PRIVATE chrome_control_mcp_core Qt6::Core Qt6::Network Qt6::Test)
     configure_qt_test(test_updater)
     if(WIN32)
         add_custom_command(TARGET test_updater POST_BUILD
@@ -308,75 +306,27 @@ if(BUILD_TESTING)
         )
     endif()
 
-    add_executable(test_browser_extension_installer
-        tests/test_browser_extension_installer.cpp
-        src/browser_extension_installer.cpp
-        src/install_layout.cpp
-    )
-    target_link_libraries(test_browser_extension_installer PRIVATE Qt6::Core Qt6::Test)
-    if(WIN32)
-        target_link_libraries(test_browser_extension_installer PRIVATE advapi32)
-    endif()
+    add_executable(test_browser_extension_installer tests/test_browser_extension_installer.cpp)
+    target_link_libraries(test_browser_extension_installer PRIVATE chrome_control_mcp_core Qt6::Core Qt6::Test)
     target_compile_definitions(test_browser_extension_installer PRIVATE
         CHROME_CONTROL_MCP_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}"
     )
     configure_qt_test(test_browser_extension_installer)
 
-    add_executable(test_browser_uploads
-        tests/test_browser_uploads.cpp
-        src/browser_uploads.cpp
-    )
-    target_link_libraries(test_browser_uploads PRIVATE Qt6::Core Qt6::Test)
+    add_executable(test_browser_uploads tests/test_browser_uploads.cpp)
+    target_link_libraries(test_browser_uploads PRIVATE chrome_control_mcp_core Qt6::Core Qt6::Test)
     configure_qt_test(test_browser_uploads)
 
-    add_executable(test_browser_bridge_security
-        tests/test_browser_bridge_security.cpp
-        src/browser_bridge_security.cpp
-    )
-    target_link_libraries(test_browser_bridge_security PRIVATE Qt6::Core Qt6::Test)
-    if(WIN32)
-        target_link_libraries(test_browser_bridge_security PRIVATE advapi32)
-    endif()
+    add_executable(test_browser_bridge_security tests/test_browser_bridge_security.cpp)
+    target_link_libraries(test_browser_bridge_security PRIVATE chrome_control_mcp_core Qt6::Core Qt6::Test)
     configure_qt_test(test_browser_bridge_security)
 
-    add_executable(test_browser_bridge_pipe
-        tests/test_browser_bridge_pipe.cpp
-        ${CCMCP_BRIDGE_PIPE_SOURCES}
-        ${CCMCP_PROCESS_IDENTITY_SOURCE}
-        src/browser_bridge_security.cpp
-        src/native_messaging.cpp
-    )
-    target_link_libraries(test_browser_bridge_pipe PRIVATE Qt6::Core Qt6::Test Threads::Threads)
-    if(WIN32)
-        target_link_libraries(test_browser_bridge_pipe PRIVATE advapi32)
-    elseif(APPLE)
-        target_link_libraries(test_browser_bridge_pipe PRIVATE proc)
-    endif()
+    add_executable(test_browser_bridge_pipe tests/test_browser_bridge_pipe.cpp)
+    target_link_libraries(test_browser_bridge_pipe PRIVATE chrome_control_mcp_core Qt6::Core Qt6::Test Threads::Threads)
     configure_qt_test(test_browser_bridge_pipe)
 
-    add_executable(test_browser_bridge_relay
-        tests/test_browser_bridge_relay.cpp
-        ${CCMCP_BRIDGE_RELAY_SOURCES}
-        ${CCMCP_PROCESS_IDENTITY_SOURCE}
-        src/browser_control.cpp
-        src/browser_bridge.cpp
-        src/browser_contract.cpp
-        src/browser_uploads.cpp
-        # browser_control diagnoses a native-host registration that names another
-        # copy of this program, which is the installer's knowledge to give, and
-        # the installer registers the path that survives an update.
-        src/browser_extension_installer.cpp
-        src/install_layout.cpp
-        ${CCMCP_BRIDGE_PIPE_SOURCES}
-        src/browser_bridge_security.cpp
-        src/native_messaging.cpp
-    )
-    target_link_libraries(test_browser_bridge_relay PRIVATE Qt6::Core Qt6::Test Threads::Threads)
-    if(WIN32)
-        target_link_libraries(test_browser_bridge_relay PRIVATE advapi32)
-    elseif(APPLE)
-        target_link_libraries(test_browser_bridge_relay PRIVATE proc)
-    endif()
+    add_executable(test_browser_bridge_relay tests/test_browser_bridge_relay.cpp)
+    target_link_libraries(test_browser_bridge_relay PRIVATE chrome_control_mcp_core Qt6::Core Qt6::Test Threads::Threads)
     configure_qt_test(test_browser_bridge_relay)
 
     add_executable(test_browser_mcp_server

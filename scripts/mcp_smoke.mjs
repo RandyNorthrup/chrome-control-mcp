@@ -7,6 +7,7 @@ import path from "node:path";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
 
+const TIMEOUT_MS = 30_000;
 const scriptDirectory = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(scriptDirectory, "..");
 const readOnly = process.argv.includes("--read-only");
@@ -21,7 +22,6 @@ const executable = path.resolve(
 const child = spawn(executable, [], {
   env: {
     ...process.env,
-    CHROME_CONTROL_MCP_MODE: "1",
     CHROME_CONTROL_MCP_REDACT_SENSITIVE_OUTPUT: "true",
     ...(readOnly ? { CHROME_CONTROL_MCP_SECURITY_PROFILE: "read_only" } : {}),
   },
@@ -29,14 +29,26 @@ const child = spawn(executable, [], {
   windowsHide: true,
 });
 let stderr = "";
+let parseError = null;
 child.stderr.setEncoding("utf8");
 child.stderr.on("data", (chunk) => {
   stderr += chunk;
 });
+child.stdin.on("error", (error) => {
+  if (error.code !== "EPIPE") {
+    parseError = error;
+  }
+});
 
 const responses = [];
 const lines = readline.createInterface({ input: child.stdout });
-lines.on("line", (line) => responses.push(JSON.parse(line)));
+lines.on("line", (line) => {
+  try {
+    responses.push(JSON.parse(line));
+  } catch (error) {
+    parseError ??= error;
+  }
+});
 
 const requests = [
   {
@@ -63,9 +75,27 @@ for (const request of requests) {
 child.stdin.end();
 
 const exitCode = await new Promise((resolve, reject) => {
-  child.once("error", reject);
-  child.once("close", resolve);
+  const timer = setTimeout(() => {
+    child.kill();
+    reject(new Error(`MCP server timed out after ${TIMEOUT_MS} ms`));
+  }, TIMEOUT_MS);
+  child.once("error", (error) => {
+    clearTimeout(timer);
+    reject(error);
+  });
+  child.once("close", (code) => {
+    clearTimeout(timer);
+    resolve(code);
+  });
 });
+lines.close();
+
+if (parseError) {
+  throw new Error(
+    `Failed to parse MCP server output (${parseError.message}): ${stderr}`,
+    { cause: parseError },
+  );
+}
 assert.equal(exitCode, 0, `MCP server failed: ${stderr}`);
 assert.equal(responses.length, 3, "Expected three MCP responses");
 

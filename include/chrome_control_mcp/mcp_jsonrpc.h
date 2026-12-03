@@ -52,7 +52,7 @@ inline constexpr int kMaxJsonRpcMessageBytes = 16 * 1024 * 1024;
     }
     return {};
   }
-  const QJsonObject object = doc.object();
+  QJsonObject object = doc.object();
   // JSON-RPC 2.0 mandates the version tag on every request, response, and
   // notification. Reject a message that omits or misstates it rather than
   // passing an unvalidated object onward as success -- an arbitrary

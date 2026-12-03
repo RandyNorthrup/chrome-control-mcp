@@ -68,6 +68,7 @@ private slots:
   void imageResultUsesMcpImageBlock();
   void noticeIsABlockOfItsOwnAfterTheReply();
   void extensionStatusSaysWhatChromeIsRunning();
+  void redactionHandlesEscapedJsonAndCompoundSecretKeys();
 };
 
 void BrowserMcpServerTests::initializeReportsStandaloneIdentity() {
@@ -458,6 +459,28 @@ void BrowserMcpServerTests::readOnlyRefusesAPresentationScreenshot() {
   QVERIFY(error.value(QStringLiteral("message"))
               .toString()
               .contains(QStringLiteral("saves a file")));
+}
+
+void BrowserMcpServerTests::redactionHandlesEscapedJsonAndCompoundSecretKeys() {
+  const QString escaped_json = QStringLiteral(
+      R"({"password":"s3cr3t","nested":"{\"access_token\":\"tok_123\"}"})");
+  const QString redacted_json = redactMcpSensitiveText(escaped_json);
+  QVERIFY(!redacted_json.contains(QStringLiteral("s3cr3t")));
+  QVERIFY(!redacted_json.contains(QStringLiteral("tok_123")));
+  QVERIFY(redacted_json.contains(QStringLiteral("[REDACTED]")));
+
+  const QString headers = QStringLiteral(
+      "Authorization: Basic dXNlcjpwYXNz\nAuthorization: Bearer abc.def_123\n"
+      "apiKey=\"my secret key\" clientSecret=xyz987");
+  const QString redacted_headers = redactMcpSensitiveText(headers);
+  QVERIFY(!redacted_headers.contains(QStringLiteral("dXNlcjpwYXNz")));
+  QVERIFY(!redacted_headers.contains(QStringLiteral("abc.def_123")));
+  QVERIFY(!redacted_headers.contains(QStringLiteral("my secret key")));
+  QVERIFY(!redacted_headers.contains(QStringLiteral("xyz987")));
+
+  // Ordinary English prose containing the word "basic" must not be redacted.
+  const QString prose = QStringLiteral("This is a basic example sentence.");
+  QCOMPARE(redactMcpSensitiveText(prose), prose);
 }
 
 QTEST_MAIN(BrowserMcpServerTests)

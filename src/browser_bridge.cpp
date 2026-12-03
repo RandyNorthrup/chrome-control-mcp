@@ -16,6 +16,7 @@
 #include <QStandardPaths>
 
 #include <algorithm>
+#include <cmath>
 
 namespace chrome_control_mcp::browser {
 
@@ -48,16 +49,32 @@ constexpr int kMaxPdfBase64 = 24 * 1024 * 1024;
 // the way screenshot/PDF replies are capped rather than passed through.
 constexpr int kMaxReplyTextChars = 8 * 1024 * 1024;
 
-// Where a browser_print PDF lands: the user's Downloads under a
-// ChromeControlMCP subfolder -- the natural, visible place for a saved page.
-// Falls back to the temp dir if Downloads is unavailable. The name is
-// timestamped and the bytes are written by US (the extension only returns the
-// payload), so a page can steer neither the path nor the filename.
-// CHROME_CONTROL_MCP_OUTPUT_DIR names the folder instead, whole: for an
-// operator who wants the files elsewhere, and for tests that must not write
-// into a real Downloads folder.
-QString printOutputPath() {
-  QString dir = qEnvironmentVariable("CHROME_CONTROL_MCP_OUTPUT_DIR");
+// Upper bound for a trustworthy domEpoch: within IEEE-754 double exact integer
+// range (2^53). Anything negative, NaN/Inf, fractional, or larger is rejected.
+constexpr double kMaxTrustworthyDomEpoch = 9.0e15;
+
+bool domEpochFromJson(const QJsonValue &value, quint64 *out) {
+  if (!value.isDouble()) {
+    return false;
+  }
+  const double raw = value.toDouble(-1.0);
+  if (!std::isfinite(raw) || raw < 0.0 || raw > kMaxTrustworthyDomEpoch ||
+      std::floor(raw) != raw) {
+    return false;
+  }
+  if (out != nullptr) {
+    *out = static_cast<quint64>(raw);
+  }
+  return true;
+}
+
+// Where browser_print PDFs and presentation screenshots land: the user's
+// Downloads under a ChromeControlMCP subfolder -- or
+// CHROME_CONTROL_MCP_OUTPUT_DIR when set. The name is timestamped and written
+// exclusively (QIODevice::NewOnly) so two calls within the same millisecond
+// never clobber each other, and a failed write removes any partial file.
+QString outputDirectory() {
+  QString dir = qEnvironmentVariable("CHROME_CONTROL_MCP_OUTPUT_DIR").trimmed();
   if (dir.isEmpty()) {
     dir = QStandardPaths::writableLocation(QStandardPaths::DownloadLocation);
     if (dir.isEmpty()) {
@@ -65,19 +82,49 @@ QString printOutputPath() {
     }
     dir = QDir(dir).filePath(QStringLiteral("ChromeControlMCP"));
   }
-  const QString stamp = QDateTime::currentDateTime().toString(
-      QStringLiteral("yyyyMMdd-hhmmss-zzz"));
-  return QDir(dir).filePath(QStringLiteral("page-%1.pdf").arg(stamp));
+  return QDir::cleanPath(dir);
 }
 
-// Where a presentation screenshot lands: beside browser_print's PDFs.
-QString screenshotOutputPath() {
-  const QString pdf = printOutputPath();
-  const QFileInfo info(pdf);
-  return info.dir().filePath(
-      info.completeBaseName().replace(QStringLiteral("page-"),
-                                      QStringLiteral("screenshot-")) +
-      QStringLiteral(".png"));
+bool writeUniqueOutputFile(const QString &prefix, const QString &extension,
+                           const QByteArray &bytes, const QString &what,
+                           QString *path_out, QString *error_out) {
+  const QString dir = outputDirectory();
+  if (!QDir().mkpath(dir)) {
+    *error_out = QStringLiteral("Cannot create the output folder %1.").arg(dir);
+    return false;
+  }
+  const QString stamp = QDateTime::currentDateTime().toString(
+      QStringLiteral("yyyyMMdd-hhmmss-zzz"));
+  constexpr int kMaxCollisionAttempts = 100;
+  QString chosen;
+  QFile file;
+  bool opened = false;
+  for (int attempt = 0; attempt < kMaxCollisionAttempts; ++attempt) {
+    const QString suffix =
+        attempt == 0 ? QString() : QStringLiteral("-%1").arg(attempt);
+    chosen = QDir(dir).filePath(prefix + stamp + suffix + extension);
+    file.setFileName(chosen);
+    if (file.open(QIODevice::WriteOnly | QIODevice::NewOnly)) {
+      opened = true;
+      break;
+    }
+  }
+  if (!opened) {
+    *error_out = QStringLiteral("Cannot write the %1 to %2.").arg(what, chosen);
+    return false;
+  }
+  // flush() forces the buffered bytes to the OS and surfaces a write error
+  // (disk full, quota) that a bare write()==size check would miss. Remove the
+  // partial file on any failure so no corrupt artifact is left behind.
+  if (file.write(bytes) != bytes.size() || !file.flush()) {
+    file.close();
+    QFile::remove(chosen);
+    *error_out = QStringLiteral("Cannot write the %1 to %2.").arg(what, chosen);
+    return false;
+  }
+  file.close();
+  *path_out = std::move(chosen);
+  return true;
 }
 
 // Only image types WE emit are honored; anything else is coerced to PNG so a
@@ -134,13 +181,11 @@ bool pngDimensions(const QByteArray &png, int &width, int &height) {
 }
 
 // The summary line for a screenshot, using the PNG's own IHDR dimensions when
-// they can be read from the base64 (a 64-char prefix decodes to ~48 bytes, past
-// IHDR at offset 24).
-QString screenshotSummary(const QString &base64) {
+// they can be read from the already-decoded PNG bytes.
+QString screenshotSummary(const QByteArray &png) {
   int width = 0;
   int height = 0;
-  const QByteArray head = QByteArray::fromBase64(base64.left(64).toLatin1());
-  if (pngDimensions(head, width, height)) {
+  if (pngDimensions(png, width, height)) {
     return QStringLiteral("Captured a %1x%2 PNG screenshot of the active tab.")
         .arg(width)
         .arg(height);
@@ -272,6 +317,15 @@ bool fillPayloadFailure(const QJsonObject &payload,
 
 } // namespace
 
+void BrowserBridgeSession::clearOutstanding() {
+  outstanding_id_.clear();
+  outstanding_cmd_.clear();
+  outstanding_tab_id_ = 0;
+  outstanding_mutates_ = true;
+  outstanding_tool_.clear();
+  outstanding_args_ = QJsonObject{};
+}
+
 void BrowserBridgeSession::clearRefs() {
   ref_index_ = QJsonObject{};
   tabs_.clear(); // no tab has refs, so none has a staleness or a baseline
@@ -280,9 +334,7 @@ void BrowserBridgeSession::clearRefs() {
 void BrowserBridgeSession::onHostConnected() {
   connected_ = true;
   clearRefs();
-  outstanding_id_.clear();
-  outstanding_cmd_.clear();
-  outstanding_tab_id_ = 0;
+  clearOutstanding();
   ++session_epoch_; // new browser session: any in-flight reply is for a dead
                     // one
 }
@@ -290,17 +342,13 @@ void BrowserBridgeSession::onHostConnected() {
 void BrowserBridgeSession::onHostDisconnected() {
   connected_ = false;
   clearRefs();
-  outstanding_id_.clear();
-  outstanding_cmd_.clear();
-  outstanding_tab_id_ = 0;
+  clearOutstanding();
   ++session_epoch_;
 }
 
 void BrowserBridgeSession::onConnectionsChanged(bool any_connected) {
   connected_ = any_connected;
-  outstanding_id_.clear();
-  outstanding_cmd_.clear();
-  outstanding_tab_id_ = 0;
+  clearOutstanding();
   ++session_epoch_;
 }
 
@@ -331,9 +379,11 @@ void BrowserBridgeSession::onDetached() {
 
 void BrowserBridgeSession::retireOutstanding() {
   const qint64 tab = outstanding_tab_id_;
-  outstanding_id_.clear();
-  outstanding_cmd_.clear();
-  outstanding_tab_id_ = 0;
+  const bool mutates = outstanding_mutates_;
+  clearOutstanding();
+  if (!mutates) {
+    return;
+  }
   if (tab != 0) {
     markTabStale(tab);
   } else {
@@ -356,23 +406,26 @@ void BrowserBridgeSession::markTabStale(qint64 tab_id) {
   const auto it = tabs_.find(tab_id);
   if (it != tabs_.end()) {
     it->stale = true;
+    it->last_shown_refs.clear();
   }
 }
 
 void BrowserBridgeSession::markAllStale() {
   for (TabRefState &state : tabs_) {
     state.stale = true;
+    state.last_shown_refs.clear();
   }
 }
 
 void BrowserBridgeSession::eraseTabRefs(qint64 tab_id) {
-  for (auto it = ref_index_.begin(); it != ref_index_.end();) {
-    if (entryTabId(it.value()) == tab_id) {
-      it = ref_index_.erase(it);
-    } else {
-      ++it;
+  // Single-pass O(N) rebuild instead of repeated QJsonObject::erase() shifts.
+  QJsonObject kept;
+  for (auto it = ref_index_.constBegin(); it != ref_index_.constEnd(); ++it) {
+    if (entryTabId(it.value()) != tab_id) {
+      kept.insert(it.key(), it.value());
     }
   }
+  ref_index_ = std::move(kept);
 }
 
 void BrowserBridgeSession::dropTab(qint64 tab_id) {
@@ -519,13 +572,15 @@ BrowserBridgeSession::beginCommand(const QString &tool,
   outstanding_tab_id_ = 0;
   (void)tabIdFromJson(command.command.value(QStringLiteral("tab_id")),
                       &outstanding_tab_id_);
+  outstanding_mutates_ = true;
   outstanding_epoch_ = session_epoch_;
   return out;
 }
 
 BrowserBridgeSession::Outgoing
 BrowserBridgeSession::beginInternalCommand(const QString &cmd,
-                                           const QJsonObject &payload) {
+                                           const QJsonObject &payload,
+                                           qint64 tab_id, bool mutates_dom) {
   if (!connected_) {
     return refuse(
         QStringLiteral("Browser not connected: the Chrome Control MCP "
@@ -548,7 +603,8 @@ BrowserBridgeSession::beginInternalCommand(const QString &cmd,
   outstanding_cmd_ = cmd;
   outstanding_tool_.clear();
   outstanding_args_ = QJsonObject{};
-  outstanding_tab_id_ = 0; // an upload chunk fills a buffer, not a tab
+  outstanding_tab_id_ = tab_id;
+  outstanding_mutates_ = mutates_dom;
   outstanding_epoch_ = session_epoch_;
   return out;
 }
@@ -611,9 +667,14 @@ qint64 BrowserBridgeSession::fillActionSnapshotResult(quint64 sent_epoch,
   // bind these refs to nodes the tab no longer has. A browser session changed
   // underneath the whole exchange is refused the same way.
   const qint64 tab = replyTabId(frame);
-  const QJsonValue captured_epoch = capture.value(QStringLiteral("domEpoch"));
-  if (sent_epoch != session_epoch_ || tab == 0 || !captured_epoch.isDouble() ||
-      captured_epoch != frame.value(QStringLiteral("domEpoch"))) {
+  quint64 captured_epoch = 0;
+  quint64 reply_epoch = 0;
+  if (sent_epoch != session_epoch_ || tab == 0 ||
+      !domEpochFromJson(capture.value(QStringLiteral("domEpoch")),
+                        &captured_epoch) ||
+      !domEpochFromJson(frame.value(QStringLiteral("domEpoch")),
+                        &reply_epoch) ||
+      captured_epoch != reply_epoch) {
     incoming.text += QStringLiteral(
         "\nThe page changed after its snapshot was taken, so none is shown; "
         "call browser_snapshot for its refs.");
@@ -624,6 +685,12 @@ qint64 BrowserBridgeSession::fillActionSnapshotResult(quint64 sent_epoch,
   const SnapshotView view =
       installSnapshot(capture, tab, &known, &had_baseline);
   (void)recordSnapshot(tab, view.outline, view.element_count);
+  TabRefState &state = trackTab(tab);
+  state.last_shown_refs.clear();
+  for (auto it = view.ref_index.constBegin(); it != view.ref_index.constEnd();
+       ++it) {
+    state.last_shown_refs.insert(it.key());
+  }
   incoming.text += QLatin1Char('\n') + formatSnapshot(view, tab);
   return tab;
 }
@@ -642,12 +709,15 @@ SnapshotView BrowserBridgeSession::installSnapshot(const QJsonObject &capture,
   // new one.
   const bool stale = tabStale(tab);
   QJsonObject carried;
-  if (!stale) {
-    for (auto it = ref_index_.constBegin(); it != ref_index_.constEnd(); ++it) {
-      if (entryTabId(it.value()) == tab) {
+  QJsonObject other_tabs_refs;
+  for (auto it = ref_index_.constBegin(); it != ref_index_.constEnd(); ++it) {
+    if (entryTabId(it.value()) == tab) {
+      if (!stale) {
         carried.insert(it.key(), it.value());
         known->insert(it.key());
       }
+    } else {
+      other_tabs_refs.insert(it.key(), it.value());
     }
   }
   const auto state = tabs_.constFind(tab);
@@ -658,15 +728,15 @@ SnapshotView BrowserBridgeSession::installSnapshot(const QJsonObject &capture,
   // come back naming a different node.
   const SnapshotView view =
       renderSnapshot(capture, carried, ref_high_water_ + 1);
-  // This tab's previous refs are replaced wholesale: a node that is gone takes
-  // its ref with it. Other tabs' refs are untouched.
-  eraseTabRefs(tab);
+  // This tab's previous refs are replaced wholesale in a single O(N) pass: a
+  // node that is gone takes its ref with it. Other tabs' refs are untouched.
   for (auto it = view.ref_index.constBegin(); it != view.ref_index.constEnd();
        ++it) {
     QJsonObject entry = it.value().toObject();
     entry.insert(QStringLiteral("tabId"), tab);
-    ref_index_.insert(it.key(), entry);
+    other_tabs_refs.insert(it.key(), entry);
   }
+  ref_index_ = std::move(other_tabs_refs);
   ref_high_water_ = std::max(ref_high_water_, view.highest_ref);
   trackTab(tab).stale = false;
   return view;
@@ -748,7 +818,15 @@ qint64 BrowserBridgeSession::fillSnapshotResult(quint64 sent_epoch,
                               .arg(options.max_chars) +
                           outline.text
                     : view.outline;
+  const QSet<QString> previously_shown =
+      had_baseline ? trackTab(tab).last_shown_refs : QSet<QString>{};
   const int repeats = recordSnapshot(tab, shown, view.element_count);
+  TabRefState &state = trackTab(tab);
+  state.last_shown_refs.clear();
+  for (auto it = view.ref_index.constBegin(); it != view.ref_index.constEnd();
+       ++it) {
+    state.last_shown_refs.insert(it.key());
+  }
   const bool if_changed =
       sent_args.value(QStringLiteral("if_changed")).toBool();
   if (if_changed && had_baseline && repeats > 0) {
@@ -760,7 +838,7 @@ qint64 BrowserBridgeSession::fillSnapshotResult(quint64 sent_epoch,
     return tab;
   }
   if (if_changed && had_baseline) {
-    markNewRefs(&view, known);
+    markNewRefs(&view, previously_shown.isEmpty() ? known : previously_shown);
     if (options.any()) {
       outline = renderOutline(view, options);
     }
@@ -882,14 +960,8 @@ void BrowserBridgeSession::reconcileDomEpoch(const QString &sent_cmd,
   // double range. A malformed value (string, negative, NaN, or beyond 2^53)
   // cannot be trusted as a baseline, and casting it straight to quint64 is UB
   // -- fail closed by marking refs stale.
-  const QJsonValue epoch_value = frame.value(QStringLiteral("domEpoch"));
-  const double epoch_raw = epoch_value.toDouble(-1.0);
-  // Upper bound for a trustworthy epoch: at or below the exact-integer range of
-  // a double (2^53); a larger value cannot be represented losslessly and is
-  // treated as malformed.
-  constexpr double kMaxTrustworthyDomEpoch = 9.0e15;
-  if (!epoch_value.isDouble() || epoch_raw < 0.0 ||
-      epoch_raw > kMaxTrustworthyDomEpoch) {
+  quint64 epoch = 0;
+  if (!domEpochFromJson(frame.value(QStringLiteral("domEpoch")), &epoch)) {
     if (tab != 0) {
       markTabStale(tab);
     } else {
@@ -903,7 +975,6 @@ void BrowserBridgeSession::reconcileDomEpoch(const QString &sent_cmd,
     markAllStale();
     return;
   }
-  const auto epoch = static_cast<quint64>(epoch_raw);
   // A snapshot just installed for this tab re-baselines it: its refs match
   // THIS DOM generation.
   if (installed_tab == tab) {
@@ -920,6 +991,7 @@ void BrowserBridgeSession::reconcileDomEpoch(const QString &sent_cmd,
   const auto it = tabs_.find(tab);
   if (it != tabs_.end() && it->have_dom_epoch && epoch != it->dom_epoch) {
     it->stale = true;
+    it->last_shown_refs.clear();
   }
 }
 
@@ -989,7 +1061,7 @@ void BrowserBridgeSession::fillScreenshotResult(const QJsonObject &payload,
   incoming.image_base64 = data;
   incoming.image_mime =
       sanitizedImageMime(payload.value(QStringLiteral("mimeType")).toString());
-  incoming.text = screenshotSummary(data);
+  incoming.text = screenshotSummary(*decoded);
   // A zoom is a different image from the view whose pixels browser_click_at
   // reads: say which part of that view it shows, and at what magnification.
   const QJsonObject zoom = payload.value(QStringLiteral("zoom")).toObject();
@@ -1025,23 +1097,15 @@ void BrowserBridgeSession::saveScreenshot(const QByteArray &png,
         QStringLiteral("The browser returned a screenshot that is not a PNG.");
     return;
   }
-  const QString path = screenshotOutputPath();
-  const QFileInfo info(path);
-  if (!QDir().mkpath(info.absolutePath())) {
+  QString path;
+  QString write_error;
+  if (!writeUniqueOutputFile(
+          QStringLiteral("screenshot-"), QStringLiteral(".png"), png,
+          QStringLiteral("screenshot"), &path, &write_error)) {
     incoming.is_error = true;
-    incoming.error = QStringLiteral("Cannot create the output folder %1.")
-                         .arg(info.absolutePath());
+    incoming.error = std::move(write_error);
     return;
   }
-  QFile file(path);
-  if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate) ||
-      file.write(png) != png.size() || !file.flush()) {
-    incoming.is_error = true;
-    incoming.error =
-        QStringLiteral("Cannot write the screenshot to %1.").arg(path);
-    return;
-  }
-  file.close();
   QJsonObject reply{{QStringLiteral("ok"), true},
                     {QStringLiteral("saved"), QDir::toNativeSeparators(path)},
                     {QStringLiteral("bytes"), static_cast<int>(png.size())},
@@ -1073,37 +1137,28 @@ void BrowserBridgeSession::fillPrintResult(const QJsonObject &payload,
         "The PDF is too large to save; narrow it with page_ranges.");
     return;
   }
-  const QByteArray pdf = QByteArray::fromBase64(data.toLatin1());
-  if (!pdf.startsWith("%PDF-")) {
+  const auto decoded = QByteArray::fromBase64Encoding(
+      data.toLatin1(),
+      QByteArray::Base64Encoding | QByteArray::AbortOnBase64DecodingErrors);
+  if (!decoded || !decoded.decoded.startsWith("%PDF-")) {
     incoming.is_error = true;
     incoming.error =
         QStringLiteral("The browser returned data that is not a valid PDF.");
     return;
   }
-  const QString path = printOutputPath();
-  const QFileInfo info(path);
-  if (!QDir().mkpath(info.absolutePath())) {
+  QString path;
+  QString write_error;
+  if (!writeUniqueOutputFile(QStringLiteral("page-"), QStringLiteral(".pdf"),
+                             decoded.decoded, QStringLiteral("PDF"), &path,
+                             &write_error)) {
     incoming.is_error = true;
-    incoming.error = QStringLiteral("Cannot create the output folder %1.")
-                         .arg(info.absolutePath());
+    incoming.error = std::move(write_error);
     return;
   }
-  QFile file(path);
-  // flush() forces the buffered bytes to the OS and surfaces a write error
-  // (disk full, quota) that a bare write()==size check would miss because Qt
-  // buffers -- fail closed on any of the three so a truncated/half-written PDF
-  // is never reported as a successful save.
-  if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate) ||
-      file.write(pdf) != pdf.size() || !file.flush()) {
-    incoming.is_error = true;
-    incoming.error = QStringLiteral("Cannot write the PDF to %1.").arg(path);
-    return;
-  }
-  file.close();
-  incoming.text = compactJson(
-      QJsonObject{{QStringLiteral("ok"), true},
-                  {QStringLiteral("saved"), QDir::toNativeSeparators(path)},
-                  {QStringLiteral("bytes"), static_cast<int>(pdf.size())}});
+  incoming.text = compactJson(QJsonObject{
+      {QStringLiteral("ok"), true},
+      {QStringLiteral("saved"), QDir::toNativeSeparators(path)},
+      {QStringLiteral("bytes"), static_cast<int>(decoded.decoded.size())}});
 }
 
 BrowserBridgeSession::Incoming
@@ -1120,24 +1175,19 @@ BrowserBridgeSession::onReply(const QJsonObject &frame) {
   const qint64 sent_tab = outstanding_tab_id_;
   const QString sent_tool = outstanding_tool_;
   const QJsonObject sent_args = outstanding_args_;
-  outstanding_id_.clear(); // single-winner retire
-  outstanding_cmd_.clear();
-  outstanding_tab_id_ = 0;
-  outstanding_tool_.clear();
-  outstanding_args_ = QJsonObject{};
+  clearOutstanding(); // single-winner retire
   incoming.matched = true;
 
   const QString type = frame.value(QStringLiteral("type")).toString();
   if (type == QLatin1String("result")) {
     const qint64 installed_tab = fillResult(
         sent_cmd, sent_epoch, sent_tab, sent_tool, sent_args, frame, incoming);
-    // Only reconcile the DOM-generation baseline for a result we actually
-    // accepted; an {ok:false}/failed result must not re-baseline the epoch off
-    // a DOM we never snapshotted. A snapshot installed and then refused only
-    // for how it was asked to be shown (a ref no longer on the page) did
-    // capture that DOM, so its baseline is taken.
+    // Only re-baseline on an accepted snapshot; still check for DOM drift when
+    // a failed reply explicitly reports a domEpoch.
     if (!incoming.is_error || installed_tab != 0) {
       reconcileDomEpoch(sent_cmd, installed_tab, frame);
+    } else if (frame.contains(QStringLiteral("domEpoch"))) {
+      reconcileDomEpoch(sent_cmd, 0, frame);
     }
   } else {
     incoming.is_error = true;
@@ -1151,6 +1201,9 @@ BrowserBridgeSession::onReply(const QJsonObject &frame) {
                            : message;
     } else {
       incoming.error = QStringLiteral("Unexpected reply type '%1'.").arg(type);
+    }
+    if (frame.contains(QStringLiteral("domEpoch"))) {
+      reconcileDomEpoch(sent_cmd, 0, frame);
     }
   }
   // Tabs the session lost are reported on whatever reply happens to follow

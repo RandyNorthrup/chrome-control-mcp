@@ -10,7 +10,9 @@ import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 
 const sleep = (milliseconds) =>
-  new Promise((resolve) => setTimeout(resolve, milliseconds));
+  new Promise((resolve) => {
+    setTimeout(resolve, milliseconds);
+  });
 
 export async function devtoolsEndpoint(timeoutMs = 15000) {
   const profile = process.env.CHROME_USER_DATA_DIR;

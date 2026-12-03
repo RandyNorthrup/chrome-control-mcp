@@ -846,8 +846,14 @@ f.addEventListener('input', () => parent.postMessage({ cross: f.value.replace(/\
   return {
     origin,
     close: () =>
-      new Promise((resolve, reject) =>
-        server.close((error) => (error ? reject(error) : resolve())),
-      ),
+      new Promise((resolve, reject) => {
+        server.close((error) => {
+          if (error) {
+            reject(error);
+          } else {
+            resolve();
+          }
+        });
+      }),
   };
 }

@@ -104,17 +104,55 @@ export function storeManifest(manifest, { version, files }) {
   return rest;
 }
 
+const MAX_ZIP_ENTRIES = 0xffff;
+const MAX_ZIP32_SIZE = 0xffffffff;
+const MAX_ZIP_UNCOMPRESSED_BYTES = 128 * 1024 * 1024;
+
+function validateEntryName(name) {
+  if (
+    typeof name !== "string" ||
+    name.length === 0 ||
+    name.startsWith("/") ||
+    name.includes("\\") ||
+    name.includes("\0") ||
+    name.split("/").includes("..")
+  ) {
+    throw new StorePackageError(`unsafe zip entry name: ${String(name)}`);
+  }
+}
+
 // A zip archive of @p entries ([{name, data}]), each deflated unless that would not save space.
 export function zipEntries(entries) {
+  if (entries.length > MAX_ZIP_ENTRIES) {
+    throw new StorePackageError(
+      `zip has ${entries.length} entries; ZIP32 supports at most ${MAX_ZIP_ENTRIES}`,
+    );
+  }
   const locals = [];
   const centrals = [];
+  const seen = new Set();
   let offset = 0;
   for (const { name, data } of entries) {
+    validateEntryName(name);
+    if (seen.has(name)) {
+      throw new StorePackageError(`duplicate zip entry: ${name}`);
+    }
+    seen.add(name);
     const nameBytes = Buffer.from(name, "utf8");
+    if (nameBytes.length > MAX_ZIP_ENTRIES) {
+      throw new StorePackageError(`zip entry name too long: ${name}`);
+    }
+    if (data.length > MAX_ZIP32_SIZE) {
+      throw new StorePackageError(`${name}: entry exceeds ZIP32 size limit`);
+    }
     const deflated = zlib.deflateRawSync(data, { level: 9 });
     const stored = deflated.length >= data.length;
     const body = stored ? data : deflated;
     const crc = zlib.crc32(data);
+
+    if (offset > MAX_ZIP32_SIZE) {
+      throw new StorePackageError("zip archive exceeds ZIP32 offset limit");
+    }
 
     const local = Buffer.alloc(LOCAL_HEADER_SIZE);
     local.writeUInt32LE(LOCAL_HEADER, 0);
@@ -148,6 +186,9 @@ export function zipEntries(entries) {
     offset += LOCAL_HEADER_SIZE + nameBytes.length + body.length;
   }
   const directory = Buffer.concat(centrals);
+  if (offset > MAX_ZIP32_SIZE || directory.length > MAX_ZIP32_SIZE) {
+    throw new StorePackageError("zip archive exceeds ZIP32 size limit");
+  }
   const end = Buffer.alloc(END_OF_CENTRAL_SIZE);
   end.writeUInt32LE(END_OF_CENTRAL, 0);
   end.writeUInt16LE(entries.length, 8);
@@ -161,39 +202,83 @@ export function zipEntries(entries) {
 // through its central directory and checked against each entry's CRC.
 export function readZip(bytes) {
   const endAt = bytes.lastIndexOf(Buffer.from([0x50, 0x4b, 0x05, 0x06]));
-  if (endAt < 0) {
+  if (endAt < 0 || endAt + END_OF_CENTRAL_SIZE > bytes.length) {
     throw new StorePackageError("not a zip: no end of central directory");
   }
   const count = bytes.readUInt16LE(endAt + 10);
   let at = bytes.readUInt32LE(endAt + 16);
   const entries = [];
+  let totalUncompressed = 0;
   for (let i = 0; i < count; i += 1) {
-    if (bytes.readUInt32LE(at) !== CENTRAL_HEADER) {
+    if (
+      at + CENTRAL_HEADER_SIZE > bytes.length ||
+      bytes.readUInt32LE(at) !== CENTRAL_HEADER
+    ) {
       throw new StorePackageError(`central directory entry ${i} is malformed`);
     }
     const method = bytes.readUInt16LE(at + 10);
     const crc = bytes.readUInt32LE(at + 16);
     const compressed = bytes.readUInt32LE(at + 20);
+    const uncompressed = bytes.readUInt32LE(at + 24);
     const nameLength = bytes.readUInt16LE(at + 28);
     const extraLength = bytes.readUInt16LE(at + 30);
     const commentLength = bytes.readUInt16LE(at + 32);
     const localAt = bytes.readUInt32LE(at + 42);
+    const nextCentral =
+      at + CENTRAL_HEADER_SIZE + nameLength + extraLength + commentLength;
+    if (nextCentral > bytes.length) {
+      throw new StorePackageError(`central directory entry ${i} is truncated`);
+    }
     const name = bytes.toString(
       "utf8",
       at + CENTRAL_HEADER_SIZE,
       at + CENTRAL_HEADER_SIZE + nameLength,
     );
+    validateEntryName(name);
+    if (
+      localAt + LOCAL_HEADER_SIZE > bytes.length ||
+      bytes.readUInt32LE(localAt) !== LOCAL_HEADER
+    ) {
+      throw new StorePackageError(`${name}: malformed local file header`);
+    }
     const localName = bytes.readUInt16LE(localAt + 26);
     const localExtra = bytes.readUInt16LE(localAt + 28);
     const start = localAt + LOCAL_HEADER_SIZE + localName + localExtra;
+    if (start + compressed > bytes.length) {
+      throw new StorePackageError(`${name}: compressed data is truncated`);
+    }
+    if (
+      uncompressed > MAX_ZIP_UNCOMPRESSED_BYTES ||
+      totalUncompressed + uncompressed > MAX_ZIP_UNCOMPRESSED_BYTES
+    ) {
+      throw new StorePackageError(`${name}: uncompressed size exceeds cap`);
+    }
     const body = bytes.subarray(start, start + compressed);
-    const data =
-      method === METHOD_STORED ? Buffer.from(body) : zlib.inflateRawSync(body);
+    let data;
+    if (method === METHOD_STORED) {
+      data = Buffer.from(body);
+    } else if (method === METHOD_DEFLATED) {
+      try {
+        data = zlib.inflateRawSync(body, { maxOutputLength: uncompressed });
+      } catch (error) {
+        throw new StorePackageError(
+          `${name}: inflate failed: ${error.message}`,
+        );
+      }
+    } else {
+      throw new StorePackageError(
+        `${name}: unsupported compression method ${method}`,
+      );
+    }
+    if (data.length !== uncompressed) {
+      throw new StorePackageError(`${name}: uncompressed size mismatch`);
+    }
     if (zlib.crc32(data) !== crc) {
       throw new StorePackageError(`${name}: CRC mismatch`);
     }
+    totalUncompressed += data.length;
     entries.push({ name, data });
-    at += CENTRAL_HEADER_SIZE + nameLength + extraLength + commentLength;
+    at = nextCentral;
   }
   return entries;
 }

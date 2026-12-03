@@ -11,13 +11,12 @@ const MAX_PROFILE_NAME_CHARS = 64;
 // Printable text only, whitespace collapsed, bounded: the same rule the service worker and the
 // server apply, so what is saved here is what agents see.
 function cleanName(value) {
-  return Array.from(typeof value === "string" ? value : "")
+  const cleaned = Array.from(typeof value === "string" ? value : "")
     .filter((ch) => !/[\p{C}\p{Zl}\p{Zp}]/u.test(ch))
     .join("")
     .replace(/\s+/g, " ")
-    .trim()
-    .slice(0, MAX_PROFILE_NAME_CHARS)
     .trim();
+  return Array.from(cleaned).slice(0, MAX_PROFILE_NAME_CHARS).join("").trim();
 }
 
 async function loadState() {
@@ -47,7 +46,11 @@ function render(state) {
   document.getElementById("name").value = state.custom;
   document.getElementById("name").placeholder = state.email || state.generated;
   document.getElementById("current").textContent = currentName(state);
-  document.getElementById("clear").disabled = !state.custom;
+  const clear = document.getElementById("clear");
+  clear.textContent = state.email
+    ? "Use the account email"
+    : "Use the default name";
+  clear.disabled = !state.custom;
 }
 
 async function saveName(raw) {
@@ -61,27 +64,46 @@ async function saveName(raw) {
 }
 
 async function refresh(message) {
-  render(await loadState());
+  const state = await loadState();
+  render(state);
   document.getElementById("status").textContent = message || "";
+  return state;
+}
+
+function showError(error) {
+  const text = (error && error.message) || String(error || "Unknown error");
+  document.getElementById("status").textContent =
+    `Could not update name: ${text}`;
 }
 
 function wireOptionsPage() {
   document.getElementById("save").addEventListener("click", async () => {
-    const name = await saveName(document.getElementById("name").value);
-    await refresh(
-      name ? `Saved. Agents now call this profile ${name}.` : "Name cleared.",
-    );
+    try {
+      const name = await saveName(document.getElementById("name").value);
+      await refresh(
+        name ? `Saved. Agents now call this profile ${name}.` : "Name cleared.",
+      );
+    } catch (error) {
+      showError(error);
+    }
   });
   document.getElementById("clear").addEventListener("click", async () => {
-    await saveName("");
-    await refresh("Name cleared; agents use the account email again.");
+    try {
+      await saveName("");
+      const state = await refresh("");
+      document.getElementById("status").textContent = state.email
+        ? "Name cleared; agents use the account email again."
+        : "Name cleared; agents use the default profile name.";
+    } catch (error) {
+      showError(error);
+    }
   });
   document.getElementById("name").addEventListener("keydown", (event) => {
     if (event.key === "Enter") {
       document.getElementById("save").click();
     }
   });
-  void refresh();
+  refresh().catch(showError);
 }
 
 if (typeof document !== "undefined" && document.getElementById("save")) {

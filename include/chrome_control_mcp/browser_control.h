@@ -69,9 +69,12 @@ public:
   /// ancestor check via the pipe server's Options.
   explicit BrowserControl(BrowserBridgePipeServer::Options options = {})
       : pipe_(std::move(options)) {}
+  ~BrowserControl() = default;
 
   BrowserControl(const BrowserControl &) = delete;
   BrowserControl &operator=(const BrowserControl &) = delete;
+  BrowserControl(BrowserControl &&) = delete;
+  BrowserControl &operator=(BrowserControl &&) = delete;
 
   /// Start the pipe server (create the hardened pipe + publish the rendezvous
   /// record). Returns false with @p error set on failure; the MCP server then
@@ -232,6 +235,9 @@ private:
   /// The connection the agent's last routed call went to: where a call naming
   /// no tab goes, since that is where its current tab is.
   quint64 current_connection_{0};
+  /// The connection currently running a screen recording started via
+  /// browser_record_start, so browser_record_stop reaches the right profile.
+  quint64 recording_connection_{0};
   /// The connection the call now being made went to, for the guidance an
   /// unknown command from an older extension gets.
   quint64 last_route_{0};

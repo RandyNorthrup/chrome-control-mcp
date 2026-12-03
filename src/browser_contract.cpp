@@ -8,9 +8,13 @@
 #include <QRegularExpression>
 #include <QSet>
 #include <QStringList>
+#include <QStringView>
+#include <QUrl>
 #include <QVector>
 
 #include <algorithm>
+#include <chrono>
+#include <cmath>
 #include <limits>
 #include <numeric>
 #include <optional>
@@ -80,26 +84,41 @@ constexpr int kMaxOutlineChars = 2'000'000;
 constexpr qint64 kMaxReadChars = 200'000;
 constexpr qsizetype kMaxSelectorChars = 1000;
 
+// Truncate @p value to at most @p cap UTF-16 code units without splitting a
+// UTF-16 surrogate pair, then append ASCII "...".
+QString truncateWithEllipsis(QString value, int cap) {
+  if (value.size() <= cap) {
+    return value;
+  }
+  qsizetype cut = cap;
+  if (cut > 0 && value.at(cut - 1).isHighSurrogate()) {
+    --cut;
+  }
+  return value.left(cut) + QLatin1String("...");
+}
+
 // Collapse to a single line and length-cap an untrusted string. simplified()
 // strips newlines/tabs, which is what stops a hostile role/title/url from
 // forging extra outline lines or fake [ref=...] entries in the model-facing
 // text.
 QString oneLine(const QString &raw, int cap) {
-  QString value = raw.simplified();
-  if (value.size() > cap) {
-    value = value.left(cap) + QLatin1String("...");
-  }
-  return value;
+  return truncateWithEllipsis(raw.simplified(), cap);
 }
 
 QString escapeName(const QString &raw) {
   QString name = raw.simplified(); // collapse internal whitespace + trim
   name.replace(QLatin1Char('\\'), QLatin1String("\\\\"));
   name.replace(QLatin1Char('"'), QLatin1String("\\\""));
-  if (name.size() > kMaxNameChars) {
-    name = name.left(kMaxNameChars) + QLatin1String("...");
-  }
-  return name;
+  return truncateWithEllipsis(std::move(name), kMaxNameChars);
+}
+
+// Sanitize a page-derived ARIA role before storing it in ref_index or rendering
+// it into the outline: strips brackets so a hostile role can never forge
+// "[ref=eN]" markers.
+QString sanitizeRole(const QString &raw) {
+  QString role = escapeName(raw);
+  role.remove(QLatin1Char('[')).remove(QLatin1Char(']'));
+  return role.isEmpty() ? QStringLiteral("generic") : role;
 }
 
 // A backendNodeId is only usable if it is a positive JSON integer. A hostile
@@ -111,7 +130,7 @@ bool asBackendId(const QJsonValue &value, qint64 *out) {
     return false;
   }
   const double raw = value.toDouble();
-  if (raw < 1.0 ||
+  if (!std::isfinite(raw) || raw < 1.0 ||
       raw > kMaxExactIntegerDouble) { // stay within exact-integer double range
     return false;
   }
@@ -206,8 +225,10 @@ bool nodeIsRenderable(const QJsonObject &node, bool interactable,
   }
   if (node.contains(QStringLiteral("bounds"))) {
     const QJsonObject bounds = node.value(QStringLiteral("bounds")).toObject();
-    if (bounds.value(QStringLiteral("width")).toInt() <= 0 ||
-        bounds.value(QStringLiteral("height")).toInt() <= 0) {
+    const double width = bounds.value(QStringLiteral("width")).toDouble();
+    const double height = bounds.value(QStringLiteral("height")).toDouble();
+    if (!std::isfinite(width) || !std::isfinite(height) || width <= 0.0 ||
+        height <= 0.0) {
       return false;
     }
   }
@@ -805,7 +826,12 @@ QString resolveRef(const QJsonObject &args, const QJsonObject &ref_index,
   }
   const QString ref = ref_value.toString();
   if (ref.isEmpty()) {
-    return required ? QStringLiteral("ref is required") : QString();
+    if (required) {
+      return QStringLiteral("ref is required");
+    }
+    return args.contains(QStringLiteral("ref"))
+               ? QStringLiteral("ref must be a non-empty element ref")
+               : QString();
   }
   if (!ref_index.contains(ref)) {
     return QStringLiteral(
@@ -828,7 +854,8 @@ QString resolveRef(const QJsonObject &args, const QJsonObject &ref_index,
 // out-of-range magnitude to a real coordinate (often 0) -- exactly the
 // (0,0)-click hazard the win32 side already guards against.
 bool isRepresentableInt(double raw) {
-  return raw >= static_cast<double>(std::numeric_limits<int>::min()) &&
+  return std::isfinite(raw) &&
+         raw >= static_cast<double>(std::numeric_limits<int>::min()) &&
          raw <= static_cast<double>(std::numeric_limits<int>::max()) &&
          static_cast<double>(static_cast<int>(raw)) == raw;
 }
@@ -848,8 +875,9 @@ QString argTypeMismatch(const QString &key, const QString &type,
                : QStringLiteral("%1 must be an integer within range").arg(key);
   }
   if (type == QLatin1String("number")) {
-    return value.isDouble() ? QString()
-                            : QStringLiteral("%1 must be a number").arg(key);
+    return (value.isDouble() && std::isfinite(value.toDouble()))
+               ? QString()
+               : QStringLiteral("%1 must be a number").arg(key);
   }
   if (type == QLatin1String("bool")) {
     return value.isBool() ? QString()
@@ -1114,10 +1142,11 @@ QString applyAgentName(const QJsonObject &arguments, QJsonObject &command) {
   return QString();
 }
 
-// A profile named by a call: a string of printable characters, 1 to 254 of
-// them after trimming. It is the server's to route by and never reaches the
-// extension, so it is checked here and not copied into the command. Empty on
-// success.
+// A profile named by a call: a string of printable characters, 1 to 254 code
+// points after trimming (rejecting control characters, bidi format controls,
+// line/paragraph separators, and lone surrogates, matching applyAgentName). It
+// is the server's to route by and never reaches the extension, so it is checked
+// here and not copied into the command. Empty on success.
 QString checkProfileArg(const QJsonObject &arguments) {
   if (!arguments.contains(QStringLiteral("profile"))) {
     return QString();
@@ -1127,15 +1156,23 @@ QString checkProfileArg(const QJsonObject &arguments) {
     return QStringLiteral("profile must be a string");
   }
   const QString profile = value.toString().trimmed();
-  if (profile.isEmpty() || profile.size() > kMaxProfileArgChars) {
+  qsizetype characters = 0;
+  for (qsizetype i = 0; i < profile.size(); ++i) {
+    char32_t point = profile.at(i).unicode();
+    if (QChar::isHighSurrogate(point) && i + 1 < profile.size() &&
+        profile.at(i + 1).isLowSurrogate()) {
+      point = QChar::surrogateToUcs4(profile.at(i), profile.at(i + 1));
+      ++i;
+    }
+    if (!agentNameCharIsPrintable(point)) {
+      return QStringLiteral("profile must contain only printable characters "
+                            "(no control characters)");
+    }
+    ++characters;
+  }
+  if (characters < 1 || characters > kMaxProfileArgChars) {
     return QStringLiteral("profile must be 1 to %1 characters after trimming")
         .arg(kMaxProfileArgChars);
-  }
-  if (std::any_of(profile.cbegin(), profile.cend(), [](QChar ch) {
-        return !ch.isPrint() && !ch.isSurrogate();
-      })) {
-    return QStringLiteral("profile must contain only printable characters (no "
-                          "control characters)");
   }
   return QString();
 }
@@ -1201,20 +1238,62 @@ bool hasDriveLetterPrefix(const QString &filename) {
          filename.at(1) == QLatin1Char(':');
 }
 
-// A download filename is constrained only when non-empty after trimming: it
-// must be a relative name, rejecting a leading drive letter, a leading '/' or
-// '\\', or a ".." anywhere. Empty on success.
-QString downloadFilenameError(const QString &filename) {
+// A download or recording filename is constrained when non-empty after
+// trimming: it must be a relative name, rejecting a leading drive letter, a
+// leading '/' or '\\', a ".." anywhere, ':' (drive/ADS), or control/format
+// characters. Empty on success.
+QString downloadFilenameError(const QString &filename, const QString &tool) {
   if (filename.isEmpty()) {
     return QString();
   }
   const QChar first = filename.at(0);
   if (hasDriveLetterPrefix(filename) || first == QLatin1Char('/') ||
-      first == QLatin1Char('\\') || filename.contains(QStringLiteral(".."))) {
-    return QStringLiteral(
-        "browser_download filename must be a relative name without '..'");
+      first == QLatin1Char('\\') || filename.contains(QStringLiteral("..")) ||
+      filename.contains(QLatin1Char(':'))) {
+    return QStringLiteral("%1 filename must be a relative name without '..'")
+        .arg(tool);
+  }
+  for (const QChar ch : filename) {
+    if (ch.unicode() < 0x20 || ch.unicode() == 0x7F ||
+        ch.category() == QChar::Other_Format) {
+      return QStringLiteral("%1 filename must not contain control characters")
+          .arg(tool);
+    }
   }
   return QString();
+}
+
+// Validate navigation URLs at the contract boundary in lockstep with
+// background.js normalizeUrl: only http(s) URLs with a host or bare hostnames
+// (e.g. "example.com/path") are permitted; javascript:/data:/file:/chrome: and
+// control characters are rejected before reaching the extension.
+QString navigationUrlError(const QString &raw, const QString &tool,
+                           bool required) {
+  const QString url = raw.trimmed();
+  if (url.isEmpty()) {
+    return required ? QStringLiteral("%1 needs an http(s) url").arg(tool)
+                    : QString();
+  }
+  for (const QChar ch : url) {
+    if (ch.unicode() < 0x20 || ch.unicode() == 0x7F) {
+      return QStringLiteral("%1 url must not contain control characters")
+          .arg(tool);
+    }
+  }
+  if (url.startsWith(QLatin1String("http://"), Qt::CaseInsensitive) ||
+      url.startsWith(QLatin1String("https://"), Qt::CaseInsensitive)) {
+    const QUrl parsed(url, QUrl::StrictMode);
+    if (!parsed.isValid() || parsed.host().isEmpty()) {
+      return QStringLiteral("%1 needs a valid http(s) url").arg(tool);
+    }
+    return QString();
+  }
+  static const QRegularExpression kBareHost(QRegularExpression::anchoredPattern(
+      QStringLiteral("[A-Za-z0-9_.-]+\\.[A-Za-z]{2,}(?:[/:?#].*)?")));
+  if (kBareHost.match(url).hasMatch()) {
+    return QString();
+  }
+  return QStringLiteral("%1 needs an http(s) url").arg(tool);
 }
 
 QString applyDownloadExtra(const QJsonObject &arguments) {
@@ -1225,7 +1304,40 @@ QString applyDownloadExtra(const QJsonObject &arguments) {
   }
   const QString filename =
       arguments.value(QStringLiteral("filename")).toString().trimmed();
-  return downloadFilenameError(filename);
+  return downloadFilenameError(filename, QStringLiteral("browser_download"));
+}
+
+QString applyHoverExtra(const QJsonObject &arguments) {
+  const bool has_ref = arguments.contains(QStringLiteral("ref"));
+  const bool has_x = arguments.contains(QStringLiteral("x"));
+  const bool has_y = arguments.contains(QStringLiteral("y"));
+  if (has_x != has_y) {
+    return QStringLiteral(
+        "browser_hover requires both x and y when hovering by coordinates");
+  }
+  if (has_ref && has_x) {
+    return QStringLiteral("browser_hover takes ref or x/y, not both");
+  }
+  if (!has_ref && !has_x) {
+    return QStringLiteral("browser_hover requires ref or x/y");
+  }
+  return QString();
+}
+
+QString applyScreenshotExtra(const QJsonObject &arguments) {
+  for (const QString &key :
+       {QStringLiteral("width"), QStringLiteral("height")}) {
+    if (!arguments.contains(key)) {
+      continue;
+    }
+    const int dim = arguments.value(key).toInt(0);
+    if (dim < 1 || dim > static_cast<int>(kMaxScreenshotCoordinate)) {
+      return QStringLiteral("%1 must be between 1 and %2")
+          .arg(key)
+          .arg(static_cast<int>(kMaxScreenshotCoordinate));
+    }
+  }
+  return QString();
 }
 
 // browser_upload's `paths`. Validated here and deliberately NOT copied into the
@@ -1417,6 +1529,32 @@ QString applyToolExtras(const QString &tool, const QJsonObject &arguments,
       return profile;
     }
   }
+  if (tool == QLatin1String("browser_navigate")) {
+    return navigationUrlError(arguments.value(QStringLiteral("url")).toString(),
+                              tool, true);
+  }
+  if (tool == QLatin1String("browser_new_tab") ||
+      tool == QLatin1String("browser_window")) {
+    if (arguments.contains(QStringLiteral("url"))) {
+      const QString url_err = navigationUrlError(
+          arguments.value(QStringLiteral("url")).toString(), tool, false);
+      if (!url_err.isEmpty()) {
+        return url_err;
+      }
+    }
+  }
+  if (tool == QLatin1String("browser_hover")) {
+    return applyHoverExtra(arguments);
+  }
+  if (tool == QLatin1String("browser_screenshot")) {
+    return applyScreenshotExtra(arguments);
+  }
+  if (tool == QLatin1String("browser_record_start")) {
+    const QString filename =
+        arguments.value(QStringLiteral("filename")).toString().trimmed();
+    return downloadFilenameError(filename,
+                                 QStringLiteral("browser_record_start"));
+  }
   if (tool == QLatin1String("browser_find")) {
     FindQuery query;
     return findQueryFrom(arguments, &query);
@@ -1426,6 +1564,13 @@ QString applyToolExtras(const QString &tool, const QJsonObject &arguments,
     return outlineOptionsFrom(arguments, &options);
   }
   if (tool == QLatin1String("browser_read")) {
+    if (arguments.contains(QStringLiteral("format"))) {
+      const QString fmt = arguments.value(QStringLiteral("format")).toString();
+      if (fmt != QLatin1String("text") && fmt != QLatin1String("html")) {
+        return QStringLiteral(
+            "browser_read format must be \"text\" or \"html\".");
+      }
+    }
     ReadRequest request;
     QString error = readRequestFrom(arguments, &request);
     if (error.isEmpty()) {
@@ -1468,48 +1613,59 @@ QString applyToolExtras(const QString &tool, const QJsonObject &arguments,
 // the ref/to_ref endpoints, tab_id for a command that takes one, and
 // browser_select's `values`. Mirrors the additionalProperties:false the schema
 // advertises so a caller cannot smuggle an unmodeled key past this layer.
-QSet<QString> allowedArgKeys(const QString &tool, const CmdSpec &spec) {
-  QSet<QString> allowed;
-  if (spec.m_ref_mode != QLatin1String("none")) {
-    allowed.insert(QStringLiteral("ref"));
-  }
-  if (acceptsTabId(spec.m_cmd)) {
-    allowed.insert(tabIdArgSpec().m_key);
-  }
-  for (const ArgSpec &arg : spec.m_args) {
-    allowed.insert(arg.m_key);
-  }
-  if (takesActionSnapshot(spec.m_cmd)) {
-    allowed.insert(actionSnapshotArgSpec().m_key);
-  }
-  if (tool == QLatin1String("browser_fill_form")) {
-    allowed.insert(QStringLiteral("fields"));
-  }
-  if (tool == QLatin1String("browser_drag")) {
-    allowed.insert(QStringLiteral("to_ref"));
-  }
-  if (tool == QLatin1String("browser_select")) {
-    allowed.insert(QStringLiteral("values"));
-  }
-  if (tool == QLatin1String("browser_upload") ||
-      tool == QLatin1String("browser_clipboard")) {
-    allowed.insert(QStringLiteral("paths"));
-  }
-  if (takesAgentName(tool)) {
-    allowed.insert(QStringLiteral("agent"));
-  }
-  if (takesProfile(tool)) {
-    allowed.insert(QStringLiteral("profile"));
-  }
-  return allowed;
+const QSet<QString> &allowedArgKeys(const QString &tool) {
+  static const QHash<QString, QSet<QString>> kAllowedByTool = [] {
+    QHash<QString, QSet<QString>> map;
+    const auto &specs = commandSpecs();
+    for (auto it = specs.cbegin(); it != specs.cend(); ++it) {
+      const QString &name = it.key();
+      const CmdSpec &spec = it.value();
+      QSet<QString> allowed;
+      if (spec.m_ref_mode != QLatin1String("none")) {
+        allowed.insert(QStringLiteral("ref"));
+      }
+      if (acceptsTabId(spec.m_cmd)) {
+        allowed.insert(tabIdArgSpec().m_key);
+      }
+      for (const ArgSpec &arg : spec.m_args) {
+        allowed.insert(arg.m_key);
+      }
+      if (takesActionSnapshot(spec.m_cmd)) {
+        allowed.insert(actionSnapshotArgSpec().m_key);
+      }
+      if (name == QLatin1String("browser_fill_form")) {
+        allowed.insert(QStringLiteral("fields"));
+      }
+      if (name == QLatin1String("browser_drag")) {
+        allowed.insert(QStringLiteral("to_ref"));
+      }
+      if (name == QLatin1String("browser_select")) {
+        allowed.insert(QStringLiteral("values"));
+      }
+      if (name == QLatin1String("browser_upload") ||
+          name == QLatin1String("browser_clipboard")) {
+        allowed.insert(QStringLiteral("paths"));
+      }
+      if (takesAgentName(name)) {
+        allowed.insert(QStringLiteral("agent"));
+      }
+      if (takesProfile(name)) {
+        allowed.insert(QStringLiteral("profile"));
+      }
+      map.insert(name, allowed);
+    }
+    return map;
+  }();
+  static const QSet<QString> kEmpty;
+  const auto it = kAllowedByTool.constFind(tool);
+  return it != kAllowedByTool.constEnd() ? it.value() : kEmpty;
 }
 
 // Reject an argument object carrying any key the tool does not model. Fails
 // closed rather than ignoring the extra: an unknown key is a malformed call
 // (typo, wrong tool, injection attempt), not something to silently drop.
-QString rejectUnknownArgs(const QString &tool, const CmdSpec &spec,
-                          const QJsonObject &args) {
-  const QSet<QString> allowed = allowedArgKeys(tool, spec);
+QString rejectUnknownArgs(const QString &tool, const QJsonObject &args) {
+  const QSet<QString> &allowed = allowedArgKeys(tool);
   for (auto it = args.constBegin(); it != args.constEnd(); ++it) {
     if (!allowed.contains(it.key())) {
       return QStringLiteral("Unknown argument '%1' for %2").arg(it.key(), tool);
@@ -1981,8 +2137,11 @@ void appendPointerTools(QJsonArray &tools) {
                                  "Screenshot y, for an element with no ref."))},
               {QStringLiteral("duration_ms"),
                typedProperty(QStringLiteral("integer"),
-                             QStringLiteral("Dwell time in ms (optional)."))}},
-          QJsonArray{QStringLiteral("ref")})));
+                             QStringLiteral("Dwell time in ms (optional)."))},
+              {QStringLiteral("modifiers"),
+               stringProperty(
+                   QStringLiteral("e.g. \"Control+Shift\" (optional)."))}},
+          QJsonArray{})));
   tools.append(toolEntry(
       QStringLiteral("browser_drag"),
       QStringLiteral(
@@ -2879,6 +3038,7 @@ struct RawLine {
   QString role;
   QString name;
   QString ref;
+  QString state_suffix;
   int raw_depth{0};
   bool interactable{false};
 };
@@ -2895,9 +3055,8 @@ QString nodeLineText(const RawLine &raw) {
   if (!raw.ref.isEmpty()) {
     line += QStringLiteral(" [ref=") + raw.ref + QLatin1Char(']');
   }
-  const QString suffix = stateSuffix(raw.node);
-  if (!suffix.isEmpty()) {
-    line += QLatin1Char(' ') + suffix;
+  if (!raw.state_suffix.isEmpty()) {
+    line += QLatin1Char(' ') + raw.state_suffix;
   }
   return line;
 }
@@ -2932,12 +3091,20 @@ bool repeatsParentName(const RawLine &line, const RawLine &parent) {
 bool isBareWrapper(const RawLine &line) {
   return line.ref.isEmpty() && !line.interactable && line.name.isEmpty() &&
          !roleIsHeading(line.role) && !roleIsContainer(line.role) &&
-         stateSuffix(line.node).isEmpty();
+         line.state_suffix.isEmpty();
 }
 
-QString indentFor(int depth) {
-  return QString(static_cast<qsizetype>(depth) * kSpacesPerIndentLevel,
-                 QLatin1Char(' '));
+// Visual indentation clamped to kMaxIndentDepth levels (40 spaces) without
+// clamping logical tree depth, returning a zero-allocation view.
+QStringView indentFor(int depth) {
+  static constexpr QStringView kSpaces(
+      u"                                        ");
+  static_assert(kSpaces.size() == static_cast<qsizetype>(kMaxIndentDepth) *
+                                      kSpacesPerIndentLevel);
+  const qsizetype clamped =
+      static_cast<qsizetype>(std::clamp(depth, 0, kMaxIndentDepth)) *
+      kSpacesPerIndentLevel;
+  return kSpaces.first(clamped);
 }
 
 // Each record's nearest renderable ancestor, from the raw depths: records
@@ -3003,9 +3170,10 @@ QVector<SnapshotLine> slimLines(const QVector<RawLine> &raw) {
                 kMaxValueChars);
     line.ref = raw.at(i).ref;
     line.parent = up < 0 ? -1 : line_of.at(up);
-    line.depth =
-        up < 0 ? 0
-               : std::min(lines.at(line_of.at(up)).depth + 1, kMaxIndentDepth);
+    // Keep unclamped logical depth so subtree and depth-option checks stay
+    // faithful on deeply nested DOMs; only visual indentation is clamped in
+    // indentFor().
+    line.depth = up < 0 ? 0 : lines.at(line_of.at(up)).depth + 1;
     line.interactable = raw.at(i).interactable;
     line.offscreen = raw.at(i).node.value(QStringLiteral("offscreen")).toBool();
     line_of.replace(i, lines.size());
@@ -3113,7 +3281,7 @@ QVector<Elision> elisionCandidates(const QVector<OutlineEntry> &entries,
                     elisionRef(entries, view, elision))
             .size() +
         (elision.own_line
-             ? entries.at(elision.first).depth * kSpacesPerIndentLevel + 6
+             ? indentFor(entries.at(elision.first).depth).size() + 6
              : 0);
     elision.saved =
         chars_before.at(elision.end) - chars_before.at(elision.first) - stub;
@@ -3199,8 +3367,11 @@ QString elideOutline(const QVector<OutlineEntry> &entries,
     if (total <= max_chars) {
       break;
     }
-    if (hidden.at(elision.first) ||
-        (!elision.own_line && hidden.at(elision.anchor))) {
+    const bool overlaps = (!elision.own_line && hidden.at(elision.anchor)) ||
+                          std::any_of(hidden.cbegin() + elision.first,
+                                      hidden.cbegin() + elision.end,
+                                      [](bool is_hidden) { return is_hidden; });
+    if (overlaps) {
       continue;
     }
     std::fill(hidden.begin() + elision.first, hidden.begin() + elision.end,
@@ -3218,19 +3389,23 @@ QString elideOutline(const QVector<OutlineEntry> &entries,
                        elisionRef(entries, view, elision));
   };
   QString text;
+  text.reserve(std::min<qsizetype>(chars_before.at(count), max_chars + 256));
   for (qsizetype i = 0; i < count; ++i) {
     if (line_stub.at(i) >= 0) {
-      text += indentFor(entries.at(i).depth) + QStringLiteral("- ...") +
-              stubFor(line_stub.at(i)) + QLatin1Char('\n');
+      text.append(indentFor(entries.at(i).depth));
+      text.append(QLatin1String("- ..."));
+      text.append(stubFor(line_stub.at(i)));
+      text.append(QLatin1Char('\n'));
     }
     if (hidden.at(i)) {
       continue;
     }
     if (tail_stub.at(i) >= 0) {
-      text += entries.at(i).rendered.chopped(1) + stubFor(tail_stub.at(i)) +
-              QLatin1Char('\n');
+      text.append(entries.at(i).rendered.chopped(1));
+      text.append(stubFor(tail_stub.at(i)));
+      text.append(QLatin1Char('\n'));
     } else {
-      text += entries.at(i).rendered;
+      text.append(entries.at(i).rendered);
     }
   }
   if (text.size() > max_chars) {
@@ -3321,10 +3496,96 @@ bool wordBounded(const QString &haystack, qsizetype at, qsizetype length) {
          (after >= haystack.size() || !haystack.at(after).isLetterOrNumber());
 }
 
+// Compile a caller-supplied browser_find regex with ReDoS defenses: reject
+// PCRE2 control verbs, backreferences, and recursion/subroutine calls, and
+// prepend PCRE2 match/depth limits so pathological patterns cannot hang the
+// MCP server thread.
+std::optional<QRegularExpression> compileFindRegex(const QString &pattern,
+                                                   QString *error) {
+  // Scan unescaped tokens for PCRE2 verbs (*...), backreferences (\1..\9, \g,
+  // \k), and recursion/subroutine calls ((?R, (?0..(?9, (?&, (?P>, (?+, (?-).
+  bool in_char_class = false;
+  for (qsizetype i = 0; i < pattern.size(); ++i) {
+    const QChar ch = pattern.at(i);
+    if (ch == QLatin1Char('\\')) {
+      if (i + 1 < pattern.size()) {
+        const QChar next = pattern.at(i + 1);
+        if (!in_char_class &&
+            ((next >= QLatin1Char('1') && next <= QLatin1Char('9')) ||
+             next == QLatin1Char('g') || next == QLatin1Char('k'))) {
+          if (error != nullptr) {
+            *error = QStringLiteral(
+                "regex backreferences are not supported in browser_find.");
+          }
+          return std::nullopt;
+        }
+        ++i;
+      }
+      continue;
+    }
+    if (ch == QLatin1Char('[')) {
+      in_char_class = true;
+      continue;
+    }
+    if (ch == QLatin1Char(']') && in_char_class) {
+      in_char_class = false;
+      continue;
+    }
+    if (in_char_class || ch != QLatin1Char('(') || i + 1 >= pattern.size()) {
+      continue;
+    }
+    const QChar next = pattern.at(i + 1);
+    if (next == QLatin1Char('*')) {
+      if (error != nullptr) {
+        *error = QStringLiteral(
+            "regex control verbs (*...) are not permitted in browser_find.");
+      }
+      return std::nullopt;
+    }
+    if (next == QLatin1Char('?') && i + 2 < pattern.size()) {
+      const QChar sub = pattern.at(i + 2);
+      const bool is_recursion =
+          sub == QLatin1Char('R') || sub == QLatin1Char('&') ||
+          sub == QLatin1Char('+') || sub == QLatin1Char('-') ||
+          (sub >= QLatin1Char('0') && sub <= QLatin1Char('9')) ||
+          (sub == QLatin1Char('P') && i + 3 < pattern.size() &&
+           pattern.at(i + 3) == QLatin1Char('>'));
+      if (is_recursion) {
+        if (error != nullptr) {
+          *error = QStringLiteral(
+              "regex recursion and subroutine calls are not supported in "
+              "browser_find.");
+        }
+        return std::nullopt;
+      }
+    }
+  }
+  const QString bounded =
+      QStringLiteral("(*LIMIT_MATCH=10000)(*LIMIT_DEPTH=200)") + pattern;
+  QRegularExpression compiled(
+      bounded, QRegularExpression::CaseInsensitiveOption |
+                   QRegularExpression::UseUnicodePropertiesOption |
+                   QRegularExpression::DontCaptureOption);
+  if (!compiled.isValid()) {
+    if (error != nullptr) {
+      const qsizetype prefix_len =
+          QStringLiteral("(*LIMIT_MATCH=10000)(*LIMIT_DEPTH=200)").size();
+      const qsizetype offset =
+          std::max<qsizetype>(0, compiled.patternErrorOffset() - prefix_len);
+      *error = QStringLiteral("regex does not compile: %1 (at character %2).")
+                   .arg(compiled.errorString(), QString::number(offset));
+    }
+    return std::nullopt;
+  }
+  return compiled;
+}
+
 // How well a normalised name matches a normalised needle: whole name, start,
 // a whole word, anywhere; and for a phrase, how many of its words the name
-// has. Zero is no match.
-int nameScore(const QString &name, const QString &needle, bool natural) {
+// has. Zero is no match. @p wanted_words is pre-split by matchLines() so the
+// word-boundary regex does not run once per DOM node.
+int nameScore(const QString &name, const QString &needle, bool natural,
+              const QStringList &wanted_words) {
   if (name.isEmpty() || needle.isEmpty()) {
     return 0;
   }
@@ -3338,24 +3599,18 @@ int nameScore(const QString &name, const QString &needle, bool natural) {
   if (at >= 0) {
     return wordBounded(name, at, needle.size()) ? kScoreWord : kScoreSubstring;
   }
-  if (!natural) {
-    return 0;
-  }
-  QStringList wanted = wordsOf(needle);
-  wanted.removeIf(
-      [](const QString &word) { return word.size() < kMinOverlapWordChars; });
-  if (wanted.isEmpty()) {
+  if (!natural || wanted_words.isEmpty()) {
     return 0;
   }
   const QStringList have = wordsOf(name);
   const auto matched = std::count_if(
-      wanted.cbegin(), wanted.cend(),
+      wanted_words.cbegin(), wanted_words.cend(),
       [&have](const QString &word) { return have.contains(word); });
-  if (matched * 2 < wanted.size()) {
+  if (matched * 2 < wanted_words.size()) {
     return 0;
   }
   return kScoreOverlapBase +
-         static_cast<int>(kScoreOverlapSpan * matched / wanted.size());
+         static_cast<int>(kScoreOverlapSpan * matched / wanted_words.size());
 }
 
 struct FindMatch {
@@ -3368,8 +3623,22 @@ struct FindMatch {
 QVector<FindMatch> matchLines(const SnapshotView &view, const QString &needle,
                               bool natural, const QRegularExpression *pattern,
                               const QSet<QString> &roles) {
+  QStringList wanted_words;
+  if (natural && !needle.isEmpty()) {
+    wanted_words = wordsOf(needle);
+    wanted_words.removeIf(
+        [](const QString &word) { return word.size() < kMinOverlapWordChars; });
+  }
+  constexpr auto kRegexBudget = std::chrono::milliseconds(300);
+  const auto regex_deadline =
+      pattern != nullptr ? std::chrono::steady_clock::now() + kRegexBudget
+                         : std::chrono::steady_clock::time_point{};
   QVector<FindMatch> matches;
   for (qsizetype i = 0; i < view.lines.size(); ++i) {
+    if (pattern != nullptr && (i % 32) == 0 &&
+        std::chrono::steady_clock::now() >= regex_deadline) {
+      break;
+    }
     const SnapshotLine &line = view.lines.at(i);
     if (!roles.isEmpty() && !roles.contains(line.role)) {
       continue;
@@ -3385,7 +3654,7 @@ QVector<FindMatch> matchLines(const SnapshotView &view, const QString &needle,
     } else if (needle.isEmpty()) {
       score = kScoreRoleOnly;
     } else {
-      score = nameScore(normalized(line.name), needle, natural);
+      score = nameScore(normalized(line.name), needle, natural, wanted_words);
       if (score == 0 && normalized(line.value).contains(needle)) {
         score = kScoreValue;
       }
@@ -3438,19 +3707,29 @@ QString findContext(const SnapshotView &view, qsizetype at) {
 }
 
 // The share of character pairs two strings have in common (Dice's
-// coefficient): 1 for the same text, 0 for nothing alike.
+// coefficient): 1 for the same text, 0 for nothing alike. Packs each 2-unit
+// UTF-16 bigram into a quint32 to avoid per-bigram QString heap allocations.
 double pairSimilarity(const QString &a, const QString &b) {
   if (a.size() < 2 || b.size() < 2) {
     return a == b ? 1.0 : 0.0;
   }
-  QHash<QString, int> pairs;
+  const auto bigram = [](const QString &s, qsizetype i) -> quint32 {
+    return (static_cast<quint32>(s.at(i).unicode()) << 16U) |
+           static_cast<quint32>(s.at(i + 1).unicode());
+  };
+  QHash<quint32, int> pairs;
+  pairs.reserve(a.size() - 1);
   for (qsizetype i = 0; i + 1 < a.size(); ++i) {
-    const QString pair = a.mid(i, 2);
-    pairs.insert(pair, pairs.value(pair) + 1);
+    const quint32 key = bigram(a, i);
+    if (const auto it = pairs.find(key); it != pairs.end()) {
+      ++it.value();
+    } else {
+      pairs.insert(key, 1);
+    }
   }
   int shared = 0;
   for (qsizetype i = 0; i + 1 < b.size(); ++i) {
-    const auto it = pairs.find(b.mid(i, 2));
+    const auto it = pairs.find(bigram(b, i));
     if (it != pairs.end() && it.value() > 0) {
       --it.value();
       ++shared;
@@ -3462,6 +3741,9 @@ double pairSimilarity(const QString &a, const QString &b) {
 // The names on the page nearest to what a find looked for, as a sentence;
 // empty when nothing is near.
 QString closestNames(const SnapshotView &view, const QString &needle) {
+  if (needle.isEmpty()) {
+    return {};
+  }
   struct Near {
     QString name;
     double similarity{0.0};
@@ -3511,6 +3793,8 @@ QString describeFind(const FindQuery &query) {
 bool commandIsTabScoped(const QString &cmd) {
   return tabScopedCommands().contains(cmd);
 }
+
+bool toolTakesProfile(const QString &tool) { return takesProfile(tool); }
 
 bool tabIdFromJson(const QJsonValue &value, qint64 *out) {
   qint64 id = 0;
@@ -3575,6 +3859,7 @@ SnapshotView renderSnapshot(const QJsonObject &capture,
   bool truncated = capture.value(QStringLiteral("truncated")).toBool();
   const QJsonArray nodes = capture.value(QStringLiteral("nodes")).toArray();
   QVector<RawLine> raw;
+  QSet<qint64> seen_backend_ids;
   int scanned = 0;
   for (const QJsonValue value : nodes) {
     if (scanned >= kMaxScanNodes) {
@@ -3596,14 +3881,18 @@ SnapshotView renderSnapshot(const QJsonObject &capture,
       truncated = true;
       break;
     }
+    const QString role =
+        sanitizeRole(node.value(QStringLiteral("role")).toString());
     // An interactable OR value-bearing node, or a container, with a valid
-    // integer backendNodeId gets a ref; otherwise it is shown for context but
-    // cannot be acted on.
+    // unique integer backendNodeId gets a ref; otherwise it is shown for
+    // context but cannot be acted on.
     qint64 backend_id = 0;
     QString ref;
     if (nodeIsRefWorthy(node, interactable) &&
-        asBackendId(node.value(QStringLiteral("backendNodeId")), &backend_id)) {
-      ref = carried.value(backend_id);
+        asBackendId(node.value(QStringLiteral("backendNodeId")), &backend_id) &&
+        !seen_backend_ids.contains(backend_id)) {
+      seen_backend_ids.insert(backend_id);
+      ref = carried.take(backend_id);
       if (ref.isEmpty()) {
         // Only a node never seen takes a new number, and it steps over every
         // name a carried ref has reserved. The carried name itself is already
@@ -3619,15 +3908,10 @@ SnapshotView renderSnapshot(const QJsonObject &capture,
       ++view.element_count;
       ref_index.insert(
           ref, QJsonObject{{QStringLiteral("backendNodeId"), backend_id},
-                           {QStringLiteral("role"),
-                            node.value(QStringLiteral("role")).toString()},
+                           {QStringLiteral("role"), role},
                            {QStringLiteral("name"), name}});
     }
-    QString role = escapeName(node.value(QStringLiteral("role")).toString());
-    if (role.isEmpty()) {
-      role = QStringLiteral("generic");
-    }
-    raw.append({node, role, name, ref,
+    raw.append({node, role, name, ref, stateSuffix(node),
                 std::max(0, node.value(QStringLiteral("depth")).toInt(0)),
                 interactable});
     ++emitted;
@@ -3645,13 +3929,19 @@ SnapshotView renderSnapshot(const QJsonObject &capture,
   appendOmittedFramesNote(capture, notes);
 
   view.lines = slimLines(raw);
-  const QString outline =
-      std::accumulate(view.lines.cbegin(), view.lines.cend(), QString(),
-                      [](QString text, const SnapshotLine &line) {
-                        return std::move(text) + indentFor(line.depth) +
-                               line.text + QLatin1Char('\n');
-                      });
-  view.outline = outline + notes;
+  qsizetype total_chars = notes.size();
+  for (const SnapshotLine &line : view.lines) {
+    total_chars += indentFor(line.depth).size() + line.text.size() + 1;
+  }
+  QString outline;
+  outline.reserve(total_chars);
+  for (const SnapshotLine &line : view.lines) {
+    outline.append(indentFor(line.depth));
+    outline.append(line.text);
+    outline.append(QLatin1Char('\n'));
+  }
+  outline.append(notes);
+  view.outline = std::move(outline);
   view.notes = std::move(notes);
   view.ref_index = std::move(ref_index);
   return view;
@@ -3662,19 +3952,30 @@ void markNewRefs(SnapshotView *view, const QSet<QString> &known) {
     if (line.ref.isEmpty() || known.contains(line.ref)) {
       continue;
     }
+    // Compute the exact ref tag offset from nodeLineText's structure
+    // ("- <role>" + optional " \"<name>\"" + " [ref=<ref>]") so a spoofed
+    // "[ref=eN]" substring inside the element's name or value is never matched.
+    const qsizetype expected_pos =
+        2 + line.role.size() + (line.name.isEmpty() ? 0 : line.name.size() + 3);
     const QString tag = QStringLiteral(" [ref=") + line.ref + QLatin1Char(']');
-    const qsizetype at = line.text.indexOf(tag);
-    if (at >= 0) {
-      line.text.insert(at + 1, QLatin1Char('*'));
+    if (expected_pos >= 0 && expected_pos + tag.size() <= line.text.size() &&
+        QStringView(line.text).sliced(expected_pos, tag.size()) == tag) {
+      line.text.insert(expected_pos + 1, QLatin1Char('*'));
     }
   }
-  const QString outline =
-      std::accumulate(view->lines.cbegin(), view->lines.cend(), QString(),
-                      [](QString text, const SnapshotLine &line) {
-                        return std::move(text) + indentFor(line.depth) +
-                               line.text + QLatin1Char('\n');
-                      });
-  view->outline = outline + view->notes;
+  qsizetype total_chars = view->notes.size();
+  for (const SnapshotLine &line : view->lines) {
+    total_chars += indentFor(line.depth).size() + line.text.size() + 1;
+  }
+  QString outline;
+  outline.reserve(total_chars);
+  for (const SnapshotLine &line : view->lines) {
+    outline.append(indentFor(line.depth));
+    outline.append(line.text);
+    outline.append(QLatin1Char('\n'));
+  }
+  outline.append(view->notes);
+  view->outline = std::move(outline);
 }
 
 QString outlineOptionsFrom(const QJsonObject &arguments, OutlineOptions *out) {
@@ -3775,19 +4076,25 @@ Outline renderOutline(const SnapshotView &view, const OutlineOptions &options) {
     OutlineEntry entry;
     entry.line = i;
     entry.parent = up < 0 ? -1 : entry_of.at(up);
-    entry.depth = up < 0 ? 0
-                         : std::min(entries.at(entry_of.at(up)).depth + 1,
-                                    kMaxIndentDepth);
-    entry.rendered =
-        indentFor(entry.depth) + view.lines.at(i).text + QLatin1Char('\n');
+    entry.depth = up < 0 ? 0 : entries.at(entry_of.at(up)).depth + 1;
+    const QStringView indent = indentFor(entry.depth);
+    entry.rendered.reserve(indent.size() + view.lines.at(i).text.size() + 1);
+    entry.rendered.append(indent);
+    entry.rendered.append(view.lines.at(i).text);
+    entry.rendered.append(QLatin1Char('\n'));
     entry_of.replace(i, entries.size());
-    entries.append(entry);
+    entries.append(std::move(entry));
   }
   out.shown = static_cast<int>(entries.size());
-  QString text = std::accumulate(entries.cbegin(), entries.cend(), QString(),
-                                 [](QString joined, const OutlineEntry &entry) {
-                                   return std::move(joined) + entry.rendered;
-                                 });
+  qsizetype total_chars = 0;
+  for (const OutlineEntry &entry : entries) {
+    total_chars += entry.rendered.size();
+  }
+  QString text;
+  text.reserve(total_chars);
+  for (const OutlineEntry &entry : entries) {
+    text.append(entry.rendered);
+  }
   if (options.max_chars > 0 && text.size() > options.max_chars) {
     text = elideOutline(entries, view, options.max_chars);
   }
@@ -3831,13 +4138,9 @@ QString findQueryFrom(const QJsonObject &arguments, FindQuery *out) {
         .arg(kMaxFindTextChars);
   }
   if (!query.regex.isEmpty()) {
-    const QRegularExpression compiled(
-        query.regex, QRegularExpression::CaseInsensitiveOption |
-                         QRegularExpression::UseUnicodePropertiesOption);
-    if (!compiled.isValid()) {
-      return QStringLiteral("regex does not compile: %1 (at character %2).")
-          .arg(compiled.errorString(),
-               QString::number(compiled.patternErrorOffset()));
+    QString regex_error;
+    if (!compileFindRegex(query.regex, &regex_error).has_value()) {
+      return regex_error;
     }
   }
   query.role =
@@ -3870,7 +4173,9 @@ QString renderFind(const SnapshotView &view, const FindQuery &query) {
       const QString key = roleWordKey(word);
       if (key.isEmpty()) {
         words.append(word);
-      } else {
+      } else if (query.role.isEmpty()) {
+        // Only infer role filters from natural-language words when the caller
+        // did not already pass an explicit role filter.
         roles.unite(rolesFor(key));
       }
     }
@@ -3878,9 +4183,7 @@ QString renderFind(const SnapshotView &view, const FindQuery &query) {
   }
   std::optional<QRegularExpression> pattern;
   if (!query.regex.isEmpty()) {
-    pattern.emplace(query.regex,
-                    QRegularExpression::CaseInsensitiveOption |
-                        QRegularExpression::UseUnicodePropertiesOption);
+    pattern = compileFindRegex(query.regex, nullptr);
   }
   QVector<FindMatch> matches =
       matchLines(view, needle, query.natural,
@@ -3893,9 +4196,10 @@ QString renderFind(const SnapshotView &view, const FindQuery &query) {
   }
   const QString what = describeFind(query);
   if (matches.isEmpty()) {
+    const QString near_needle =
+        needle.isEmpty() ? normalized(query.text) : needle;
     return QStringLiteral("No element matches ") + what + QStringLiteral(". ") +
-           closestNames(view,
-                        needle.isEmpty() ? normalized(query.text) : needle) +
+           closestNames(view, near_needle) +
            QStringLiteral("Try fewer words, or browser_snapshot with filter "
                           "\"interactive\".\n") +
            view.notes;
@@ -3981,7 +4285,9 @@ QString pageRead(QJsonObject &payload, const ReadRequest &request) {
         .arg(QString::number(offset), QString::number(total));
   };
   qint64 total = 0;
-  const qint64 offset = request.offset;
+  const qint64 offset = std::max<qint64>(0, request.offset);
+  const qint64 max_chars =
+      std::clamp<qint64>(request.max_chars, 1, kMaxReadChars);
   if (payload.contains(QStringLiteral("total"))) {
     // A current extension paged the text itself: hold it to what was asked.
     total = payload.value(QStringLiteral("total")).toInteger(-1);
@@ -3993,7 +4299,8 @@ QString pageRead(QJsonObject &payload, const ReadRequest &request) {
     if (offset > 0 && offset >= total) {
       return pastEnd(offset, total);
     }
-    content = content.left(request.max_chars);
+    content = content.left(
+        static_cast<qsizetype>(std::min<qint64>(max_chars, total - offset)));
   } else {
     // An extension older than 1.12.0 returned the text from its start, up to
     // its own cap: page it here.
@@ -4001,7 +4308,8 @@ QString pageRead(QJsonObject &payload, const ReadRequest &request) {
     if (offset > 0 && offset >= total) {
       return pastEnd(offset, total);
     }
-    content = content.mid(offset, request.max_chars);
+    content = content.mid(static_cast<qsizetype>(offset),
+                          static_cast<qsizetype>(max_chars));
   }
   const qint64 end = offset + content.size();
   payload.insert(QStringLiteral("content"), content);
@@ -4019,26 +4327,29 @@ QString pageRead(QJsonObject &payload, const ReadRequest &request) {
 }
 
 QJsonArray browserToolCatalog() {
-  QJsonArray tools;
-  appendNavTools(tools);
-  appendActionTools(tools);
-  appendPointerTools(tools);
-  appendFormControlTools(tools);
-  appendTabTools(tools);
-  appendWaitForTool(tools);
-  appendInspectionTools(tools);
-  appendWindowTools(tools);
-  appendInfraTools(tools);
-  appendPrintTool(tools);
-  appendPermissionTool(tools);
-  appendStorageTool(tools);
-  appendCookiesTool(tools);
-  appendDownloadTool(tools);
-  appendRecordTools(tools);
-  appendHttpAuthTool(tools);
-  appendAdvancedInputTools(tools);
-  return withTabIdArguments(withActionSnapshotArguments(tools, commandSpecs()),
-                            commandSpecs());
+  static const QJsonArray kCatalog = [] {
+    QJsonArray tools;
+    appendNavTools(tools);
+    appendActionTools(tools);
+    appendPointerTools(tools);
+    appendFormControlTools(tools);
+    appendTabTools(tools);
+    appendWaitForTool(tools);
+    appendInspectionTools(tools);
+    appendWindowTools(tools);
+    appendInfraTools(tools);
+    appendPrintTool(tools);
+    appendPermissionTool(tools);
+    appendStorageTool(tools);
+    appendCookiesTool(tools);
+    appendDownloadTool(tools);
+    appendRecordTools(tools);
+    appendHttpAuthTool(tools);
+    appendAdvancedInputTools(tools);
+    return withTabIdArguments(
+        withActionSnapshotArguments(tools, commandSpecs()), commandSpecs());
+  }();
+  return kCatalog;
 }
 
 ExtensionCommand buildExtensionCommand(const QString &tool,
@@ -4050,7 +4361,7 @@ ExtensionCommand buildExtensionCommand(const QString &tool,
     return fail(QStringLiteral("Unknown browser tool: %1").arg(tool));
   }
   const CmdSpec &spec = it.value();
-  const QString unknown = rejectUnknownArgs(tool, spec, arguments);
+  const QString unknown = rejectUnknownArgs(tool, arguments);
   if (!unknown.isEmpty()) {
     return fail(unknown);
   }

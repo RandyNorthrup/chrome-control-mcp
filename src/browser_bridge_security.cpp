@@ -8,18 +8,27 @@
 
 #include <QDir>
 #include <QFile>
+#include <QFileInfo>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QRandomGenerator>
 #include <QStandardPaths>
 #include <QStringList>
-#include <QVector>
 
 #include <cmath>
+#include <cstdint>
+#include <limits>
+#include <vector>
 
 #ifdef Q_OS_WIN
 #include <sddl.h>
 #else
+#include <cerrno>
+#include <cstdio>
+#include <cstring>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <sys/un.h>
 #include <unistd.h>
 #endif
 
@@ -30,10 +39,17 @@ namespace {
 constexpr int kNonceHexWidth = 16; // 64-bit nonce as zero-padded hex
 constexpr int kHexBase = 16;
 
-// Upper bound for a valid app_pid: the largest value that survives a
-// double->qint64 cast exactly. Anything above this exact-integer double range
-// fails the record closed.
-constexpr double kMaxAppPidExactDouble = 9.0e15;
+// Upper bound for a valid app_pid: the platform's native PID maximum (which
+// also fits cleanly inside IEEE-754 double exact integers). Anything outside
+// [1, kMaxPlatformPid] fails the record closed rather than wrapping when
+// narrowed to DWORD or pid_t.
+constexpr qint64 kMaxPlatformPid =
+#ifdef Q_OS_WIN
+    static_cast<qint64>(std::numeric_limits<DWORD>::max());
+#else
+    static_cast<qint64>(std::numeric_limits<pid_t>::max());
+#endif
+constexpr double kMaxAppPidDouble = static_cast<double>(kMaxPlatformPid);
 
 // A well-formed rendezvous record (pipe_name, token, protocol, app_pid) is well
 // under 1 KiB. Cap the read so a corrupt/oversized file cannot force an
@@ -83,35 +99,85 @@ QString bridgeRuntimeDirectory(QString *error) {
   if (runtimeDirectoryOverride(&configured, error)) {
     return configured;
   }
-  const QString suffix = QStringLiteral("chrome-control-mcp-%1").arg(geteuid());
+  const QString suffix = QStringLiteral("ccmcp-%1").arg(geteuid());
+  // Reserve room for "/bridge-<10-digit-pid>-<16-hex>.sock\0" (42 bytes) inside
+  // sockaddr_un::sun_path (only 104 bytes on macOS).
+  constexpr qsizetype kSocketFileReserve = 42;
+  const qsizetype max_dir_bytes =
+      static_cast<qsizetype>(sizeof(sockaddr_un::sun_path)) -
+      kSocketFileReserve;
+  const auto fits = [max_dir_bytes](const QString &dir) {
+    return !dir.isEmpty() && QFile::encodeName(dir).size() <= max_dir_bytes;
+  };
   const QString base =
       QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation);
-  QString candidate = QDir(base).filePath(suffix);
-  // sockaddr_un::sun_path is only 104 bytes on macOS. Keep ample room for the
-  // random socket filename even when the platform runtime path is long.
-  if (base.isEmpty() || candidate.toUtf8().size() > 64) {
-    candidate = QDir(QDir::tempPath()).filePath(suffix);
+  if (!base.isEmpty()) {
+    const QString candidate = QDir::cleanPath(QDir(base).filePath(suffix));
+    if (fits(candidate)) {
+      return candidate;
+    }
   }
-  return QDir::cleanPath(candidate);
+  const QString temp_candidate =
+      QDir::cleanPath(QDir(QDir::tempPath()).filePath(suffix));
+  if (fits(temp_candidate)) {
+    return temp_candidate;
+  }
+  return QDir::cleanPath(QDir(QStringLiteral("/tmp")).filePath(suffix));
 }
 
 bool ensurePrivateDirectory(const QString &path, QString *error) {
-  if (!QDir().mkpath(path) ||
-      !QFile::setPermissions(path, QFileDevice::ReadOwner |
-                                       QFileDevice::WriteOwner |
-                                       QFileDevice::ExeOwner)) {
+  const QString clean = QDir::cleanPath(path);
+  const QString parent = QFileInfo(clean).absolutePath();
+  if (!parent.isEmpty() && parent != clean && !QDir().mkpath(parent)) {
     setError(
         error,
         QStringLiteral("Cannot create private runtime directory %1").arg(path));
     return false;
   }
-  const QFileInfo info(path);
-  if (info.ownerId() != static_cast<uint>(geteuid())) {
+  const QByteArray encoded = QFile::encodeName(clean);
+  if (::mkdir(encoded.constData(), 0700) != 0 && errno != EEXIST) {
+    setError(
+        error,
+        QStringLiteral("Cannot create private runtime directory %1").arg(path));
+    return false;
+  }
+  // Open without following symlinks and verify ownership and mode on the
+  // actual directory inode so a symlink or pre-created directory planted by
+  // another user cannot capture our sockets or rendezvous tokens.
+  const int dir_fd = ::open(encoded.constData(),
+                            O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  if (dir_fd < 0) {
+    setError(
+        error,
+        QStringLiteral("Cannot open private runtime directory %1").arg(path));
+    return false;
+  }
+  struct stat st{};
+  if (::fstat(dir_fd, &st) != 0 || !S_ISDIR(st.st_mode)) {
+    ::close(dir_fd);
+    setError(error,
+             QStringLiteral("Runtime path is not a private directory: %1")
+                 .arg(path));
+    return false;
+  }
+  if (st.st_uid != geteuid()) {
+    ::close(dir_fd);
     setError(error,
              QStringLiteral("Runtime directory is not owned by this user: %1")
                  .arg(path));
     return false;
   }
+  if ((st.st_mode & 0777) != 0700) {
+    if (::fchmod(dir_fd, 0700) != 0 || ::fstat(dir_fd, &st) != 0 ||
+        (st.st_mode & 0777) != 0700) {
+      ::close(dir_fd);
+      setError(error,
+               QStringLiteral("Cannot secure private runtime directory %1")
+                   .arg(path));
+      return false;
+    }
+  }
+  ::close(dir_fd);
   return true;
 }
 #endif
@@ -129,13 +195,18 @@ QString currentUserSidString(QString *error) {
     return {};
   }
   DWORD needed = 0;
-  GetTokenInformation(token, TokenUser, nullptr, 0, &needed);
-  QVector<char> buffer(static_cast<int>(needed) > 0 ? static_cast<int>(needed)
-                                                    : 1);
+  if (GetTokenInformation(token, TokenUser, nullptr, 0, &needed) == FALSE &&
+      (GetLastError() != ERROR_INSUFFICIENT_BUFFER || needed == 0)) {
+    setError(error, lastError(QStringLiteral("GetTokenInformation")));
+    CloseHandle(token);
+    return {};
+  }
+  std::vector<std::uint64_t> buffer((needed + sizeof(std::uint64_t) - 1) /
+                                    sizeof(std::uint64_t));
   QString result;
   if (GetTokenInformation(token, TokenUser, buffer.data(), needed, &needed) !=
       FALSE) {
-    const auto *user = reinterpret_cast<const TOKEN_USER *>(buffer.constData());
+    const auto *user = reinterpret_cast<const TOKEN_USER *>(buffer.data());
     LPWSTR sid_string = nullptr;
     if (ConvertSidToStringSidW(user->User.Sid, &sid_string) != FALSE) {
       result = QString::fromWCharArray(sid_string);
@@ -205,6 +276,11 @@ QString rendezvousDirectory(QString *error) {
     base =
         QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation);
   }
+  if (base.isEmpty()) {
+    setError(error, QStringLiteral("Cannot determine a per-user directory for "
+                                   "bridge rendezvous records."));
+    return {};
+  }
   return QDir(base).filePath(QStringLiteral("ChromeControlMCP"));
 #else
   return bridgeRuntimeDirectory(error);
@@ -241,11 +317,20 @@ qint64 rendezvousRecordPid(const QString &path) {
   }
   const QString digits =
       name.mid(prefix.size(), name.size() - prefix.size() - suffix.size());
+  if (digits.isEmpty() || digits.at(0) < QLatin1Char('1') ||
+      digits.at(0) > QLatin1Char('9')) {
+    return 0;
+  }
+  for (const QChar ch : digits) {
+    if (ch < QLatin1Char('0') || ch > QLatin1Char('9')) {
+      return 0;
+    }
+  }
   bool ok = false;
   const qlonglong pid = digits.toLongLong(&ok);
   // A pid of 0 is the "not a record" answer, so a file literally named for pid
-  // 0 -- or for something that is not a number at all -- reports the same.
-  return ok && pid > 0 ? static_cast<qint64>(pid) : 0;
+  // 0 -- or for something that is not a canonical positive PID -- reports 0.
+  return ok && pid > 0 && pid <= kMaxPlatformPid ? static_cast<qint64>(pid) : 0;
 }
 
 QStringList browserBridgeRendezvousRecordsIn(const QString &directory) {
@@ -263,8 +348,8 @@ QStringList browserBridgeRendezvousRecordsIn(const QString &directory) {
   // Newest first. With one server there is one record; when there are several,
   // the most recently published is the one a relay with no other instruction
   // should reach for first.
-  const QFileInfoList entries =
-      folder.entryInfoList({pattern}, QDir::Files, QDir::Time);
+  const QFileInfoList entries = folder.entryInfoList(
+      {pattern}, QDir::Files | QDir::NoSymLinks, QDir::Time);
   paths.reserve(entries.size());
   for (const QFileInfo &entry : entries) {
     paths.append(QDir::cleanPath(entry.absoluteFilePath()));
@@ -275,14 +360,14 @@ QStringList browserBridgeRendezvousRecordsIn(const QString &directory) {
 bool writeRendezvousRecord(const QString &path, const RendezvousRecord &record,
                            QString *error) {
   const QFileInfo info(path);
-  if (!QDir().mkpath(info.absolutePath())) {
-    setError(
-        error,
-        QStringLiteral("Cannot create directory %1").arg(info.absolutePath()));
+  const QString dir = info.absolutePath();
+#ifdef Q_OS_WIN
+  if (!QDir().mkpath(dir)) {
+    setError(error, QStringLiteral("Cannot create directory %1").arg(dir));
     return false;
   }
-#ifndef Q_OS_WIN
-  if (!ensurePrivateDirectory(info.absolutePath(), error)) {
+#else
+  if (!ensurePrivateDirectory(dir, error)) {
     return false;
   }
 #endif
@@ -290,27 +375,118 @@ bool writeRendezvousRecord(const QString &path, const RendezvousRecord &record,
                            {QStringLiteral("token"), record.token},
                            {QStringLiteral("protocol"), record.protocol},
                            {QStringLiteral("app_pid"), record.app_pid}};
-  QFile file(path);
-  if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-    setError(error, QStringLiteral("Cannot open %1 for writing: %2")
-                        .arg(path, file.errorString()));
+  const QByteArray bytes = QJsonDocument(object).toJson(QJsonDocument::Compact);
+
+  // Write to a sibling temp file whose name does not match
+  // browser_bridge-*.json and atomically rename into place. On POSIX the file
+  // is created with mode 0600 and O_NOFOLLOW from the start, eliminating both
+  // the brief 0644 token window and partial-write races with concurrent
+  // readers/sweepers.
+  const QString temp_path =
+      QDir(dir).filePath(QStringLiteral(".browser_bridge-%1-%2.tmp")
+                             .arg(currentProcessId())
+                             .arg(randomHex64()));
+#ifdef Q_OS_WIN
+  const std::wstring wide_temp =
+      QDir::toNativeSeparators(temp_path).toStdWString();
+  const std::wstring wide_target =
+      QDir::toNativeSeparators(path).toStdWString();
+  HANDLE handle = CreateFileW(wide_temp.c_str(), GENERIC_WRITE, 0, nullptr,
+                              CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (handle == INVALID_HANDLE_VALUE) {
+    setError(error, QStringLiteral("Cannot open %1 for writing: error %2")
+                        .arg(path)
+                        .arg(GetLastError()));
     return false;
   }
-  const QByteArray bytes = QJsonDocument(object).toJson(QJsonDocument::Compact);
-  if (file.write(bytes) != bytes.size() || !file.flush()) {
+  qsizetype written_total = 0;
+  bool write_ok = true;
+  while (written_total < bytes.size()) {
+    DWORD chunk_written = 0;
+    const DWORD to_write = static_cast<DWORD>(bytes.size() - written_total);
+    if (WriteFile(handle, bytes.constData() + written_total, to_write,
+                  &chunk_written, nullptr) == FALSE ||
+        chunk_written == 0) {
+      write_ok = false;
+      break;
+    }
+    written_total += static_cast<qsizetype>(chunk_written);
+  }
+  const DWORD write_err = write_ok ? 0 : GetLastError();
+  CloseHandle(handle);
+  if (!write_ok) {
+    DeleteFileW(wide_temp.c_str());
     setError(
         error,
-        QStringLiteral("Cannot write %1: %2").arg(path, file.errorString()));
+        QStringLiteral("Cannot write %1: error %2").arg(path).arg(write_err));
     return false;
   }
-#ifndef Q_OS_WIN
-  if (!file.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner)) {
+  if (MoveFileExW(wide_temp.c_str(), wide_target.c_str(),
+                  MOVEFILE_REPLACE_EXISTING) == FALSE) {
+    const DWORD move_err = GetLastError();
+    DeleteFileW(wide_temp.c_str());
     setError(error,
-             QStringLiteral("Cannot secure rendezvous record %1").arg(path));
+             QStringLiteral("Cannot install rendezvous record %1: error %2")
+                 .arg(path)
+                 .arg(move_err));
     return false;
   }
-#endif
   return true;
+#else
+  const QByteArray encoded_temp = QFile::encodeName(temp_path);
+  const QByteArray encoded_target = QFile::encodeName(path);
+  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg) -- POSIX open is
+  // variadic.
+  const int fd =
+      ::open(encoded_temp.constData(),
+             O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+  if (fd < 0) {
+    setError(error,
+             QStringLiteral("Cannot open %1 for writing: %2")
+                 .arg(path, QString::fromLocal8Bit(std::strerror(errno))));
+    return false;
+  }
+  qsizetype written_total = 0;
+  bool write_ok = true;
+  while (written_total < bytes.size()) {
+    const ssize_t n =
+        ::write(fd, bytes.constData() + written_total,
+                static_cast<size_t>(bytes.size() - written_total));
+    if (n < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      write_ok = false;
+      break;
+    }
+    if (n == 0) {
+      write_ok = false;
+      break;
+    }
+    written_total += static_cast<qsizetype>(n);
+  }
+  const int write_errno = write_ok ? 0 : errno;
+  if (::close(fd) != 0 && write_ok) {
+    write_ok = false;
+  }
+  if (!write_ok) {
+    ::unlink(encoded_temp.constData());
+    setError(error,
+             QStringLiteral("Cannot write %1: %2")
+                 .arg(path, QString::fromLocal8Bit(std::strerror(
+                                write_errno != 0 ? write_errno : errno))));
+    return false;
+  }
+  if (::rename(encoded_temp.constData(), encoded_target.constData()) != 0) {
+    const int rename_errno = errno;
+    ::unlink(encoded_temp.constData());
+    setError(error, QStringLiteral("Cannot secure rendezvous record %1: %2")
+                        .arg(path, QString::fromLocal8Bit(
+                                       std::strerror(rename_errno))));
+    return false;
+  }
+  return true;
+#endif
 }
 
 bool readRendezvousRecord(const QString &path, RendezvousRecord *out,
@@ -340,16 +516,13 @@ bool readRendezvousRecord(const QString &path, RendezvousRecord *out,
   out->pipe_name = object.value(QStringLiteral("pipe_name")).toString();
   out->token = object.value(QStringLiteral("token")).toString();
   out->protocol = object.value(QStringLiteral("protocol")).toInt();
-  // app_pid must be a positive integer within the exact-integer double range:
-  // casting a NaN/negative/2^63-overflow double straight to qint64 is UB (the
-  // same hazard the codebase fixed in clampMs). A non-integral value (e.g.
-  // 1234.5) is a forged/wrapped record, not a real Windows PID; reject it
-  // rather than silently truncating. A malformed value fails the record closed
-  // rather than yielding garbage.
+  // app_pid must be a positive integer within the platform's native PID range:
+  // casting a NaN/negative/overflow double straight to qint64 or narrowing to
+  // DWORD/pid_t is UB or wraps to an unrelated PID.
   const QJsonValue pid_value = object.value(QStringLiteral("app_pid"));
   const double pid_raw = pid_value.toDouble(-1.0);
-  if (!pid_value.isDouble() || pid_raw < 1.0 ||
-      pid_raw > kMaxAppPidExactDouble || std::floor(pid_raw) != pid_raw) {
+  if (!pid_value.isDouble() || !std::isfinite(pid_raw) || pid_raw < 1.0 ||
+      pid_raw > kMaxAppPidDouble || std::floor(pid_raw) != pid_raw) {
     setError(error,
              QStringLiteral("Rendezvous record has an invalid app_pid."));
     return false;

@@ -39,11 +39,20 @@ function fail(message) {
   process.exit(1);
 }
 
-function run(command, args, cwd) {
-  const result = spawnSync(command, args, {
+function runNodeTool(scriptPath, args, cwd) {
+  if (!fs.existsSync(scriptPath)) {
+    fail(
+      `required build tool not found at ${scriptPath}; run npm ci --prefix vscode`,
+    );
+  }
+  // Run the Node entrypoint directly with process.execPath and shell: false so
+  // workspace paths containing spaces or cmd.exe metacharacters can never be
+  // misinterpreted by a shell.
+  const result = spawnSync(process.execPath, [scriptPath, ...args], {
     cwd,
     stdio: "inherit",
-    shell: process.platform === "win32",
+    shell: false,
+    windowsHide: true,
   });
   if (result.error) {
     throw result.error;
@@ -65,6 +74,9 @@ if (!payload) {
 const payloadRoot = path.resolve(payload);
 const { executable } = TARGETS.get(target);
 const binary = path.join(extensionRoot, "bin");
+if (path.resolve(payloadRoot) === path.resolve(binary)) {
+  fail(`--payload cannot point at the staging directory ${binary}`);
+}
 
 try {
   validatePayload(payloadRoot, executable);
@@ -73,9 +85,25 @@ try {
   // to sit beside the executable, so the tree is copied whole rather than
   // cherry-picked, then stripped of what a VSIX cannot or should not carry.
   fs.rmSync(binary, { recursive: true, force: true });
-  fs.cpSync(payloadRoot, binary, { recursive: true });
+  fs.cpSync(payloadRoot, binary, {
+    recursive: true,
+    verbatimSymlinks: true,
+    filter: (source) => {
+      const name = path.basename(source);
+      if (
+        name === "Headers" ||
+        name.endsWith(".dSYM") ||
+        name.endsWith(".prl") ||
+        name.endsWith(".la")
+      ) {
+        return false;
+      }
+      return !fs.lstatSync(source).isSymbolicLink();
+    },
+  });
   const removed = prunePayload(binary);
   assertPayloadHasNoLinks(binary);
+  validatePayload(binary, executable);
   console.log(
     `payload: removed ${removed.links} links, ${removed.headers} header ` +
       `directories, ${removed.metadata} static-link files`,
@@ -101,14 +129,29 @@ const outDirectory = path.resolve(extensionRoot, "..", "dist");
 fs.mkdirSync(outDirectory, { recursive: true });
 const out = path.join(outDirectory, `${name}-${version}-${target}.vsix`);
 
-run("npx", ["tsc", "-p", "."], extensionRoot);
+const tscBin = path.join(
+  extensionRoot,
+  "node_modules",
+  "typescript",
+  "bin",
+  "tsc",
+);
+const vsceBin = path.join(
+  extensionRoot,
+  "node_modules",
+  "@vscode",
+  "vsce",
+  "vsce",
+);
+
+runNodeTool(tscBin, ["-p", "."], extensionRoot);
 // vsce's secret and .env scan stays on. This package goes to the marketplace,
 // and the only thing that scan ever caught here was a payload defect of ours:
 // a link to a directory, which it reports as EISDIR while the packer that runs
 // after it reports the same entry as "not a file".
-run(
-  "npx",
-  ["vsce", "package", "--target", target, "--out", out, "--no-dependencies"],
+runNodeTool(
+  vsceBin,
+  ["package", "--target", target, "--out", out, "--no-dependencies"],
   extensionRoot,
 );
 console.log(`VSIX: ${out}`);

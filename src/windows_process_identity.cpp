@@ -5,38 +5,53 @@
 
 #include <QFileInfo>
 
+#include <vector>
+
 #include <windows.h>
 
 namespace chrome_control_mcp {
 namespace {
 
-// Room for a long image path: twice MAX_PATH wide characters.
-constexpr DWORD kImagePathBufferChars = MAX_PATH * 2;
+// Initial wide-char buffer for QueryFullProcessImageNameW, grown up to the
+// Win32 extended-length path ceiling if a path exceeds it.
+constexpr DWORD kInitialImagePathBufferChars = MAX_PATH * 2;
+constexpr DWORD kMaxImagePathBufferChars = 32768;
 
 // One implementation for both questions. GetCurrentProcess() answers about us
 // and a real handle answers about a peer, through the SAME call -- which is the
 // whole point: two different calls gave two different names for one file.
 QString imageOfProcess(HANDLE process) {
-  wchar_t buffer[kImagePathBufferChars] = {0};
-  DWORD size = kImagePathBufferChars;
-  if (QueryFullProcessImageNameW(process, 0, buffer, &size) == FALSE) {
-    return {};
+  DWORD capacity = kInitialImagePathBufferChars;
+  std::vector<wchar_t> buffer(capacity);
+  while (true) {
+    DWORD size = capacity;
+    if (QueryFullProcessImageNameW(process, 0, buffer.data(), &size) != FALSE) {
+      // QueryFullProcessImageNameW already answers with the path the filesystem
+      // resolved, past the junction a managed install is launched through (Qt's
+      // canonicalFilePath() does not follow junctions). canonicalFilePath()
+      // then evens out spelling, and returns empty for a path that no longer
+      // names a file -- which callers already treat as "could not identify",
+      // the safe answer.
+      return QFileInfo(
+                 QString::fromWCharArray(buffer.data(), static_cast<int>(size)))
+          .canonicalFilePath();
+    }
+    if (GetLastError() != ERROR_INSUFFICIENT_BUFFER ||
+        capacity >= kMaxImagePathBufferChars) {
+      return {};
+    }
+    capacity = capacity > kMaxImagePathBufferChars / 2
+                   ? kMaxImagePathBufferChars
+                   : capacity * 2;
+    buffer.resize(capacity);
   }
-  // QueryFullProcessImageNameW already answers with the path the filesystem
-  // resolved, past the junction a managed install is launched through (Qt's
-  // canonicalFilePath() does not follow junctions). canonicalFilePath() then
-  // evens out spelling, and returns empty for a path that no longer names a
-  // file -- which callers already treat as "could not identify", the safe
-  // answer.
-  return QFileInfo(QString::fromWCharArray(buffer, static_cast<int>(size)))
-      .canonicalFilePath();
 }
 
 } // namespace
 
 QString processImage(quint32 pid) {
-  const HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE,
-                                     static_cast<DWORD>(pid));
+  HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE,
+                               static_cast<DWORD>(pid));
   if (process == nullptr) {
     return {};
   }

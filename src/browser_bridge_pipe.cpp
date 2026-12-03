@@ -14,6 +14,8 @@
 
 #include <chrono>
 #include <cstdint>
+#include <limits>
+#include <system_error>
 
 #include <tlhelp32.h>
 
@@ -35,6 +37,11 @@ constexpr DWORD kCancelWriteBudgetMs = 1000;
 // consumed it. The reply is prompt, because the poll loop checks its command
 // generation every iteration.
 constexpr DWORD kCancelDrainBudgetMs = 3000;
+constexpr int kMaxCancelDrainFrames = 32;
+
+// Cap on an unauthenticated handshake frame so a peer cannot force a 64 MiB
+// allocation before presenting a valid token.
+constexpr quint32 kMaxHandshakeFrameBytes = 16 * 1024;
 
 // How long a refused relay is given to read the refusal before its instance is
 // disconnected.
@@ -55,6 +62,17 @@ constexpr DWORD kAcceptRetryBackoffMs = 50;
 // client.
 constexpr int kChromeAncestorMaxDepth = 12;
 
+bool constantTimeEquals(const QString &a, const QString &b) {
+  if (a.size() != b.size()) {
+    return false;
+  }
+  unsigned int diff = 0;
+  for (qsizetype i = 0; i < a.size(); ++i) {
+    diff |= static_cast<unsigned int>(a.at(i).unicode() ^ b.at(i).unicode());
+  }
+  return diff == 0;
+}
+
 // An ABSOLUTE deadline (a GetTickCount64 tick by which the whole logical
 // operation must finish) plus the event that aborts the wait (the server
 // shutdown event). The deadline is absolute, not per-call, so a byte-at-a-time
@@ -68,6 +86,7 @@ struct IoDeadline {
   // the deadline out again, never past m_absolute_tick.
   DWORD m_refresh_ms{0};
   ULONGLONG m_absolute_tick{0};
+  bool m_hit_ceiling{false};
 
   // Called after a chunk that actually moved bytes. A frame still arriving is
   // not a peer that has gone quiet, and a multi-megabyte screenshot crossing a
@@ -78,9 +97,12 @@ struct IoDeadline {
       return;
     }
     const ULONGLONG next = GetTickCount64() + m_refresh_ms;
-    m_deadline_tick = (m_absolute_tick != 0 && next > m_absolute_tick)
-                          ? m_absolute_tick
-                          : next;
+    if (m_absolute_tick != 0 && next >= m_absolute_tick) {
+      m_deadline_tick = m_absolute_tick;
+      m_hit_ceiling = true;
+    } else {
+      m_deadline_tick = next;
+    }
   }
 
   [[nodiscard]] DWORD remainingMs() const {
@@ -107,10 +129,28 @@ enum class ReadEnd : std::uint8_t {
 };
 
 // One overlapped read or write bounded by the absolute deadline and abortable
-// via its cancel event. Returns bytes transferred, or -1 on error / timeout /
-// abort, with which of those in @p end when given.
-int overlappedIo(HANDLE pipe, bool is_write, char *buffer, DWORD size,
-                 IoDeadline deadline, ReadEnd *end = nullptr) {
+// via its cancel event. Exactly one of @p read_buffer / @p write_buffer is
+// non-null. Returns bytes transferred, or -1 on error / timeout / abort, with
+// which of those in @p end when given.
+int overlappedIo(HANDLE pipe, char *read_buffer, const char *write_buffer,
+                 DWORD size, IoDeadline deadline, ReadEnd *end = nullptr) {
+  if (size == 0) {
+    return 0;
+  }
+  if (deadline.m_cancel_event != nullptr &&
+      WaitForSingleObject(deadline.m_cancel_event, 0) == WAIT_OBJECT_0) {
+    if (end != nullptr) {
+      *end = ReadEnd::Cancelled;
+    }
+    return -1;
+  }
+  const DWORD remaining = deadline.remainingMs();
+  if (remaining == 0) {
+    if (end != nullptr) {
+      *end = ReadEnd::Silent;
+    }
+    return -1;
+  }
   ReadEnd why = ReadEnd::Closed;
   OVERLAPPED overlapped{};
   overlapped.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -122,16 +162,18 @@ int overlappedIo(HANDLE pipe, bool is_write, char *buffer, DWORD size,
   }
   DWORD moved = 0;
   const BOOL immediate =
-      is_write ? WriteFile(pipe, buffer, size, &moved, &overlapped)
-               : ReadFile(pipe, buffer, size, &moved, &overlapped);
+      write_buffer != nullptr
+          ? WriteFile(pipe, write_buffer, size, nullptr, &overlapped)
+          : ReadFile(pipe, read_buffer, size, nullptr, &overlapped);
   int result = -1;
   if (immediate != FALSE) {
-    result = static_cast<int>(moved);
+    if (GetOverlappedResult(pipe, &overlapped, &moved, FALSE) != FALSE) {
+      result = static_cast<int>(moved);
+    }
   } else if (GetLastError() == ERROR_IO_PENDING) {
     const HANDLE waits[2] = {overlapped.hEvent, deadline.m_cancel_event};
     const DWORD count = deadline.m_cancel_event != nullptr ? 2 : 1;
-    const DWORD which =
-        WaitForMultipleObjects(count, waits, FALSE, deadline.remainingMs());
+    const DWORD which = WaitForMultipleObjects(count, waits, FALSE, remaining);
     if (which == WAIT_OBJECT_0 &&
         GetOverlappedResult(pipe, &overlapped, &moved, FALSE) != FALSE) {
       result = static_cast<int>(moved);
@@ -154,17 +196,17 @@ int overlappedIo(HANDLE pipe, bool is_write, char *buffer, DWORD size,
 }
 
 // Reads exactly @p size bytes, or says why it could not in @p end.
-bool pipeReadExact(HANDLE pipe, char *buffer, DWORD size, IoDeadline deadline,
+bool pipeReadExact(HANDLE pipe, char *buffer, DWORD size, IoDeadline *deadline,
                    ReadEnd *end = nullptr) {
   DWORD offset = 0;
   while (offset < size) {
-    const int got = overlappedIo(pipe, false, buffer + offset, size - offset,
-                                 deadline, end);
+    const int got = overlappedIo(pipe, buffer + offset, nullptr, size - offset,
+                                 *deadline, end);
     if (got <= 0) {
       return false;
     }
     offset += static_cast<DWORD>(got);
-    deadline.noteProgress(); // a local copy, so only this read is extended
+    deadline->noteProgress();
   }
   return true;
 }
@@ -174,8 +216,7 @@ bool pipeWriteAll(HANDLE pipe, const char *buffer, DWORD size,
   DWORD offset = 0;
   while (offset < size) {
     const int put =
-        overlappedIo(pipe, true, const_cast<char *>(buffer) + offset,
-                     size - offset, deadline);
+        overlappedIo(pipe, nullptr, buffer + offset, size - offset, deadline);
     if (put <= 0) {
       return false;
     }
@@ -184,8 +225,9 @@ bool pipeWriteAll(HANDLE pipe, const char *buffer, DWORD size,
   return true;
 }
 
-bool readFrame(HANDLE pipe, IoDeadline deadline, QJsonObject *out,
-               ReadEnd *end = nullptr) {
+bool readFrame(
+    HANDLE pipe, IoDeadline *deadline, QJsonObject *out, ReadEnd *end = nullptr,
+    quint32 max_bytes = static_cast<quint32>(kMaxNativeMessageBytes)) {
   const auto malformed = [end]() {
     if (end != nullptr) {
       *end = ReadEnd::Malformed;
@@ -196,24 +238,26 @@ bool readFrame(HANDLE pipe, IoDeadline deadline, QJsonObject *out,
   if (!pipeReadExact(pipe, header, kFrameHeaderBytes, deadline, end)) {
     return false;
   }
-  if (parseFrame(QByteArray(header, kFrameHeaderBytes)).status ==
-      NativeFrame::Status::Error) {
+  const quint32 length =
+      qFromLittleEndian<quint32>(reinterpret_cast<const uchar *>(header));
+  if (length == 0 || length > max_bytes) {
     return malformed(); // zero / over-cap length prefix
   }
-  const DWORD length =
-      qFromLittleEndian<quint32>(reinterpret_cast<const uchar *>(header));
-  QByteArray frame(header, kFrameHeaderBytes);
-  QByteArray body(static_cast<int>(length), Qt::Uninitialized);
-  if (!pipeReadExact(pipe, body.data(), length, deadline, end)) {
+  QByteArray body(static_cast<qsizetype>(length), Qt::Uninitialized);
+  if (!pipeReadExact(pipe, body.data(), static_cast<DWORD>(length), deadline,
+                     end)) {
     return false;
   }
-  frame.append(body);
-  const NativeFrame parsed = parseFrame(frame);
-  if (parsed.status != NativeFrame::Status::Ok) {
+  if (!parseFrameBody(body, out)) {
     return malformed();
   }
-  *out = parsed.message;
   return true;
+}
+
+bool readFrame(
+    HANDLE pipe, IoDeadline deadline, QJsonObject *out, ReadEnd *end = nullptr,
+    quint32 max_bytes = static_cast<quint32>(kMaxNativeMessageBytes)) {
+  return readFrame(pipe, &deadline, out, end, max_bytes);
 }
 
 // What the caller is told about an exchange that ended without a reply, by why
@@ -247,11 +291,14 @@ QString endedText(ReadEnd end, const QString &cmd, qint64 elapsed_ms,
 
 bool writeFrame(HANDLE pipe, const QJsonObject &message, IoDeadline deadline) {
   const QByteArray frame = encodeFrame(message);
+  if (frame.isEmpty()) {
+    return false;
+  }
   return pipeWriteAll(pipe, frame.constData(), static_cast<DWORD>(frame.size()),
                       deadline);
 }
 
-enum class ConnectResult { Connected, Shutdown, Error };
+enum class ConnectResult : std::uint8_t { Connected, Shutdown, Error };
 
 // Overlapped ConnectNamedPipe that also wakes on the shutdown event.
 // Distinguishes a real client (Connected), a requested shutdown, and a
@@ -264,15 +311,19 @@ ConnectResult waitForConnection(HANDLE pipe, HANDLE shutdown_event) {
     return ConnectResult::Error;
   }
   ConnectResult result = ConnectResult::Error;
-  if (ConnectNamedPipe(pipe, &overlapped) != FALSE) {
-    result = ConnectResult::Connected; // rare immediate completion
-  } else if (GetLastError() == ERROR_PIPE_CONNECTED) {
-    result = ConnectResult::Connected; // a client connected before we armed
-  } else if (GetLastError() == ERROR_IO_PENDING) {
+  const bool immediate = ConnectNamedPipe(pipe, &overlapped) != FALSE;
+  const DWORD err = immediate ? ERROR_SUCCESS : GetLastError();
+  if (immediate || err == ERROR_PIPE_CONNECTED) {
+    // Immediate completion or a client connected before we armed.
+    result = ConnectResult::Connected;
+  } else if (err == ERROR_IO_PENDING) {
     const HANDLE waits[2] = {overlapped.hEvent, shutdown_event};
     const DWORD which = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
     if (which == WAIT_OBJECT_0) {
-      result = ConnectResult::Connected;
+      DWORD ignored = 0;
+      if (GetOverlappedResult(pipe, &overlapped, &ignored, FALSE) != FALSE) {
+        result = ConnectResult::Connected;
+      }
     } else {
       CancelIoEx(pipe, &overlapped);
       WaitForSingleObject(overlapped.hEvent, INFINITE);
@@ -311,7 +362,7 @@ IdlePeer idlePeerState(HANDLE pipe) {
 // stale/reused, so this is defense in depth, not a hard boundary.
 DWORD ancestorWithImage(DWORD pid, const QString &target_basename_lower,
                         int max_depth) {
-  const HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+  HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
   if (snapshot == INVALID_HANDLE_VALUE) {
     return 0;
   }
@@ -319,12 +370,11 @@ DWORD ancestorWithImage(DWORD pid, const QString &target_basename_lower,
   QHash<quint64, QString> image;
   PROCESSENTRY32W entry{};
   entry.dwSize = sizeof(entry);
-  if (Process32FirstW(snapshot, &entry) != FALSE) {
-    do {
-      parent.insert(entry.th32ProcessID, entry.th32ParentProcessID);
-      image.insert(entry.th32ProcessID,
-                   QString::fromWCharArray(entry.szExeFile).toLower());
-    } while (Process32NextW(snapshot, &entry) != FALSE);
+  for (BOOL has_entry = Process32FirstW(snapshot, &entry); has_entry != FALSE;
+       has_entry = Process32NextW(snapshot, &entry)) {
+    parent.insert(entry.th32ProcessID, entry.th32ParentProcessID);
+    image.insert(entry.th32ProcessID,
+                 QString::fromWCharArray(entry.szExeFile).toLower());
   }
   CloseHandle(snapshot);
 
@@ -343,7 +393,7 @@ HANDLE createPipeInstance(const QString &name, bool first, QString *error) {
     return INVALID_HANDLE_VALUE;
   }
   const std::wstring wide = name.toStdWString();
-  const HANDLE pipe =
+  HANDLE pipe =
       CreateNamedPipeW(wide.c_str(),
                        PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED |
                            (first ? FILE_FLAG_FIRST_PIPE_INSTANCE : 0),
@@ -374,15 +424,18 @@ bool liveBridgeOwnerExists(const QString &rendezvous_path) {
 }
 
 bool BrowserBridgePipeServer::browserProcessAlive(quint64 pid) {
-  const HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE,
-                                     static_cast<DWORD>(pid));
+  if (pid == 0 ||
+      pid > static_cast<quint64>(std::numeric_limits<DWORD>::max())) {
+    return false;
+  }
+  HANDLE process = OpenProcess(SYNCHRONIZE, FALSE, static_cast<DWORD>(pid));
   if (process == nullptr) {
     // Gone -- or not ours to open, which a Chrome of this user always is.
     return GetLastError() == ERROR_ACCESS_DENIED;
   }
-  DWORD code = 0;
-  const bool alive =
-      GetExitCodeProcess(process, &code) != FALSE && code == STILL_ACTIVE;
+  // WaitForSingleObject(..., 0) == WAIT_TIMEOUT is immune to a process that
+  // exited with status code STILL_ACTIVE (259).
+  const bool alive = WaitForSingleObject(process, 0) == WAIT_TIMEOUT;
   CloseHandle(process);
   return alive;
 }
@@ -407,24 +460,25 @@ bool BrowserBridgePipeServer::createPipeResources(QString *error) {
     return false;
   }
   shutdown_event_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-  token_ = generateBridgeToken();
-  const RendezvousRecord record{pipe_name_, token_, options_.protocol,
-                                static_cast<qint64>(GetCurrentProcessId())};
-  // Fail closed (and leak nothing) if the shutdown event could not be created
-  // or the rendezvous record could not be written -- the I/O threads must have
-  // a valid abort event, and the relay must be able to discover the pipe.
-  if (shutdown_event_ == nullptr ||
-      !writeRendezvousRecord(rendezvous_path_, record, error)) {
-    if (shutdown_event_ == nullptr && (error != nullptr)) {
-      *error =
-          QStringLiteral("CreateEvent failed (err=%1)").arg(GetLastError());
+  const DWORD event_err = shutdown_event_ == nullptr ? GetLastError() : 0;
+  if (shutdown_event_ == nullptr) {
+    if (error != nullptr) {
+      *error = QStringLiteral("CreateEvent failed (err=%1)").arg(event_err);
     }
     CloseHandle(pipe_);
     pipe_ = INVALID_HANDLE_VALUE;
-    if (shutdown_event_ != nullptr) {
-      CloseHandle(shutdown_event_);
-      shutdown_event_ = nullptr;
-    }
+    return false;
+  }
+  token_ = generateBridgeToken();
+  const RendezvousRecord record{pipe_name_, token_, options_.protocol,
+                                static_cast<qint64>(GetCurrentProcessId())};
+  // Fail closed (and leak nothing) if the rendezvous record could not be
+  // written -- the relay must be able to discover the pipe.
+  if (!writeRendezvousRecord(rendezvous_path_, record, error)) {
+    CloseHandle(pipe_);
+    pipe_ = INVALID_HANDLE_VALUE;
+    CloseHandle(shutdown_event_);
+    shutdown_event_ = nullptr;
     return false;
   }
   return true;
@@ -436,11 +490,14 @@ bool BrowserBridgePipeServer::start(QString *error) {
   // onto a still joinable thread_ would call std::terminate. A prior stopped
   // cycle left thread_ joined (not joinable); join any leftover defensively
   // before it is reassigned below.
-  if (running_) {
-    if (error != nullptr) {
-      *error = QStringLiteral("Bridge IPC server is already running");
+  {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    if (running_) {
+      if (error != nullptr) {
+        *error = QStringLiteral("Bridge IPC server is already running");
+      }
+      return false;
     }
-    return false;
   }
   if (thread_.joinable()) {
     thread_.join();
@@ -448,9 +505,30 @@ bool BrowserBridgePipeServer::start(QString *error) {
   if (!createPipeResources(error)) {
     return false;
   }
-  running_ = true;
+  {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    running_ = true;
+  }
   stop_done_ = false; // arm teardown for this cycle
-  thread_ = std::thread([this] { run(); });
+  try {
+    thread_ = std::thread([this] { run(); });
+  } catch (const std::system_error &ex) {
+    {
+      const std::lock_guard<std::mutex> lock(mutex_);
+      running_ = false;
+    }
+    stop_done_ = true;
+    CloseHandle(pipe_);
+    pipe_ = INVALID_HANDLE_VALUE;
+    CloseHandle(shutdown_event_);
+    shutdown_event_ = nullptr;
+    QFile::remove(rendezvous_path_);
+    if (error != nullptr) {
+      *error = QStringLiteral("Cannot start bridge accept thread: %1")
+                   .arg(QString::fromLocal8Bit(ex.what()));
+    }
+    return false;
+  }
   return true;
 }
 
@@ -545,12 +623,26 @@ void BrowserBridgePipeServer::run() {
     const auto connection = std::make_shared<Connection>();
     connection->handle = pipe_;
     pipe_ = createPipeInstance(pipe_name_, false, nullptr);
+    bool spawned = false;
     {
       const std::lock_guard<std::mutex> lock(mutex_);
-      connection->id = ++next_connection_id_;
-      connections_.push_back(connection);
-      connection->thread =
-          std::thread([this, connection] { serveConnection(connection); });
+      if (running_) {
+        connection->id = ++next_connection_id_;
+        connections_.push_back(connection);
+        try {
+          connection->thread =
+              std::thread([this, connection] { serveConnection(connection); });
+          spawned = true;
+        } catch (const std::system_error &) {
+          connections_.pop_back();
+        }
+      }
+    }
+    if (!spawned) {
+      DisconnectNamedPipe(connection->handle);
+      CloseHandle(connection->handle);
+      connection->handle = INVALID_HANDLE_VALUE;
+      Sleep(kAcceptRetryBackoffMs);
     }
   }
 }
@@ -577,14 +669,15 @@ bool BrowserBridgePipeServer::handshake(Connection &connection) {
   const IoDeadline deadline{.m_deadline_tick =
                                 GetTickCount64() + options_.io_timeout_ms,
                             .m_cancel_event = shutdown_event_};
-  const HANDLE pipe = connection.handle;
+  HANDLE pipe = connection.handle;
   QJsonObject hello;
-  if (!readFrame(pipe, deadline, &hello)) {
+  if (!readFrame(pipe, deadline, &hello, nullptr, kMaxHandshakeFrameBytes)) {
     return false;
   }
   if (hello.value(QStringLiteral("type")).toString() !=
           QLatin1String("hello") ||
-      hello.value(QStringLiteral("token")).toString() != token_) {
+      !constantTimeEquals(hello.value(QStringLiteral("token")).toString(),
+                          token_)) {
     return false;
   }
   const auto refuse = [&](const QString &why) {
@@ -600,7 +693,7 @@ bool BrowserBridgePipeServer::handshake(Connection &connection) {
                                   GetTickCount64() + kRefusalLingerMs,
                               .m_cancel_event = shutdown_event_};
       QJsonObject discarded;
-      readFrame(pipe, linger, &discarded);
+      readFrame(pipe, linger, &discarded, nullptr, kMaxHandshakeFrameBytes);
     }
     return false;
   };
@@ -613,10 +706,14 @@ bool BrowserBridgePipeServer::handshake(Connection &connection) {
     return refuse(QStringLiteral("unauthorized: %1").arg(why));
   }
   QString refusal;
+  bool admitted = false;
   {
     // Admitted before the welcome goes out, so two relays handshaking at once
     // cannot both take the last place.
     const std::lock_guard<std::mutex> lock(mutex_);
+    if (!running_) {
+      return false;
+    }
     connection.versions = peerVersionsFromHello(hello);
     connection.profile =
         peerProfileFromJson(hello.value(QStringLiteral("profile_name")),
@@ -625,11 +722,16 @@ bool BrowserBridgePipeServer::handshake(Connection &connection) {
     for (const ConnectionPtr &candidate : connections_) {
       if (candidate.get() == &connection) {
         refusal = admit(candidate);
+        admitted = refusal.isEmpty();
+        break;
       }
     }
   }
   if (!refusal.isEmpty()) {
     return refuse(refusal);
+  }
+  if (!admitted) {
+    return false;
   }
   cv_.notify_all();
   // `version` is this server's own; a relay older than 1.9.0 reads only the
@@ -671,7 +773,7 @@ bool BrowserBridgePipeServer::verifyPeer(NativeIpcHandle handle,
 }
 
 void BrowserBridgePipeServer::serveConnected(Connection &connection) {
-  const HANDLE pipe = connection.handle;
+  HANDLE pipe = connection.handle;
   while (true) {
     std::unique_lock<std::mutex> lock(mutex_);
     // Wait in slices, never for as long as it takes. From inside a wait only a
@@ -708,34 +810,41 @@ void BrowserBridgePipeServer::serveConnected(Connection &connection) {
     QJsonObject reply;
     Exchange result;
     QString why;
+    bool timed_out = false;
     if (!writeFrame(pipe, request, deadline)) {
       result.error = QStringLiteral(
           "browser did not accept the command (timeout or reset)");
-    } else if (!awaitReply(pipe, request, &reply, &why)) {
+    } else if (!awaitReply(pipe, request, &reply, &why, &timed_out)) {
       result.error = why;
-      // Abandoning the exchange here does not stop the extension: a handler
-      // that POLLS (browser_download runs to 120 s, well past this deadline)
-      // keeps driving the page for as long as ITS own timeout allows, because
-      // nothing has told it the command is dead. The cancel is that signal --
-      // the relay forwards it while it waits, the extension retires the command
-      // generation, and the poll loop stops on its next iteration. Best effort
-      // on a fresh short budget: the deadline above has already elapsed, and a
-      // peer that will not take the frame is being torn down anyway.
-      const IoDeadline cancel_deadline{.m_deadline_tick = GetTickCount64() +
-                                                          kCancelWriteBudgetMs,
-                                       .m_cancel_event = shutdown_event_};
-      if (writeFrame(
-              pipe,
-              QJsonObject{{QStringLiteral("type"), QStringLiteral("cancel")}},
-              cancel_deadline)) {
-        // Do not tear down until the relay has had the chance to act on it. The
-        // late reply is the proof it did; it belongs to a command this exchange
-        // has already failed, so it is read only to be discarded.
-        const IoDeadline drain_deadline{.m_deadline_tick = GetTickCount64() +
-                                                           kCancelDrainBudgetMs,
-                                        .m_cancel_event = shutdown_event_};
-        QJsonObject discarded;
-        readFrame(pipe, drain_deadline, &discarded);
+      // Abandoning a timed-out exchange here does not stop the extension: a
+      // handler that POLLS (browser_download runs to 120 s, well past this
+      // deadline) keeps driving the page for as long as ITS own timeout allows,
+      // because nothing has told it the command is dead. Send the best-effort
+      // cancel only when the peer timed out (not when it already closed or the
+      // server is stopping).
+      if (timed_out) {
+        const IoDeadline cancel_deadline{
+            .m_deadline_tick = GetTickCount64() + kCancelWriteBudgetMs,
+            .m_cancel_event = shutdown_event_};
+        if (writeFrame(
+                pipe,
+                QJsonObject{{QStringLiteral("type"), QStringLiteral("cancel")}},
+                cancel_deadline)) {
+          // Do not tear down until the relay has had the chance to act on it.
+          // Drain past any already-queued progress beats until the cancelled
+          // reply arrives or the short drain budget elapses.
+          const IoDeadline drain_deadline{
+              .m_deadline_tick = GetTickCount64() + kCancelDrainBudgetMs,
+              .m_cancel_event = shutdown_event_};
+          for (int drained = 0; drained < kMaxCancelDrainFrames; ++drained) {
+            QJsonObject discarded;
+            if (!readFrame(pipe, drain_deadline, &discarded) ||
+                discarded.value(QStringLiteral("type")).toString() !=
+                    QLatin1String("progress")) {
+              break;
+            }
+          }
+        }
       }
     } else {
       result.ok = true;
@@ -756,7 +865,11 @@ void BrowserBridgePipeServer::serveConnected(Connection &connection) {
 
 bool BrowserBridgePipeServer::awaitReply(NativeIpcHandle handle,
                                          const QJsonObject &request,
-                                         QJsonObject *reply, QString *why) {
+                                         QJsonObject *reply, QString *why,
+                                         bool *timed_out) {
+  if (timed_out != nullptr) {
+    *timed_out = false;
+  }
   const ULONGLONG started = GetTickCount64();
   const ULONGLONG absolute_end =
       started + static_cast<ULONGLONG>(options_.max_exchange_ms);
@@ -794,14 +907,20 @@ bool BrowserBridgePipeServer::awaitReply(NativeIpcHandle handle,
     const ULONGLONG quiet_end =
         GetTickCount64() + static_cast<ULONGLONG>(options_.io_timeout_ms);
     ceiling_bounds_read = absolute_end <= quiet_end;
-    const IoDeadline deadline{
+    IoDeadline deadline{
         .m_deadline_tick = ceiling_bounds_read ? absolute_end : quiet_end,
         .m_cancel_event = shutdown_event_,
         // The reply's own transfer counts as progress: a frame big enough to
         // take longer than one budget to cross is not a silent peer.
         .m_refresh_ms = static_cast<DWORD>(options_.io_timeout_ms),
         .m_absolute_tick = absolute_end};
-    if (!readFrame(handle, deadline, reply, &end)) {
+    if (!readFrame(handle, &deadline, reply, &end)) {
+      if (deadline.m_hit_ceiling) {
+        ceiling_bounds_read = true;
+      }
+      if (timed_out != nullptr) {
+        *timed_out = (end == ReadEnd::Silent);
+      }
       *why = whyItEnded();
       return false;
     }
@@ -811,6 +930,11 @@ bool BrowserBridgePipeServer::awaitReply(NativeIpcHandle handle,
     }
     ++beats;
     if (GetTickCount64() >= absolute_end) {
+      ceiling_bounds_read = true;
+      end = ReadEnd::Silent;
+      if (timed_out != nullptr) {
+        *timed_out = true;
+      }
       *why = whyItEnded();
       return false;
     }

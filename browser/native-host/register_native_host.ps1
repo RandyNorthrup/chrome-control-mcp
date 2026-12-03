@@ -50,19 +50,43 @@ $ErrorActionPreference = "Stop"
 # that gets written into the manifest or the registry as if it were a real value.
 Set-StrictMode -Version Latest
 
+function Assert-LocalExecutablePath {
+    param([Parameter(Mandatory)][string]$CandidatePath)
+
+    if ($CandidatePath.StartsWith("\\")) {
+        throw "Host executable must be a local path, not a UNC/device path: $CandidatePath"
+    }
+    $candidateRoot = [System.IO.Path]::GetPathRoot($CandidatePath)
+    $driveType = [System.IO.DriveType]::Unknown
+    try {
+        $driveType = (New-Object System.IO.DriveInfo($candidateRoot)).DriveType
+    }
+    catch {
+        $driveType = [System.IO.DriveType]::Unknown
+    }
+    if ($driveType -ne [System.IO.DriveType]::Fixed -and
+        $driveType -ne [System.IO.DriveType]::Removable) {
+        throw ("Host executable must live on a local volume; '$candidateRoot' is a $driveType drive: " +
+            $CandidatePath)
+    }
+}
+
 $HostName = "com.chromecontrolmcp.browser"
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $ManifestPath = Join-Path $ScriptDir "$HostName.json"
-# Per-user registration only. Constraining the override to HKCU: means a mistyped or
-# injected root cannot turn this into a machine-wide write under HKLM.
-if ($RegistryRoot -notmatch '^HKCU:\\') {
-    throw "RegistryRoot must be under HKCU: (per-user registration), got: $RegistryRoot"
+# Per-user registration only. Constraining the override to HKCU: without traversal or
+# wildcards means a mistyped or injected root cannot turn this into a machine-wide write
+# under HKLM or a wildcard deletion of sibling keys.
+if ($RegistryRoot -notmatch '\AHKCU:\\' -or
+    $RegistryRoot -match '[*?\[]' -or
+    $RegistryRoot -match '(^|[\\/])\.\.([\\/]|$)') {
+    throw "RegistryRoot must be a literal path under HKCU: (per-user registration), got: $RegistryRoot"
 }
 $RegKey = $RegistryRoot.TrimEnd('\') + "\" + $HostName
 
 if ($Unregister) {
-    if (Test-Path $RegKey) {
-        Remove-Item -Path $RegKey -Force
+    if (Test-Path -LiteralPath $RegKey) {
+        Remove-Item -LiteralPath $RegKey -Force
         Write-Host "Removed registry key $RegKey"
     }
     else {
@@ -78,46 +102,36 @@ if (-not $ExePath) {
 $ExePath = [System.IO.Path]::GetFullPath($ExePath)
 # Chrome re-resolves this path on every launch, so it must name a local file this
 # machine owns -- a UNC share would let a remote host supply the native host binary.
-if ($ExePath.StartsWith("\\")) {
-    throw "Host executable must be a local path, not a UNC/device path: $ExePath"
-}
-# A drive letter can itself BE a remote share ("net use Z: \\server\share"), so refusing the
-# UNC prefix alone leaves the very thing that prefix was guarding against wide open. Classify
-# the volume and accept only ones this machine owns. A root that cannot be classified is
-# refused with them: "could not tell" is not "local".
-$ExeRoot = [System.IO.Path]::GetPathRoot($ExePath)
-$ExeDriveType = [System.IO.DriveType]::Unknown
-try {
-    $ExeDriveType = (New-Object System.IO.DriveInfo($ExeRoot)).DriveType
-}
-catch {
-    $ExeDriveType = [System.IO.DriveType]::Unknown
-}
-if ($ExeDriveType -ne [System.IO.DriveType]::Fixed -and
-    $ExeDriveType -ne [System.IO.DriveType]::Removable) {
-    throw ("Host executable must live on a local volume; '$ExeRoot' is a $ExeDriveType drive: " +
-        $ExePath)
-}
+Assert-LocalExecutablePath -CandidatePath $ExePath
 # -LiteralPath so a wildcard cannot satisfy the guard while the unexpanded literal
 # is what gets written, and -PathType Leaf so a directory is not accepted as the
 # executable. Otherwise a registration Chrome can never launch is reported as success.
 if (-not (Test-Path -LiteralPath $ExePath -PathType Leaf)) {
     throw "Host executable not found: $ExePath (build chrome_control_mcp, or pass -ExePath)."
 }
+# Resolve any NTFS symlink or directory junction along the path and re-verify that the
+# final target also resides on a local volume.
+$exeItem = Get-Item -LiteralPath $ExePath
+if ($exeItem.LinkType) {
+    $resolvedTarget = $exeItem.ResolveLinkTarget($true)
+    if ($resolvedTarget) {
+        Assert-LocalExecutablePath -CandidatePath $resolvedTarget.FullName
+    }
+}
 
-# Normalize the extension id (accept a bare id or a full chrome-extension:// origin).
+# Normalize the extension ids (accept a bare id or a full chrome-extension:// origin).
 $id = $ExtensionId.Trim()
 $id = $id -replace "^chrome-extension://", ""
 $id = $id.TrimEnd("/")
-# -cnotmatch, not -notmatch: PowerShell's default matching is case-insensitive, which
-# would admit an upper-case id and write a non-canonical origin into the manifest. The
-# value that is validated has to be the exact value that is written.
-foreach ($candidate in @($id, $StoreExtensionId)) {
-    if ($candidate -cnotmatch "^[a-p]{32}$") {
+$storeId = $StoreExtensionId.Trim()
+# -cnotmatch with \A...\z, not ^...$: PowerShell's default matching is case-insensitive and
+# .NET '$' permits a trailing newline. Validate the exact canonical value that gets written.
+foreach ($candidate in @($id, $storeId)) {
+    if ($candidate -cnotmatch "\A[a-p]{32}\z") {
         throw "Extension id '$candidate' does not look like a 32-char lower-case Chrome extension id."
     }
 }
-$origins = @(@("chrome-extension://$id/", "chrome-extension://$StoreExtensionId/") | Select-Object -Unique)
+$origins = @(@("chrome-extension://$id/", "chrome-extension://$storeId/") | Select-Object -Unique)
 
 # Write the manifest with the concrete path + allowed origin. Native messaging
 # manifests require forward or escaped-backslash paths; ConvertTo-Json escapes them.
@@ -128,12 +142,14 @@ $manifest = [ordered]@{
     type = "stdio"
     allowed_origins = $origins
 }
-# Stage to a sibling and rename over the target only after the staged bytes parse:
+# Stage to a unique sibling and rename over the target only after the staged bytes parse:
 # an interrupted or failed write must leave the previous good manifest intact rather
-# than a truncated file Chrome refuses to parse.
-$ManifestTemp = "$ManifestPath.tmp"
+# than a truncated file Chrome refuses to parse. Always write UTF-8 without a BOM so both
+# Windows PowerShell 5.1 and PowerShell 7 produce JSON Chrome's parser accepts.
+$ManifestTemp = "$ManifestPath.$([guid]::NewGuid().ToString('N')).tmp"
 try {
-    $manifest | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $ManifestTemp -Encoding UTF8
+    $manifestJson = ($manifest | ConvertTo-Json -Depth 4) + [Environment]::NewLine
+    [System.IO.File]::WriteAllText($ManifestTemp, $manifestJson, [System.Text.UTF8Encoding]::new($false))
     $null = Get-Content -Raw -LiteralPath $ManifestTemp | ConvertFrom-Json
     Move-Item -LiteralPath $ManifestTemp -Destination $ManifestPath -Force
 }
@@ -155,7 +171,7 @@ Write-Host "Wrote host manifest: $ManifestPath"
 
 # Point Chrome at the manifest for this user.
 New-Item -Path $RegKey -Force | Out-Null
-Set-ItemProperty -Path $RegKey -Name "(Default)" -Value $ManifestPath
+Set-ItemProperty -LiteralPath $RegKey -Name "(Default)" -Value $ManifestPath
 
 # Read back both writes before claiming success: the manifest has to hold the exact
 # path and origin that were validated above, and the registry provider has to have

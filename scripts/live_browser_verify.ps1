@@ -13,6 +13,10 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
+if ($Site.Scheme -notin @('http', 'https')) {
+    throw "Site must use http or https scheme, got: $($Site.Scheme)"
+}
+
 $repoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 if (-not $Executable) {
     $isWindowsPlatform = [Runtime.InteropServices.RuntimeInformation]::IsOSPlatform(
@@ -28,26 +32,35 @@ if (-not $Executable) {
 }
 $Executable = (Resolve-Path -LiteralPath $Executable).Path
 
+$utf8NoBom = [Text.UTF8Encoding]::new($false)
 $start = [Diagnostics.ProcessStartInfo]::new()
 $start.FileName = $Executable
 $start.UseShellExecute = $false
 $start.RedirectStandardInput = $true
 $start.RedirectStandardOutput = $true
 $start.RedirectStandardError = $true
+$start.StandardOutputEncoding = $utf8NoBom
+$start.StandardErrorEncoding = $utf8NoBom
 $start.CreateNoWindow = $true
 
 $process = [Diagnostics.Process]::new()
 $process.StartInfo = $start
-if (-not $process.Start()) {
-    throw 'Could not start MCP server.'
-}
+$stderrTask = $null
+$started = $false
 
 function Send-McpRequest {
-    param([hashtable]$Request)
+    param(
+        [hashtable]$Request,
+        [int]$TimeoutMs = 60000
+    )
 
     $process.StandardInput.WriteLine(($Request | ConvertTo-Json -Compress -Depth 12))
     $process.StandardInput.Flush()
-    $line = $process.StandardOutput.ReadLine()
+    $lineTask = $process.StandardOutput.ReadLineAsync()
+    if (-not $lineTask.Wait($TimeoutMs)) {
+        throw "MCP server did not reply within $TimeoutMs ms."
+    }
+    $line = $lineTask.GetAwaiter().GetResult()
     if (-not $line) {
         throw 'MCP server returned no response.'
     }
@@ -62,16 +75,17 @@ function Invoke-BrowserTool {
     param(
         [int]$Id,
         [string]$Name,
-        [hashtable]$Arguments
+        [hashtable]$Arguments,
+        [int]$TimeoutMs = 60000
     )
 
-    $result = Send-McpRequest @{
+    $result = Send-McpRequest -TimeoutMs $TimeoutMs -Request @{
         jsonrpc = '2.0'
         id = $Id
         method = 'tools/call'
         params = @{ name = $Name; arguments = $Arguments }
     }
-    if ($result.isError) {
+    if ($result.PSObject.Properties['isError'] -and $result.isError) {
         throw "$Name failed: $($result.content[0].text)"
     }
     $result
@@ -93,7 +107,13 @@ function Find-Ref {
 
 $temporaryTabOpen = $false
 try {
-    $null = Send-McpRequest @{
+    if (-not $process.Start()) {
+        throw 'Could not start MCP server.'
+    }
+    $started = $true
+    $stderrTask = $process.StandardError.ReadToEndAsync()
+
+    $null = Send-McpRequest -Request @{
         jsonrpc = '2.0'
         id = 1
         method = 'initialize'
@@ -151,7 +171,8 @@ try {
         full_page = $false
         include_control_overlay = [bool]$IncludeControlOverlay
     }
-    $image = @($screenshot.content | Where-Object type -EQ 'image')[0]
+    $images = @($screenshot.content | Where-Object type -EQ 'image')
+    $image = if ($images.Count -gt 0) { $images[0] } else { $null }
     if (-not $image -or $image.mimeType -ne 'image/png' -or $image.data.Length -lt 100) {
         throw 'Screenshot did not return valid PNG image content.'
     }
@@ -192,25 +213,32 @@ try {
     }
 }
 finally {
-    if ($temporaryTabOpen -and -not $process.HasExited) {
-        try {
-            $null = Invoke-BrowserTool -Id 99 -Name 'browser_close_tab' -Arguments @{}
+    if ($started) {
+        if ($temporaryTabOpen -and -not $process.HasExited) {
+            try {
+                $null = Invoke-BrowserTool -Id 99 -Name 'browser_close_tab' -Arguments @{} -TimeoutMs 10000
+            }
+            catch {
+                Write-Warning "Could not close temporary verification tab: $($_.Exception.Message)"
+            }
         }
-        catch {
-            Write-Warning "Could not close temporary verification tab: $($_.Exception.Message)"
+        if (-not $process.HasExited) {
+            $process.StandardInput.Close()
+            $null = $process.WaitForExit(5000)
         }
-    }
-    if (-not $process.HasExited) {
-        $process.StandardInput.Close()
-        $null = $process.WaitForExit(5000)
-    }
-    if (-not $process.HasExited) {
-        $process.Kill()
-        $process.WaitForExit()
-    }
-    $stderr = $process.StandardError.ReadToEnd()
-    if ($stderr) {
-        Write-Warning $stderr
+        if (-not $process.HasExited) {
+            $process.Kill()
+            $process.WaitForExit()
+        }
+        if ($stderrTask) {
+            $null = $stderrTask.Wait(5000)
+            if ($stderrTask.IsCompletedSuccessfully) {
+                $stderr = $stderrTask.GetAwaiter().GetResult()
+                if ($stderr) {
+                    Write-Warning $stderr
+                }
+            }
+        }
     }
     $process.Dispose()
 }

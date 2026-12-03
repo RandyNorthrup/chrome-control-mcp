@@ -15,6 +15,7 @@
 #include <QStringList>
 #include <QVersionNumber>
 
+#include <algorithm>
 #include <iterator>
 #include <thread>
 
@@ -191,6 +192,9 @@ void BrowserControl::syncConnections() {
     if (current_connection_ == it->first) {
       current_connection_ = 0;
     }
+    if (recording_connection_ == it->first) {
+      recording_connection_ = 0;
+    }
     it = known_.erase(it);
     lost = true;
     changed = true;
@@ -226,8 +230,15 @@ bool BrowserControl::relayPlausiblyAttaching() const {
 
 void BrowserControl::awaitAttachingRelay() const {
   const Clock::time_point deadline = Clock::now() + relay_attach_wait_;
-  while (!pipe_.clientConnected() && Clock::now() < deadline) {
-    std::this_thread::sleep_for(kRelayAttachPoll);
+  while (!pipe_.clientConnected()) {
+    const Clock::time_point now = Clock::now();
+    if (now >= deadline) {
+      break;
+    }
+    const auto remaining =
+        std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now);
+    std::this_thread::sleep_for(std::min(
+        kRelayAttachPoll, std::max(std::chrono::milliseconds(1), remaining)));
   }
 }
 
@@ -274,14 +285,16 @@ QString BrowserControl::takeVersionNotice() {
 }
 
 QJsonObject BrowserControl::connectionVersions() const {
-  const bool connected = pipe_.clientConnected();
-  const BridgePeerVersions peer = pipe_.peerVersions();
+  const QList<BridgeConnectionInfo> conns = pipe_.connections();
+  const bool connected = !conns.isEmpty();
+  const BridgePeerVersions peer =
+      connected ? conns.last().versions : BridgePeerVersions{};
   const auto versionOrNull = [](const QString &version) {
     return version.isEmpty() ? QJsonValue(QJsonValue::Null)
                              : QJsonValue(version);
   };
   QJsonArray profiles;
-  for (const BridgeConnectionInfo &info : pipe_.connections()) {
+  for (const BridgeConnectionInfo &info : conns) {
     const auto known = known_.find(info.id);
     const QString name =
         known != known_.end() && !known->second.name.isEmpty()
@@ -325,9 +338,11 @@ QString BrowserControl::profileName(quint64 id) const {
 
 QJsonObject BrowserControl::askProfile(quint64 id) {
   QJsonObject payload;
-  const ToolResult asked = exchange(
-      id, session_.beginInternalCommand(QStringLiteral("profileState"), {}),
-      &payload);
+  const ToolResult asked =
+      exchange(id,
+               session_.beginInternalCommand(QStringLiteral("profileState"), {},
+                                             0, false),
+               &payload);
   if (asked.is_error) {
     return {}; // an extension older than profiles: it cannot say
   }
@@ -361,14 +376,14 @@ quint64 BrowserControl::lastFocusedConnection() {
   if (known_.size() == 1) {
     return known_.begin()->first;
   }
-  quint64 best = 0;
-  double best_at = -1;
+  quint64 best = known_.begin()->first;
+  double best_at = -1.0;
   for (const auto &[id, known] : known_) {
     const QJsonObject state = askProfile(id);
     if (state.value(QStringLiteral("focused")).toBool()) {
       return id; // the user is in this profile's window right now
     }
-    const double at = state.value(QStringLiteral("focused_at")).toDouble();
+    const double at = state.value(QStringLiteral("focused_at")).toDouble(-1.0);
     // Ties -- nothing ever focused -- go to the oldest connection, which is
     // the first one met.
     if (at > best_at) {
@@ -393,12 +408,12 @@ quint64 BrowserControl::ownerOfTab(qint64 tab_id) {
   }
   for (const auto &[id, connection] : known_) {
     QJsonObject payload;
-    const ToolResult asked =
-        exchange(id,
-                 session_.beginInternalCommand(
-                     QStringLiteral("findTab"),
-                     QJsonObject{{QStringLiteral("tab_id"), tab_id}}),
-                 &payload);
+    const ToolResult asked = exchange(
+        id,
+        session_.beginInternalCommand(
+            QStringLiteral("findTab"),
+            QJsonObject{{QStringLiteral("tab_id"), tab_id}}, tab_id, false),
+        &payload);
     if (!asked.is_error && payload.value(QStringLiteral("exists")).toBool()) {
       tab_owner_.insert(tab_id, id);
       return id;
@@ -440,31 +455,44 @@ quint64 BrowserControl::routeOne(const QString &name,
     return 0; // nothing connected: the session refuses as it always has
   }
   const QString profile = arguments.value(QStringLiteral("profile")).toString();
-  const bool takes_profile = name == QLatin1String("browser_new_tab") ||
-                             name == QLatin1String("browser_window") ||
-                             name == QLatin1String("browser_cookies") ||
-                             name == QLatin1String("browser_permission");
-  if (takes_profile && !profile.trimmed().isEmpty()) {
+  if (browser::toolTakesProfile(name) && !profile.trimmed().isEmpty()) {
     return connectionForProfile(profile, error);
   }
   if (known_.size() == 1) {
     return known_.begin()->first;
   }
-  // A tab named outright, or through a ref bound to it.
+  if (name == QLatin1String("browser_record_stop") &&
+      recording_connection_ != 0 && known_.contains(recording_connection_)) {
+    return recording_connection_;
+  }
+  // A tab named outright, or through a ref bound to it (including
+  // browser_fill_form's fields[i].ref).
   qint64 tab_id = 0;
-  if (arguments.value(QStringLiteral("tab_id")).isDouble()) {
-    tab_id = arguments.value(QStringLiteral("tab_id")).toInteger();
-  } else {
+  if (!browser::tabIdFromJson(arguments.value(QStringLiteral("tab_id")),
+                              &tab_id)) {
+    const auto tabForRef = [this](const QString &ref, qint64 *out) {
+      if (ref.isEmpty()) {
+        return false;
+      }
+      return browser::tabIdFromJson(
+          session_.refIndex().value(ref).toObject().value(
+              QStringLiteral("tabId")),
+          out);
+    };
     for (const QString &key :
          {QStringLiteral("ref"), QStringLiteral("to_ref")}) {
-      const QString ref = arguments.value(key).toString();
-      if (!ref.isEmpty()) {
-        tab_id = session_.refIndex()
-                     .value(ref)
-                     .toObject()
-                     .value(QStringLiteral("tabId"))
-                     .toInteger();
+      if (tabForRef(arguments.value(key).toString(), &tab_id)) {
         break;
+      }
+    }
+    if (tab_id == 0 && name == QLatin1String("browser_fill_form")) {
+      const QJsonArray fields =
+          arguments.value(QStringLiteral("fields")).toArray();
+      for (const auto &entry : fields) {
+        if (tabForRef(entry.toObject().value(QStringLiteral("ref")).toString(),
+                      &tab_id)) {
+          break;
+        }
       }
     }
   }
@@ -474,10 +502,11 @@ quint64 BrowserControl::routeOne(const QString &name,
     // browser always did, that it has no such tab.
     return owner != 0 ? owner : currentConnection();
   }
+  qint64 window_id = 0;
   if (name == QLatin1String("browser_window") &&
-      arguments.value(QStringLiteral("window_id")).isDouble()) {
-    const quint64 owner =
-        ownerOfWindow(arguments.value(QStringLiteral("window_id")).toInteger());
+      browser::tabIdFromJson(arguments.value(QStringLiteral("window_id")),
+                             &window_id)) {
+    const quint64 owner = ownerOfWindow(window_id);
     return owner != 0 ? owner : currentConnection();
   }
   if (name == QLatin1String("browser_new_tab") ||
@@ -491,16 +520,18 @@ quint64 BrowserControl::routeOne(const QString &name,
 }
 
 void BrowserControl::learnFromReply(quint64 id, const QJsonObject &reply) {
-  if (reply.value(QStringLiteral("tabId")).isDouble()) {
-    tab_owner_.insert(reply.value(QStringLiteral("tabId")).toInteger(), id);
+  qint64 parsed = 0;
+  if (browser::tabIdFromJson(reply.value(QStringLiteral("tabId")), &parsed)) {
+    tab_owner_.insert(parsed, id);
   }
   const QJsonObject payload = reply.value(QStringLiteral("payload")).toObject();
-  if (payload.value(QStringLiteral("tab_id")).isDouble()) {
-    tab_owner_.insert(payload.value(QStringLiteral("tab_id")).toInteger(), id);
+  if (browser::tabIdFromJson(payload.value(QStringLiteral("tab_id")),
+                             &parsed)) {
+    tab_owner_.insert(parsed, id);
   }
-  if (payload.value(QStringLiteral("window_id")).isDouble()) {
-    window_owner_.insert(payload.value(QStringLiteral("window_id")).toInteger(),
-                         id);
+  if (browser::tabIdFromJson(payload.value(QStringLiteral("window_id")),
+                             &parsed)) {
+    window_owner_.insert(parsed, id);
   }
   for (const QString &list :
        {QStringLiteral("tabs"), QStringLiteral("your_tabs")}) {
@@ -509,20 +540,32 @@ void BrowserControl::learnFromReply(quint64 id, const QJsonObject &reply) {
       const QJsonValue tab_id = tab.contains(QStringLiteral("tab_id"))
                                     ? tab.value(QStringLiteral("tab_id"))
                                     : tab.value(QStringLiteral("id"));
-      if (tab_id.isDouble()) {
-        tab_owner_.insert(tab_id.toInteger(), id);
+      if (browser::tabIdFromJson(tab_id, &parsed)) {
+        tab_owner_.insert(parsed, id);
       }
-      if (tab.value(QStringLiteral("window_id")).isDouble()) {
-        window_owner_.insert(tab.value(QStringLiteral("window_id")).toInteger(),
-                             id);
+      if (browser::tabIdFromJson(tab.value(QStringLiteral("window_id")),
+                                 &parsed)) {
+        window_owner_.insert(parsed, id);
       }
     }
   }
   for (const auto &entry : payload.value(QStringLiteral("windows")).toArray()) {
-    const QJsonValue window_id =
-        entry.toObject().value(QStringLiteral("window_id"));
-    if (window_id.isDouble()) {
-      window_owner_.insert(window_id.toInteger(), id);
+    if (browser::tabIdFromJson(
+            entry.toObject().value(QStringLiteral("window_id")), &parsed)) {
+      window_owner_.insert(parsed, id);
+    }
+  }
+  // Evict tabs the reply reports as gone or closed so stale routing entries do
+  // not accumulate or outlive a closed tab.
+  for (const auto &entry :
+       reply.value(QStringLiteral("goneTabIds")).toArray()) {
+    if (browser::tabIdFromJson(entry, &parsed)) {
+      tab_owner_.remove(parsed);
+    }
+  }
+  for (const auto &entry : payload.value(QStringLiteral("closed")).toArray()) {
+    if (browser::tabIdFromJson(entry, &parsed)) {
+      tab_owner_.remove(parsed);
     }
   }
   // The profile's name as the extension says it now: renamed on the options
@@ -600,12 +643,26 @@ ToolResult BrowserControl::fanOut(const QString &name,
     capped = capped || payload.value(QStringLiteral("capped")).toBool();
   }
   if (profiles.isEmpty() && !failed.isEmpty()) {
-    return {
-        .text =
-            failed.first().toObject().value(QStringLiteral("error")).toString(),
-        .is_error = true,
-        .image_base64 = {},
-        .image_mime = {}};
+    if (failed.size() == 1) {
+      return {.text = failed.first()
+                          .toObject()
+                          .value(QStringLiteral("error"))
+                          .toString(),
+              .is_error = true,
+              .image_base64 = {},
+              .image_mime = {}};
+    }
+    QStringList messages;
+    for (const auto &entry : failed) {
+      const QJsonObject obj = entry.toObject();
+      messages.append(QStringLiteral("%1: %2").arg(
+          obj.value(QStringLiteral("profile")).toString(),
+          obj.value(QStringLiteral("error")).toString()));
+    }
+    return {.text = messages.join(QStringLiteral("; ")),
+            .is_error = true,
+            .image_base64 = {},
+            .image_mime = {}};
   }
   QJsonObject merged{{QStringLiteral("profiles"), profiles}};
   if (name == QLatin1String("browser_tabs")) {
@@ -629,8 +686,17 @@ ToolResult BrowserControl::fanOut(const QString &name,
   if (!failed.isEmpty()) {
     merged.insert(QStringLiteral("failed"), failed);
   }
-  return {.text = QString::fromUtf8(
-              QJsonDocument(merged).toJson(QJsonDocument::Compact)),
+  const QString merged_text =
+      QString::fromUtf8(QJsonDocument(merged).toJson(QJsonDocument::Compact));
+  constexpr qsizetype kMaxMergedReplyChars = qsizetype{8} * 1024 * 1024;
+  if (merged_text.size() > kMaxMergedReplyChars) {
+    return {.text = QStringLiteral(
+                "The combined browser reply is too large to return."),
+            .is_error = true,
+            .image_base64 = {},
+            .image_mime = {}};
+  }
+  return {.text = merged_text,
           .is_error = false,
           .image_base64 = {},
           .image_mime = {}};
@@ -719,7 +785,14 @@ ToolResult BrowserControl::dispatch(const QString &name,
               .image_mime = {}};
     }
   }
-  return exchange(target, outgoing);
+  const ToolResult result = exchange(target, outgoing);
+  if (name == QLatin1String("browser_record_start") && !result.is_error &&
+      target != 0) {
+    recording_connection_ = target;
+  } else if (name == QLatin1String("browser_record_stop")) {
+    recording_connection_ = 0;
+  }
+  return result;
 }
 
 ToolResult BrowserControl::exchange(
@@ -747,6 +820,9 @@ ToolResult BrowserControl::exchange(
   const browser::BrowserBridgeSession::Incoming incoming =
       session_.onReply(exchange.reply);
   if (!incoming.matched) {
+    // Retire the still-outstanding op so a mismatched reply cannot permanently
+    // wedge the session in "already in progress".
+    session_.retireOutstanding();
     return {.text = QStringLiteral(
                 "The browser reply did not correlate to the request."),
             .is_error = true,
@@ -773,6 +849,11 @@ ToolResult BrowserControl::exchange(
 
 ToolResult BrowserControl::invokeWithFiles(quint64 id, const QString &name,
                                            const QJsonObject &arguments) {
+  // Check browser connectivity BEFORE touching local files on disk so a
+  // disconnected server does not act as a filesystem existence oracle.
+  if (!session_.connected()) {
+    return exchange(id, session_.beginCommand(name, arguments));
+  }
   // Refuse a malformed call before any file is read or sent: chunks that went
   // ahead of a command the contract then rejects would sit in the extension's
   // buffer, which holds only a few uploads, until the session ended.
@@ -842,13 +923,12 @@ ToolResult BrowserControl::invokeWithFiles(quint64 id, const QString &name,
       const ToolResult sent = exchange(id, chunk);
       if (sent.is_error) {
         // Say which file and where it stopped: "the upload failed" leaves a
-        // caller with several files and no idea which one to look at.
+        // caller with several files and no idea which one to look at. Single-
+        // pass arg() so an untrusted filename containing "%2" is not rescanned.
         return {.text =
                     QStringLiteral("Sending %1 failed at piece %2 of %3: %4")
-                        .arg(file.name)
-                        .arg(seq + 1)
-                        .arg(total)
-                        .arg(sent.text),
+                        .arg(file.name, QString::number(seq + 1),
+                             QString::number(total), sent.text),
                 .is_error = true,
                 .image_base64 = {},
                 .image_mime = {}};
@@ -914,6 +994,9 @@ ToolResult BrowserControl::uploadInPieces(quint64 id, const QString &name,
   // will be. Without a ref the extension uses the picker the page opened.
   const QJsonObject target = session_.previewCommand(name, arguments);
   QJsonObject address;
+  qint64 target_tab_id = 0;
+  (void)browser::tabIdFromJson(target.value(QStringLiteral("tab_id")),
+                               &target_tab_id);
   for (const QString &key :
        {QStringLiteral("tab_id"), QStringLiteral("backendNodeId")}) {
     if (target.contains(key)) {
@@ -928,6 +1011,17 @@ ToolResult BrowserControl::uploadInPieces(quint64 id, const QString &name,
     browser::UploadPieceReader reader(file);
     const int total = reader.total();
     for (int seq = 0; seq < total; ++seq) {
+      // Stop immediately if a navigation/detach invalidated the target ref or
+      // tab between chunks rather than streaming the rest of a huge file.
+      if (seq > 0) {
+        const QString invalid = session_.argumentsError(name, arguments);
+        if (!invalid.isEmpty()) {
+          return {.text = invalid,
+                  .is_error = true,
+                  .image_base64 = {},
+                  .image_mime = {}};
+        }
+      }
       QString data;
       QString error;
       if (!reader.next(&data, &error)) {
@@ -943,15 +1037,13 @@ ToolResult BrowserControl::uploadInPieces(quint64 id, const QString &name,
       piece.insert(QStringLiteral("size"), static_cast<double>(file.size));
       piece.insert(QStringLiteral("data"), data);
       const ToolResult sent = exchange(
-          id,
-          session_.beginInternalCommand(QStringLiteral("uploadStage"), piece));
+          id, session_.beginInternalCommand(QStringLiteral("uploadStage"),
+                                            piece, target_tab_id));
       if (sent.is_error) {
         return {.text =
                     QStringLiteral("Sending %1 failed at piece %2 of %3: %4")
-                        .arg(file.name)
-                        .arg(seq + 1)
-                        .arg(total)
-                        .arg(sent.text),
+                        .arg(file.name, QString::number(seq + 1),
+                             QString::number(total), sent.text),
                 .is_error = true,
                 .image_base64 = {},
                 .image_mime = {}};

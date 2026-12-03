@@ -26,7 +26,9 @@ import { startFixtureServer } from "./fixture_server.mjs";
 import { McpClient, refFor } from "./mcp_client.mjs";
 
 const sleep = (milliseconds) =>
-  new Promise((resolve) => setTimeout(resolve, milliseconds));
+  new Promise((resolve) => {
+    setTimeout(resolve, milliseconds);
+  });
 const WORKER_URL =
   "chrome-extension://iojehhmnaigcejfcpmilpclmeljhlkaa/background.js";
 const GENERATED_KEY = "chrome_control_mcp.profileGenerated";

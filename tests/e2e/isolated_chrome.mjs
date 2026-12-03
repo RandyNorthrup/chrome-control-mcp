@@ -33,7 +33,9 @@ import readline from "node:readline";
 import { fileURLToPath } from "node:url";
 
 const sleep = (milliseconds) =>
-  new Promise((resolve) => setTimeout(resolve, milliseconds));
+  new Promise((resolve) => {
+    setTimeout(resolve, milliseconds);
+  });
 
 // The Chrome Web Store's public key for this extension: the store signs its build with the
 // matching private key, so an unpacked copy whose manifest carries this key has the store build's
@@ -271,7 +273,9 @@ export async function prepareIsolatedChrome({
     if (browser && !exited) {
       browser.kill("SIGTERM");
       await Promise.race([
-        new Promise((resolve) => browser.once("exit", resolve)),
+        new Promise((resolve) => {
+          browser.once("exit", resolve);
+        }),
         sleep(5000),
       ]);
       if (!exited) {
@@ -350,7 +354,10 @@ export async function prepareIsolatedChrome({
     // offers and a user does with their hands: a trackpad pinch.
     const portFile = path.join(profile, "DevToolsActivePort");
     let devtools = null;
-    for (let attempt = 0; attempt < 120 && !exited; attempt += 1) {
+    for (let attempt = 0; attempt < 120; attempt += 1) {
+      if (exited) {
+        break;
+      }
       const text = await readFile(portFile, "utf8").catch(() => "");
       const [port, browserPath] = text.split(/\r?\n/);
       if (port && browserPath) {

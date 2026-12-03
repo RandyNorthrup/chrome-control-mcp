@@ -140,11 +140,19 @@ test("a manifest the store would refuse is refused before the upload", async (t)
   const refusals = [
     [
       "a description over 132 characters",
-      (m) => (m.description = "x".repeat(DESCRIPTION_MAX + 1)),
+      (m) => {
+        m.description = "x".repeat(DESCRIPTION_MAX + 1);
+      },
       /133 characters/,
     ],
     ["no description", (m) => delete m.description, /no description/],
-    ["another version", (m) => (m.version = "0.0.1"), /version is 0\.0\.1/],
+    [
+      "another version",
+      (m) => {
+        m.version = "0.0.1";
+      },
+      /version is 0\.0\.1/,
+    ],
     [
       "an icon missing from the manifest",
       (m) => delete m.icons["48"],
@@ -157,7 +165,9 @@ test("a manifest the store would refuse is refused before the upload", async (t)
     ],
     [
       "manifest version 2",
-      (m) => (m.manifest_version = 2),
+      (m) => {
+        m.manifest_version = 2;
+      },
       /manifest_version is 2/,
     ],
   ];
@@ -175,10 +185,9 @@ test("a manifest the store would refuse is refused before the upload", async (t)
     });
   }
   // Exactly 132 characters is within the limit.
-  const dir = extensionCopy(
-    t,
-    (m) => (m.description = "x".repeat(DESCRIPTION_MAX)),
-  );
+  const dir = extensionCopy(t, (m) => {
+    m.description = "x".repeat(DESCRIPTION_MAX);
+  });
   assert.equal(
     JSON.parse(
       readZip(buildStorePackage({ extensionDir: dir, version }).bytes).find(
@@ -278,8 +287,15 @@ async function recordedApi(t, script) {
       reply(...handler(call));
     });
   });
-  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-  t.after(() => new Promise((resolve) => server.close(resolve)));
+  await new Promise((resolve) => {
+    server.listen(0, "127.0.0.1", resolve);
+  });
+  t.after(
+    () =>
+      new Promise((resolve) => {
+        server.close(resolve);
+      }),
+  );
   const base = `http://127.0.0.1:${server.address().port}`;
   const serviceAccountJson = JSON.stringify({
     type: "service_account",
@@ -492,7 +508,10 @@ test("processing that never ends gives up with a reason", async (t) => {
     runAgainst(api, {
       packageBytes: Buffer.from("zip"),
       pollTimeoutMs: 20,
-      sleep: () => new Promise((r) => setTimeout(r, 5)),
+      sleep: () =>
+        new Promise((r) => {
+          setTimeout(r, 5);
+        }),
     }),
     /still processing the upload/,
   );

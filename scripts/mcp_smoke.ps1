@@ -5,6 +5,8 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+
 $repoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 if (-not $Executable) {
     $isWindowsPlatform = [Runtime.InteropServices.RuntimeInformation]::IsOSPlatform(
@@ -20,12 +22,15 @@ if (-not $Executable) {
 }
 $Executable = (Resolve-Path -LiteralPath $Executable).Path
 
+$utf8NoBom = [Text.UTF8Encoding]::new($false)
 $start = [Diagnostics.ProcessStartInfo]::new()
 $start.FileName = $Executable
 $start.UseShellExecute = $false
 $start.RedirectStandardInput = $true
 $start.RedirectStandardOutput = $true
 $start.RedirectStandardError = $true
+$start.StandardOutputEncoding = $utf8NoBom
+$start.StandardErrorEncoding = $utf8NoBom
 $start.CreateNoWindow = $true
 $start.Environment['CHROME_CONTROL_MCP_REDACT_SENSITIVE_OUTPUT'] = 'true'
 if ($ReadOnly) {
@@ -50,22 +55,48 @@ $requests = @(
 
 $process = [Diagnostics.Process]::new()
 $process.StartInfo = $start
-if (-not $process.Start()) { throw 'Could not start MCP server.' }
-foreach ($request in $requests) {
-    $process.StandardInput.WriteLine(($request | ConvertTo-Json -Compress -Depth 10))
+try {
+    if (-not $process.Start()) {
+        throw 'Could not start MCP server.'
+    }
+    $stdoutTask = $process.StandardOutput.ReadToEndAsync()
+    $stderrTask = $process.StandardError.ReadToEndAsync()
+    foreach ($request in $requests) {
+        $process.StandardInput.WriteLine(($request | ConvertTo-Json -Compress -Depth 10))
+    }
+    $process.StandardInput.Close()
+    if (-not $process.WaitForExit(30000)) {
+        $process.Kill()
+        $process.WaitForExit()
+        throw 'MCP server timed out during smoke test.'
+    }
+    $stdout = $stdoutTask.GetAwaiter().GetResult()
+    $stderr = $stderrTask.GetAwaiter().GetResult()
+    if ($process.ExitCode -ne 0) {
+        throw "MCP server exited $($process.ExitCode): $stderr"
+    }
 }
-$process.StandardInput.Close()
-$stdout = $process.StandardOutput.ReadToEnd()
-$stderr = $process.StandardError.ReadToEnd()
-$process.WaitForExit()
-if ($process.ExitCode -ne 0) {
-    throw "MCP server exited $($process.ExitCode): $stderr"
+finally {
+    if ($process) {
+        try {
+            if (-not $process.HasExited) {
+                $process.Kill()
+                $process.WaitForExit()
+            }
+        }
+        catch {
+            Write-Verbose "Process was not started or already exited: $($_.Exception.Message)"
+        }
+        $process.Dispose()
+    }
 }
 
 $responses = @($stdout -split "`r?`n" | Where-Object { $_ } | ForEach-Object {
         $_ | ConvertFrom-Json
     })
-if ($responses.Count -ne 3) { throw "Expected 3 MCP responses; received $($responses.Count)." }
+if ($responses.Count -ne 3) {
+    throw "Expected 3 MCP responses; received $($responses.Count)."
+}
 
 $initialize = $responses | Where-Object id -EQ 1
 if ($initialize.result.serverInfo.name -ne 'chrome-control-mcp') {
@@ -73,18 +104,22 @@ if ($initialize.result.serverInfo.name -ne 'chrome-control-mcp') {
 }
 
 $catalog = $responses | Where-Object id -EQ 2
-$expectedTools = if ($ReadOnly) { 12 } else { 47 }
+$expectedTools = if ($ReadOnly) { 15 } else { 55 }
 if (@($catalog.result.tools).Count -ne $expectedTools) {
     throw "Expected $expectedTools tools; received $(@($catalog.result.tools).Count)."
 }
 
 $statusResponse = $responses | Where-Object id -EQ 3
-if ($statusResponse.result.isError) { throw 'browser_extension_status returned an MCP error.' }
+if ($statusResponse.result.PSObject.Properties['isError'] -and $statusResponse.result.isError) {
+    throw 'browser_extension_status returned an MCP error.'
+}
 $status = $statusResponse.result.content[0].text | ConvertFrom-Json
 if ($status.extension_id -ne 'iojehhmnaigcejfcpmilpclmeljhlkaa') {
     throw 'Extension status returned wrong pinned extension id.'
 }
-if (-not $status.extension_present) { throw 'Unpacked extension files are not staged beside the server.' }
+if (-not $status.extension_present) {
+    throw 'Unpacked extension files are not staged beside the server.'
+}
 
 [pscustomobject]@{
     server = $initialize.result.serverInfo.name

@@ -24,7 +24,7 @@ using NativeIpcHandle = HANDLE;
 inline const NativeIpcHandle kInvalidNativeIpcHandle = INVALID_HANDLE_VALUE;
 
 inline void closeNativeIpcHandle(NativeIpcHandle handle) {
-  if (handle != kInvalidNativeIpcHandle) {
+  if (handle != kInvalidNativeIpcHandle && handle != nullptr) {
     CloseHandle(handle);
   }
 }
@@ -33,14 +33,18 @@ using NativeIpcHandle = int;
 inline constexpr NativeIpcHandle kInvalidNativeIpcHandle = -1;
 
 inline void closeNativeIpcHandle(NativeIpcHandle handle) {
-  if (handle != kInvalidNativeIpcHandle) {
+  if (handle >= 0) {
     ::close(handle);
   }
 }
 #endif
 
 [[nodiscard]] inline bool nativeIpcHandleIsValid(NativeIpcHandle handle) {
-  return handle != kInvalidNativeIpcHandle;
+#ifdef Q_OS_WIN
+  return handle != kInvalidNativeIpcHandle && handle != nullptr;
+#else
+  return handle >= 0;
+#endif
 }
 
 /// This process's own id, as the rendezvous record spells it. The record stores

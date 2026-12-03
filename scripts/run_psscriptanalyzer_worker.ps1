@@ -15,6 +15,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $maximumAttempts = 5
+$findings = @()
 for ($attempt = 1; $attempt -le $maximumAttempts; $attempt++) {
     try {
         Import-Module PSScriptAnalyzer -RequiredVersion $AnalyzerVersion -Force
@@ -34,8 +35,10 @@ for ($attempt = 1; $attempt -le $maximumAttempts; $attempt++) {
 if ($findings.Count -gt 0) {
     $findings |
         Sort-Object ScriptPath, Line, Column |
-        Format-Table -AutoSize |
-        Out-String |
-        Write-Error
+        ForEach-Object {
+            [Console]::Error.WriteLine(
+                "$($_.ScriptPath):$($_.Line):$($_.Column) [$($_.Severity)] $($_.RuleName): $($_.Message)"
+            )
+        }
     exit 1
 }

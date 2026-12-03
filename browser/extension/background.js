@@ -840,6 +840,15 @@ function makeTabState(tabId, origin) {
     // them a moment after the command that may have opened one.
     pickersArmed: false,
     disarmTimer: null,
+
+    // Whether the CDP Fetch domain is currently enabled on this tab for HTTP auth interception,
+    // and which requestIds have already been answered with credentials (prevents infinite 401 loops).
+    fetchEnabled: false,
+    authAttempted: new Set(),
+
+    // The session.commandGeneration at which the control presence overlay was last refreshed on
+    // this tab, so repeated ensureAttached() calls within one command skip redundant CDP evals.
+    lastPresenceGen: -1,
   };
 }
 
@@ -861,7 +870,13 @@ function holderOf(tabId) {
   if (typeof tabId !== "number") {
     return null;
   }
-  for (const session of [...sessions, ...pendingLeases.values()]) {
+  for (const session of sessions) {
+    const tab = session.tabs.get(tabId);
+    if (tab) {
+      return { session, tab };
+    }
+  }
+  for (const session of pendingLeases.values()) {
     const tab = session.tabs.get(tabId);
     if (tab) {
       return { session, tab };
@@ -1027,14 +1042,20 @@ function requireUnleasedTab(session, tab) {
 }
 
 // True when two origins are the same scheme://host:port. Both inputs are normalized through URL
-// so "https://host" and "https://host:443" compare equal; falls back to strict string equality
-// if either is not a parseable absolute origin (in which case a non-match fails closed).
+// so "https://host" and "https://host:443" compare equal; opaque origins ("null", e.g. file:,
+// data:, about:blank) never match each other. Falls back to strict string equality only when
+// either input is not a parseable URL.
 function originsMatch(a, b) {
   if (!a || !b) {
     return false;
   }
   try {
-    return new URL(a).origin === new URL(b).origin;
+    const oa = new URL(a).origin;
+    const ob = new URL(b).origin;
+    if (!oa || oa === "null" || !ob || ob === "null") {
+      return false;
+    }
+    return oa === ob;
   } catch (_e) {
     return a === b;
   }
@@ -1137,6 +1158,7 @@ function makeHub(fields) {
     // A host that needs an administrator's policy (requiresPolicy) is reached only while it is on.
     requiresPolicy: false,
     policyEnabled: false,
+    policyTouched: false,
     nextAttemptAt: 0,
     backoffTouched: false,
     // Until the stored interval has been read back, an optional host is not asked for at all: a
@@ -1363,11 +1385,11 @@ async function setBridgePaused(paused) {
   if (!paused) {
     return;
   }
-  for (const session of [...sessions]) {
+  for (const hub of HUBS) {
     // Everything goes back to the user as it stands: nothing is closed, because pausing says
     // "stop driving my browser", not "throw away what you were doing" -- the user may well want to
-    // look at it. The tabs leave the AI group and lose the highlight, so nothing still claims them.
-    endSession(session);
+    // look at it. Live and parked tabs alike leave the AI group and lose the highlight.
+    standDownHub(hub);
   }
 }
 
@@ -1379,6 +1401,16 @@ async function setBridgePaused(paused) {
 // unmarked, a tab that command opened was held, grouped and attached by a session nobody can reach.
 function endSession(session) {
   session.ended = true;
+  if (session.reconnectTimer) {
+    clearTimeout(session.reconnectTimer);
+    session.reconnectTimer = null;
+  }
+  if (session.probe) {
+    session.hub.probeOpenedAt = 0;
+  }
+  if (session.serverId && pendingLeases.get(session.serverId) === session) {
+    pendingLeases.delete(session.serverId);
+  }
   const port = session.port;
   session.port = null;
   void standDown(session, { closeOpened: false });
@@ -1406,7 +1438,7 @@ async function loadHostPolicy() {
     // No policy store (the unit harness, or a browser without one): the host stays off.
   }
   for (const hub of HUBS) {
-    if (hub.requiresPolicy) {
+    if (hub.requiresPolicy && !hub.policyTouched) {
       hub.policyEnabled = hostPolicyOn(managed);
     }
   }
@@ -1430,6 +1462,7 @@ function noteHostPolicy(changes, area) {
       continue;
     }
     const was = hub.policyEnabled;
+    hub.policyTouched = true;
     hub.policyEnabled = on;
     if (!on) {
       standDownHub(hub);
@@ -1452,6 +1485,10 @@ function standDownHub(hub) {
   for (const [serverId, parked] of [...pendingLeases]) {
     if (parked.hub === hub) {
       pendingLeases.delete(serverId);
+      if (parked.reconnectTimer) {
+        clearTimeout(parked.reconnectTimer);
+        parked.reconnectTimer = null;
+      }
       parked.ended = true;
       void standDown(parked, { closeOpened: false });
       ended = true;
@@ -1478,17 +1515,25 @@ function standDownHostsWithoutPolicy() {
 // Read back what the user chose before this worker existed. Chrome retires the worker every ~30 s,
 // so this runs often; it must not start an attempt of its own, only decide whether one is allowed.
 async function loadBridgeState() {
-  try {
-    const stored = await chrome.storage.local.get(BRIDGE_PAUSED_KEY);
-    if (!bridgePauseDecided) {
-      bridgePaused = Boolean(stored && stored[BRIDGE_PAUSED_KEY] === true);
+  const readPaused = async () => {
+    try {
+      const stored = await chrome.storage.local.get(BRIDGE_PAUSED_KEY);
+      if (!bridgePauseDecided) {
+        bridgePaused = Boolean(stored && stored[BRIDGE_PAUSED_KEY] === true);
+      }
+    } catch (_e) {
+      // Running is the safe default: the bridge is what the extension is for.
     }
-  } catch (_e) {
-    // Running is the safe default: the bridge is what the extension is for.
-  }
-  await loadHostPolicy();
-  for (const hub of HUBS) {
-    await loadHubBackoff(hub);
+  };
+  await Promise.all([
+    readPaused(),
+    loadHostPolicy(),
+    ...HUBS.map((hub) => loadHubBackoff(hub)),
+  ]);
+  if (bridgePaused) {
+    for (const hub of HUBS) {
+      standDownHub(hub);
+    }
   }
   showBridgeState();
 }
@@ -1574,9 +1619,10 @@ async function reloadForNewerHost(hostProtocol) {
     return;
   }
   versionReload.protocol = hostProtocol;
-  if (extensionInUse()) {
+  if (versionReload.inFlight || extensionInUse()) {
     return;
   }
+  versionReload.inFlight = true;
   try {
     const stored = await chrome.storage.local.get(RELOADED_FOR_KEY);
     const before = stored ? stored[RELOADED_FOR_KEY] : undefined;
@@ -1593,6 +1639,8 @@ async function reloadForNewerHost(hostProtocol) {
     chrome.runtime.reload();
   } catch (_e) {
     // Not reloaded: the session's error already tells the user how to do it by hand.
+  } finally {
+    versionReload.inFlight = false;
   }
 }
 
@@ -1614,6 +1662,7 @@ const MAX_PROFILE_NAME_CHARS = 64;
 const PROFILE_IDENTITY_WAIT_MS = 2000;
 const profileIdentity = {
   custom: "",
+  customTouched: false,
   email: "",
   generated: "",
   // When one of this profile's windows last took focus, from this or an earlier worker.
@@ -1663,44 +1712,55 @@ function profileFields(hub = CC_HUB) {
 }
 
 async function loadProfileIdentity() {
-  try {
-    const stored = await chrome.storage.local.get([
-      PROFILE_NAME_KEY,
-      PROFILE_GENERATED_KEY,
-    ]);
-    profileIdentity.custom = cleanProfileName(
-      stored && stored[PROFILE_NAME_KEY],
-    );
-    let generated = cleanProfileName(stored && stored[PROFILE_GENERATED_KEY]);
-    if (!/^profile-[0-9a-f]{6}$/.test(generated)) {
-      // Unique enough to tell a household's profiles apart; nothing about it is secret.
-      generated = generatedProfileName();
-      await chrome.storage.local.set({ [PROFILE_GENERATED_KEY]: generated });
+  const readLocal = async () => {
+    try {
+      const stored = await chrome.storage.local.get([
+        PROFILE_NAME_KEY,
+        PROFILE_GENERATED_KEY,
+      ]);
+      if (!profileIdentity.customTouched) {
+        profileIdentity.custom = cleanProfileName(
+          stored && stored[PROFILE_NAME_KEY],
+        );
+      }
+      let generated = cleanProfileName(stored && stored[PROFILE_GENERATED_KEY]);
+      if (!/^profile-[0-9a-f]{6}$/.test(generated)) {
+        // Unique enough to tell a household's profiles apart; nothing about it is secret.
+        generated = generatedProfileName();
+        await chrome.storage.local.set({ [PROFILE_GENERATED_KEY]: generated });
+      }
+      profileIdentity.generated = generated;
+    } catch (_e) {
+      // Storage unavailable: a name from this worker's life only, still unique enough to choose by.
+      profileIdentity.generated ||= generatedProfileName();
     }
-    profileIdentity.generated = generated;
-  } catch (_e) {
-    // Storage unavailable: a name from this worker's life only, still unique enough to choose by.
-    profileIdentity.generated ||= generatedProfileName();
-  }
-  try {
-    const info = await chrome.identity.getProfileUserInfo({
-      accountStatus: "ANY",
-    });
-    const email =
-      info && typeof info.email === "string" ? info.email.trim() : "";
-    profileIdentity.email = /^[^@\s]+@[^@\s]+$/.test(email)
-      ? email.slice(0, 254)
-      : "";
-  } catch (_e) {
-    profileIdentity.email = "";
-  }
-  try {
-    const stored = await chrome.storage.session.get(PROFILE_FOCUSED_KEY);
-    profileIdentity.focusedAt =
-      Number((stored && stored[PROFILE_FOCUSED_KEY]) || 0) || 0;
-  } catch (_e) {
-    // Not known: never focused, as far as choosing goes.
-  }
+  };
+  const readEmail = async () => {
+    try {
+      const info = await chrome.identity.getProfileUserInfo({
+        accountStatus: "ANY",
+      });
+      const email =
+        info && typeof info.email === "string" ? info.email.trim() : "";
+      profileIdentity.email = /^[^@\s]+@[^@\s]+$/.test(email)
+        ? email.slice(0, 254)
+        : "";
+    } catch (_e) {
+      profileIdentity.email = "";
+    }
+  };
+  const readFocused = async () => {
+    try {
+      const stored = await chrome.storage.session.get(PROFILE_FOCUSED_KEY);
+      if (profileIdentity.focusedAt === 0) {
+        profileIdentity.focusedAt =
+          Number((stored && stored[PROFILE_FOCUSED_KEY]) || 0) || 0;
+      }
+    } catch (_e) {
+      // Not known: never focused, as far as choosing goes.
+    }
+  };
+  await Promise.all([readLocal(), readEmail(), readFocused()]);
   profileIdentity.loaded = true;
 }
 
@@ -1708,6 +1768,7 @@ async function loadProfileIdentity() {
 // say the new name, and that is where the server learns it.
 function noteProfileStorage(changes, area) {
   if (area === "local" && changes && changes[PROFILE_NAME_KEY]) {
+    profileIdentity.customTouched = true;
     profileIdentity.custom = cleanProfileName(
       changes[PROFILE_NAME_KEY].newValue,
     );
@@ -1818,6 +1879,7 @@ const versionReload = {
   commandsRunning: 0,
   lastCommandEndedAt: 0,
   timer: null,
+  inFlight: false,
 };
 
 function noteInstalledVersion(version) {
@@ -1877,9 +1939,10 @@ async function reloadWhenIdle() {
 
 async function reloadForNewerInstall() {
   const version = versionReload.newer;
-  if (version === null || extensionInUse()) {
+  if (version === null || versionReload.inFlight || extensionInUse()) {
     return;
   }
+  versionReload.inFlight = true;
   try {
     const stored = await chrome.storage.local.get(RELOADED_FOR_VERSION_KEY);
     const before = stored ? stored[RELOADED_FOR_VERSION_KEY] : undefined;
@@ -1900,6 +1963,8 @@ async function reloadForNewerInstall() {
     chrome.runtime.reload();
   } catch (_e) {
     // Not reloaded: the server's notice tells the agent, and through it the user, to do it by hand.
+  } finally {
+    versionReload.inFlight = false;
   }
 }
 
@@ -1932,6 +1997,7 @@ function onDisconnect(session) {
     // to keep, nothing to retry soon, and nothing to say.
     sessions.delete(session);
     noteOptionalHostMissing(hub);
+    showBridgeState();
     return;
   }
   // An optional host whose relay never reached a bridge is there with nothing to attach to (its
@@ -1948,6 +2014,7 @@ function onDisconnect(session) {
   parkSession(session);
   if (session.surplus) {
     sessions.delete(session); // it had no server; there is nothing to retry for
+    showBridgeState();
     return;
   }
   // A port that never reached a bridge is the case the interval is for. One that DID reach one and
@@ -1965,6 +2032,7 @@ function onDisconnect(session) {
   if (!session.everReady) {
     growReconnectDelay(hub);
   }
+  showBridgeState();
 }
 
 // Open one native port and give it a session of its own.
@@ -2017,6 +2085,9 @@ function send(session, reply) {
     console.error("%s postMessage threw:", session.hub.logTag, e);
     const dead = session.port;
     session.port = null;
+    if (session.probe) {
+      session.hub.probeOpenedAt = 0;
+    }
     try {
       dead.disconnect();
     } catch (_e) {
@@ -2031,6 +2102,7 @@ function send(session, reply) {
     // still there to pick them back up.
     parkSession(session);
     scheduleReconnect(session);
+    showBridgeState();
   }
 }
 
@@ -2057,12 +2129,10 @@ async function ensureOffscreen() {
             "Encoding a tab recording to webm, which needs a DOM the service worker does not have.",
         });
       }
-    })();
-    // A failed creation must not be remembered as success, or every later
-    // recording would skip straight to messaging a document that is not there.
-    offscreenReady = offscreenReady.catch((e) => {
+    })().finally(() => {
+      // Clear once settled: deduplicates concurrent creations while still
+      // re-checking getContexts() later in case Chrome reaped an idle document.
       offscreenReady = null;
-      throw e;
     });
   }
   return offscreenReady;
@@ -2084,7 +2154,9 @@ async function toOffscreen(message) {
 // CDP stops sending frames until the last one is acked, so a dropped ack stalls
 // the capture rather than merely losing a frame.
 async function onScreencastFrame(session, tabId, params) {
-  const sessionId = session.recording && session.recording.id;
+  const recording = session.recording;
+  const sessionId =
+    recording && recording.tabId === tabId ? recording.id : null;
   try {
     if (sessionId && params && params.data) {
       await toOffscreen({
@@ -2126,17 +2198,44 @@ function noteCommandForRecording(session, id, cmd) {
 // runaway loop must not be able to grow it without bound.
 const MAX_TIMELINE_ENTRIES = 5000;
 
+const WINDOWS_RESERVED_SEGMENT = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i;
+
+function validateRelativeDownloadFilename(trimmed, toolName) {
+  const fail = () => {
+    throw new Error(
+      toolName + ' filename must be a relative name without "..".',
+    );
+  };
+  if (
+    /^([a-zA-Z]:|\\|\/)/.test(trimmed) ||
+    /(\\|\/)$/.test(trimmed) ||
+    trimmed.indexOf("..") >= 0 ||
+    trimmed.indexOf(":") >= 0 ||
+    // eslint-disable-next-line no-control-regex
+    /[\u0000-\u001f\u007f\u200e\u200f\u202a-\u202e\u2066-\u2069]/.test(trimmed)
+  ) {
+    fail();
+  }
+  const segments = trimmed.split(/[\\/]/);
+  for (const segment of segments) {
+    if (
+      segment.length === 0 ||
+      segment === "." ||
+      segment === ".." ||
+      WINDOWS_RESERVED_SEGMENT.test(segment)
+    ) {
+      fail();
+    }
+  }
+  return trimmed;
+}
+
 function relativeName(name, fallback) {
   const trimmed = typeof name === "string" ? name.trim() : "";
   if (trimmed.length === 0) {
     return fallback;
   }
-  if (/^([a-zA-Z]:|\\|\/)/.test(trimmed) || trimmed.indexOf("..") >= 0) {
-    throw new Error(
-      'browser_record_start filename must be a relative name without "..".',
-    );
-  }
-  return trimmed;
+  return validateRelativeDownloadFilename(trimmed, "browser_record_start");
 }
 
 // A recording is of ONE tab, so a command that would move the session off it is
@@ -2275,7 +2374,9 @@ async function handleRecordStop(session) {
   };
   const timelinePath = await saveRecordingFile(
     "data:application/json;base64," +
-      btoa(unescape(encodeURIComponent(JSON.stringify(timeline, null, 2)))),
+      bytesToBase64(
+        new TextEncoder().encode(JSON.stringify(timeline, null, 2)),
+      ),
     timelineName,
   );
   return {
@@ -2311,7 +2412,9 @@ async function saveRecordingFile(url, filename) {
         "Saving the recording was interrupted: " + (item.error || "unknown"),
       );
     }
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    await new Promise((resolve) => {
+      setTimeout(resolve, 50);
+    });
   }
   throw new Error("Saving the recording did not finish in time.");
 }
@@ -2333,6 +2436,13 @@ function offeredServers(hub, servers) {
 
 function onHostMessage(session, msg) {
   if (!msg || typeof msg !== "object") {
+    return;
+  }
+  if (
+    session.ended ||
+    bridgePaused ||
+    (session.hub.requiresPolicy && !session.hub.policyEnabled)
+  ) {
     return;
   }
   session.heardFrom = true;
@@ -2721,7 +2831,7 @@ function domChangesFn() {
       if (record.type === "childList") {
         counted = 0;
         for (const node of record.addedNodes) {
-          counted += isOurs(node) ? 0 : 1;
+          counted += node.id && String(node.id).startsWith(OURS) ? 0 : 1;
         }
         for (const node of record.removedNodes) {
           counted += node.id && String(node.id).startsWith(OURS) ? 0 : 1;
@@ -2816,7 +2926,7 @@ function domChangesFn() {
         .replace(/\s+/g, " ")
         .trim();
       if (text) {
-        return text;
+        return text.slice(0, 80);
       }
     }
     return "";
@@ -2835,7 +2945,7 @@ function domChangesFn() {
         return {
           count: state.count,
           quietMs: Math.round(performance.now() - state.last),
-          elements: document.getElementsByTagName("*").length,
+          elements: describe ? document.getElementsByTagName("*").length : 0,
           focusId,
           focus: describe && el ? { role: roleOf(el), name: nameOf(el) } : null,
         };
@@ -2845,8 +2955,10 @@ function domChangesFn() {
   });
 }
 
+const DOM_CHANGES_SCRIPT = "(" + domChangesFn.toString() + ")();";
+
 function domChangesScript() {
-  return "(" + domChangesFn.toString() + ")();";
+  return DOM_CHANGES_SCRIPT;
 }
 
 // The page's counter, read: {count, quietMs, elements, focusId, focus}, or null for a page that
@@ -3166,6 +3278,16 @@ const COMMAND_TABLE = new Map([
 ]);
 
 async function dispatchCommand(session, cmd, args) {
+  if (
+    (session && session.ended) ||
+    bridgePaused ||
+    (session &&
+      session.hub &&
+      session.hub.requiresPolicy &&
+      !session.hub.policyEnabled)
+  ) {
+    throw new Error("This session has ended.");
+  }
   const entry = COMMAND_TABLE.get(cmd);
   if (!entry) {
     throw new Error("Unknown command: " + cmd);
@@ -3672,6 +3794,7 @@ async function dropTab(session, tabId, { closed = false } = {}) {
 // detach the debugger. The tab itself is left exactly where it is.
 async function detachTab(session, state, { closed = false } = {}) {
   const wasAttached = state.attached;
+  const hadFetch = state.fetchEnabled;
   // Cleared BEFORE the detach, so the onDetach listener this detach fires does not find the tab
   // still attached and release it a second time.
   state.attached = false;
@@ -3684,7 +3807,15 @@ async function detachTab(session, state, { closed = false } = {}) {
   // stand-in once the attachment ends, but the live one keeps it until it is taken off.
   await restorePageClipboard(state.id, { attached: wasAttached });
   if (wasAttached) {
-    await removeControlPresence(state.id);
+    await Promise.all([
+      sendCdp(state.id, "Runtime.evaluate", {
+        expression: filePickerRestoreScript(),
+      }).catch(() => {}),
+      hadFetch
+        ? sendCdp(state.id, "Fetch.disable").catch(() => {})
+        : Promise.resolve(),
+      removeControlPresence(state.id),
+    ]);
     await chrome.debugger.detach({ tabId: state.id }).catch(() => {
       // Already gone (tab closed / user detached); nothing to do.
     });
@@ -3837,7 +3968,22 @@ async function sessionWindow(session) {
     lastFocusedWindow: true,
   });
   if (front && front.length) {
-    return front[0].windowId;
+    const winId = front[0].windowId;
+    if (
+      !heldByOtherHost(session, front[0].id) ||
+      (await visibleTabs(session, winId).catch(() => [])).length > 0
+    ) {
+      return winId;
+    }
+    const allWins = await chrome.windows
+      .getAll({ populate: true })
+      .catch(() => []);
+    for (const win of Array.isArray(allWins) ? allWins : []) {
+      const tabs = Array.isArray(win.tabs) ? win.tabs : [];
+      if (tabs.some((tab) => !heldByOtherHost(session, tab.id))) {
+        return win.id;
+      }
+    }
   }
   const lastFocused = await chrome.windows.getLastFocused().catch(() => null);
   if (lastFocused && typeof lastFocused.id === "number") {
@@ -3894,6 +4040,12 @@ chrome.tabs.onActivated.addListener((info) => {
     previous: seen ? seen.current : null,
   });
 });
+
+if (chrome.windows && chrome.windows.onRemoved) {
+  chrome.windows.onRemoved.addListener((windowId) => {
+    activeByWindow.delete(windowId);
+  });
+}
 
 // How long a page's request to open a window, and a new tab nobody has claimed, wait to be matched
 // to each other. Chrome reports them on two unconnected channels and in either order.
@@ -4022,10 +4174,16 @@ async function restoreUserForeground(tab, session) {
   }
   // Not in front yet: catch it when Chrome does put it there, and only for a moment -- a user who
   // clicks the popup themselves later is choosing to look at it.
+  const nowMs = Date.now();
+  for (const [id, entry] of foregroundRestores) {
+    if (nowMs > entry.until) {
+      foregroundRestores.delete(id);
+    }
+  }
   foregroundRestores.set(tab.id, {
     previous,
     session,
-    until: Date.now() + FOREGROUND_RESTORE_MS,
+    until: nowMs + FOREGROUND_RESTORE_MS,
   });
 }
 
@@ -4114,12 +4272,15 @@ chrome.tabs.onCreated.addListener((tab) => {
 });
 
 // Take a tab nobody holds out of a session's group it was put into without the user asking.
-async function expelFromControlGroup(tabId, groupId) {
-  if (holderOf(tabId) || !sessionOwningGroup(groupId)) {
-    return;
-  }
-  expectGroupChange([tabId]);
-  await chrome.tabs.ungroup([tabId]).catch(() => {});
+function expelFromControlGroup(tabId, groupId) {
+  markingQueue = markingQueue.then(async () => {
+    if (holderOf(tabId) || !sessionOwningGroup(groupId)) {
+      return;
+    }
+    expectGroupChange([tabId]);
+    await chrome.tabs.ungroup([tabId]).catch(() => {});
+  });
+  return markingQueue;
 }
 
 // A tab changing group is how the user hands a tab to the assistant or takes one back:
@@ -4180,6 +4341,7 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   tabCreatedAt.delete(tabId);
   tabsMovingWindows.delete(tabId);
   expectedGroupChanges.delete(tabId);
+  foregroundRestores.delete(tabId);
   const held = holderOf(tabId);
   if (held) {
     void dropTab(held.session, tabId, { closed: true });
@@ -4190,6 +4352,10 @@ chrome.tabs.onRemoved.addListener((tabId) => {
 // sees is the same one, so the session keeps holding it -- under its new id, and detached, since the
 // debugger was attached to the page that was swapped out.
 chrome.tabs.onReplaced.addListener((addedTabId, removedTabId) => {
+  tabCreatedAt.delete(removedTabId);
+  tabsMovingWindows.delete(removedTabId);
+  expectedGroupChanges.delete(removedTabId);
+  foregroundRestores.delete(removedTabId);
   const held = holderOf(removedTabId);
   if (!held) {
     return;
@@ -4201,6 +4367,11 @@ chrome.tabs.onReplaced.addListener((addedTabId, removedTabId) => {
   releaseTabState(session, state);
   state.id = addedTabId;
   session.tabs.set(addedTabId, state);
+  for (const other of session.tabs.values()) {
+    if (other.openedFrom === removedTabId) {
+      other.openedFrom = addedTabId;
+    }
+  }
   if (session.currentTabId === removedTabId) {
     session.currentTabId = addedTabId;
   }
@@ -4243,7 +4414,7 @@ async function userIsLookingAt(tabId) {
 // open exactly where it is. Two tabs are never closed whatever the session opened: the one the
 // user is looking at, and the browser's last tab -- Chrome would quit with it.
 async function releaseTabs(session, states, { closeOpened }) {
-  const toClose = [];
+  let toClose = [];
   if (closeOpened) {
     for (const state of states) {
       if (state.origin === "opened" && !(await userIsLookingAt(state.id))) {
@@ -4251,8 +4422,12 @@ async function releaseTabs(session, states, { closeOpened }) {
       }
     }
     const everyTab = await chrome.tabs.query({}).catch(() => []);
-    if (toClose.length > 0 && toClose.length >= everyTab.length) {
-      toClose.pop();
+    if (everyTab.length > 0) {
+      const openIds = new Set(everyTab.map((tab) => tab.id));
+      toClose = toClose.filter((id) => openIds.has(id));
+      if (toClose.length > 0 && toClose.length >= everyTab.length) {
+        toClose.pop();
+      }
     }
   }
   const closing = new Set(toClose);
@@ -4285,6 +4460,17 @@ async function releaseTabs(session, states, { closeOpened }) {
   }
   if (session.tabs.size === 0) {
     session.groups.clear();
+    session.colors.clear();
+  } else {
+    const activeAgents = new Set();
+    for (const state of session.tabs.values()) {
+      activeAgents.add(state.agent || "");
+    }
+    for (const agent of [...session.colors.keys()]) {
+      if (!activeAgents.has(agent)) {
+        session.colors.delete(agent);
+      }
+    }
   }
   // An agent that let go of its last tab let go of its clipboard with it.
   forgetReleasedClipboards(session);
@@ -4523,6 +4709,11 @@ function sweepIdleSessions() {
   for (const [serverId, parked] of [...pendingLeases]) {
     if (now - parked.parkedAt > PARKED_MAX_MS) {
       pendingLeases.delete(serverId);
+      if (parked.reconnectTimer) {
+        clearTimeout(parked.reconnectTimer);
+        parked.reconnectTimer = null;
+      }
+      parked.ended = true;
       sessions.delete(parked);
       void standDown(parked, { closeOpened: true });
     }
@@ -4657,7 +4848,11 @@ async function loadLeases() {
       : null;
     session.label = typeof entry.label === "string" ? entry.label : "";
     session.parkedAt = Date.now();
-    if (session.tabs.size > 0) {
+    if (
+      session.tabs.size > 0 &&
+      !pendingLeases.has(serverId) &&
+      !heldServers().includes(serverId)
+    ) {
       pendingLeases.set(serverId, session);
     }
   }
@@ -4690,36 +4885,53 @@ const PICKER_ABANDON_MS = 5 * 60000;
 
 // The stand-in for showOpenFilePicker. Runs in the page; closes over nothing. While disarmed it is
 // the browser's own picker, untouched.
+const FILE_PICKER_SHIM_SCRIPT =
+  "(function(){var K=" +
+  JSON.stringify(PICKER_STATE_KEY) +
+  ",B=" +
+  JSON.stringify(PICKER_BINDING) +
+  ";if(window[K]||typeof window.showOpenFilePicker!=='function'){return;}" +
+  "var nativePicker=window.showOpenFilePicker;" +
+  "var state={armed:false,pending:null,restore:function(){" +
+  "state.armed=false;" +
+  "if(state.pending){var p=state.pending;state.pending=null;" +
+  "p.reject(new DOMException('The user aborted a request.','AbortError'));}" +
+  "window.showOpenFilePicker=nativePicker;}};" +
+  "Object.defineProperty(window,K,{value:state});" +
+  "window.showOpenFilePicker=function showOpenFilePicker(options){" +
+  "if(!state.armed){return nativePicker.apply(this,arguments);}" +
+  "var multiple=Boolean(options&&options.multiple);" +
+  "return new Promise(function(resolve,reject){" +
+  "if(state.pending){state.pending.reject(new DOMException('The user aborted a request.','AbortError'));}" +
+  "var entry={resolve:resolve,reject:reject,multiple:multiple};state.pending=entry;" +
+  "setTimeout(function(){if(state.pending===entry){state.pending=null;" +
+  "reject(new DOMException('The user aborted a request.','AbortError'));}}," +
+  PICKER_ABANDON_MS +
+  ");try{window[B](JSON.stringify({multiple:multiple}));}catch(e){}});};})();";
+
 function filePickerShimScript() {
-  return (
-    "(function(){var K=" +
-    JSON.stringify(PICKER_STATE_KEY) +
-    ",B=" +
-    JSON.stringify(PICKER_BINDING) +
-    ";if(window[K]||typeof window.showOpenFilePicker!=='function'){return;}" +
-    "var nativePicker=window.showOpenFilePicker;var state={armed:false,pending:null};" +
-    "Object.defineProperty(window,K,{value:state});" +
-    "window.showOpenFilePicker=function showOpenFilePicker(options){" +
-    "if(!state.armed){return nativePicker.apply(this,arguments);}" +
-    "var multiple=Boolean(options&&options.multiple);" +
-    "return new Promise(function(resolve,reject){" +
-    "if(state.pending){state.pending.reject(new DOMException('The user aborted a request.','AbortError'));}" +
-    "var entry={resolve:resolve,reject:reject,multiple:multiple};state.pending=entry;" +
-    "setTimeout(function(){if(state.pending===entry){state.pending=null;" +
-    "reject(new DOMException('The user aborted a request.','AbortError'));}}," +
-    PICKER_ABANDON_MS +
-    ");try{window[B](JSON.stringify({multiple:multiple}));}catch(e){}});};})();"
-  );
+  return FILE_PICKER_SHIM_SCRIPT;
 }
 
+const FILE_PICKER_ARM_TRUE =
+  "(function(){var s=window[" +
+  JSON.stringify(PICKER_STATE_KEY) +
+  "];if(s){s.armed=true;}})()";
+const FILE_PICKER_ARM_FALSE =
+  "(function(){var s=window[" +
+  JSON.stringify(PICKER_STATE_KEY) +
+  "];if(s){s.armed=false;}})()";
+const FILE_PICKER_RESTORE_SCRIPT =
+  "(function(){var s=window[" +
+  JSON.stringify(PICKER_STATE_KEY) +
+  "];if(s&&typeof s.restore==='function'){s.restore();}})()";
+
 function filePickerArmScript(armed) {
-  return (
-    "(function(){var s=window[" +
-    JSON.stringify(PICKER_STATE_KEY) +
-    "];if(s){s.armed=" +
-    (armed ? "true" : "false") +
-    ";}})()"
-  );
+  return armed ? FILE_PICKER_ARM_TRUE : FILE_PICKER_ARM_FALSE;
+}
+
+function filePickerRestoreScript() {
+  return FILE_PICKER_RESTORE_SCRIPT;
 }
 
 async function armFilePickers(session, tab) {
@@ -4736,17 +4948,19 @@ async function armFilePickers(session, tab) {
     return;
   }
   tab.pickersArmed = true;
-  await sendCdp(tab.id, "Page.setInterceptFileChooserDialog", {
-    enabled: true,
-  }).catch((e) => {
-    console.warn(
-      "[ChromeControlMCP] file chooser interception unavailable:",
-      e,
-    );
-  });
-  await sendCdp(tab.id, "Runtime.evaluate", {
-    expression: filePickerArmScript(true),
-  }).catch(() => {});
+  await Promise.all([
+    sendCdp(tab.id, "Page.setInterceptFileChooserDialog", {
+      enabled: true,
+    }).catch((e) => {
+      console.warn(
+        "[ChromeControlMCP] file chooser interception unavailable:",
+        e,
+      );
+    }),
+    sendCdp(tab.id, "Runtime.evaluate", {
+      expression: filePickerArmScript(true),
+    }).catch(() => {}),
+  ]);
 }
 
 function scheduleFilePickerDisarm(session) {
@@ -4769,12 +4983,14 @@ async function disarmFilePickers(tab) {
   if (!tab.attached) {
     return; // detaching ended the interception with the attachment
   }
-  await sendCdp(tab.id, "Page.setInterceptFileChooserDialog", {
-    enabled: false,
-  }).catch(() => {});
-  await sendCdp(tab.id, "Runtime.evaluate", {
-    expression: filePickerArmScript(false),
-  }).catch(() => {});
+  await Promise.all([
+    sendCdp(tab.id, "Page.setInterceptFileChooserDialog", {
+      enabled: false,
+    }).catch(() => {}),
+    sendCdp(tab.id, "Runtime.evaluate", {
+      expression: filePickerArmScript(false),
+    }).catch(() => {}),
+  ]);
 }
 
 // A page asked for a file and was caught. Kept on the tab for browser_upload to answer, and
@@ -5151,6 +5367,24 @@ function agentPasteFn(findTarget, clip) {
 // when it is held again.
 function clipboardStandInFn(KEY, BINDING, capture, CALL_MS) {
   const build = (win) => {
+    // Capture intrinsics at install time so page scripts cannot tamper with
+    // Promise/Map/JSON/atob/ClipboardItem/setTimeout after installation.
+    const WinPromise = win.Promise;
+    const WinFileReader = win.FileReader;
+    const WinMap = win.Map;
+    const WinDOMException = win.DOMException;
+    const WinUint8Array = win.Uint8Array;
+    const WinBlob = win.Blob;
+    const WinClipboardItem = win.ClipboardItem;
+    const winAtob = win.atob.bind(win);
+    const winSetTimeout = win.setTimeout.bind(win);
+    const winClearTimeout = win.clearTimeout.bind(win);
+    const jsonStringify = win.JSON.stringify;
+    const defineProperty = win.Object.defineProperty;
+    const objectAssign = win.Object.assign;
+    const objectKeys = win.Object.keys;
+    const objectFreeze = win.Object.freeze;
+    const arrayFrom = win.Array.from;
     const clipProto = win.Clipboard && win.Clipboard.prototype;
     const docProto = win.Document && win.Document.prototype;
     const originals = {};
@@ -5165,42 +5399,42 @@ function clipboardStandInFn(KEY, BINDING, capture, CALL_MS) {
       originals.execCommand = docProto.execCommand;
       owners.execCommand = docProto;
     }
-    const pending = new Map();
+    const pending = new WinMap();
     let seq = 0;
     const refusal = () =>
-      new win.DOMException(
+      new WinDOMException(
         "Clipboard access is not allowed here.",
         "NotAllowedError",
       );
     const ask = (payload) =>
-      new win.Promise((resolve, reject) => {
+      new WinPromise((resolve, reject) => {
         seq += 1;
         const id = seq;
-        const timer = win.setTimeout(() => {
+        const timer = winSetTimeout(() => {
           if (pending.delete(id)) {
             reject(refusal());
           }
         }, CALL_MS);
         pending.set(id, { resolve, reject, timer });
         try {
-          win[BINDING](JSON.stringify(Object.assign({ id }, payload)));
+          win[BINDING](jsonStringify(objectAssign({ id }, payload)));
         } catch (_e) {
           pending.delete(id);
-          win.clearTimeout(timer);
+          winClearTimeout(timer);
           reject(refusal());
         }
       });
     const toBase64 = (blob) =>
-      new win.Promise((resolve, reject) => {
-        const reader = new win.FileReader();
+      new WinPromise((resolve, reject) => {
+        const reader = new WinFileReader();
         reader.onload = () =>
           resolve(String(reader.result).replace(/^data:[^,]*,/, ""));
         reader.onerror = () => reject(reader.error);
         reader.readAsDataURL(blob);
       });
     const fromBase64 = (data) => {
-      const binary = win.atob(data);
-      const bytes = new Uint8Array(binary.length);
+      const binary = winAtob(data);
+      const bytes = new WinUint8Array(binary.length);
       for (let i = 0; i < binary.length; i += 1) {
         bytes[i] = binary.charCodeAt(i);
       }
@@ -5213,8 +5447,8 @@ function clipboardStandInFn(KEY, BINDING, capture, CALL_MS) {
       write(items) {
         const payload = { op: "write", text: "", html: "", files: [] };
         const reads = [];
-        for (const item of Array.from(items || [])) {
-          for (const type of Array.from(item.types || [])) {
+        for (const item of arrayFrom(items || [])) {
+          for (const type of arrayFrom(item.types || [])) {
             reads.push(
               item.getType(type).then((blob) => {
                 if (type === "text/plain") {
@@ -5238,7 +5472,7 @@ function clipboardStandInFn(KEY, BINDING, capture, CALL_MS) {
             );
           }
         }
-        return win.Promise.all(reads)
+        return WinPromise.all(reads)
           .then(() => ask(payload))
           .then(() => undefined);
       },
@@ -5250,26 +5484,34 @@ function clipboardStandInFn(KEY, BINDING, capture, CALL_MS) {
           const items = [];
           const parts = {};
           if (clip && clip.text) {
-            parts["text/plain"] = new win.Blob([clip.text], {
+            parts["text/plain"] = new WinBlob([clip.text], {
               type: "text/plain",
             });
           }
           if (clip && clip.html) {
-            parts["text/html"] = new win.Blob([clip.html], {
+            parts["text/html"] = new WinBlob([clip.html], {
               type: "text/html",
             });
           }
-          if (Object.keys(parts).length > 0) {
-            items.push(new win.ClipboardItem(parts));
+          if (objectKeys(parts).length > 0) {
+            try {
+              items.push(new WinClipboardItem(parts));
+            } catch (_e) {
+              // Ignore unsupported ClipboardItem representation.
+            }
           }
           for (const file of (clip && clip.files) || []) {
-            items.push(
-              new win.ClipboardItem({
-                [file.type]: new win.Blob([fromBase64(file.data)], {
-                  type: file.type,
+            try {
+              items.push(
+                new WinClipboardItem({
+                  [file.type]: new WinBlob([fromBase64(file.data)], {
+                    type: file.type,
+                  }),
                 }),
-              }),
-            );
+              );
+            } catch (_e) {
+              // Skip MIME types ClipboardItem rejects instead of failing the whole read.
+            }
           }
           return items;
         });
@@ -5299,8 +5541,8 @@ function clipboardStandInFn(KEY, BINDING, capture, CALL_MS) {
       },
     };
     const apply = (on) => {
-      for (const name of Object.keys(originals)) {
-        Object.defineProperty(owners[name], name, {
+      for (const name of objectKeys(originals)) {
+        defineProperty(owners[name], name, {
           value: on ? replacements[name] : originals[name],
           writable: true,
           enumerable: true,
@@ -5308,14 +5550,14 @@ function clipboardStandInFn(KEY, BINDING, capture, CALL_MS) {
         });
       }
     };
-    const state = {
+    const state = objectFreeze({
       settle(id, ok, value) {
         const entry = pending.get(id);
         if (!entry) {
           return;
         }
         pending.delete(id);
-        win.clearTimeout(entry.timer);
+        winClearTimeout(entry.timer);
         if (ok) {
           entry.resolve(value);
         } else {
@@ -5325,7 +5567,7 @@ function clipboardStandInFn(KEY, BINDING, capture, CALL_MS) {
       restore() {
         apply(false);
         for (const entry of pending.values()) {
-          win.clearTimeout(entry.timer);
+          winClearTimeout(entry.timer);
           entry.reject(refusal());
         }
         pending.clear();
@@ -5333,8 +5575,8 @@ function clipboardStandInFn(KEY, BINDING, capture, CALL_MS) {
       arm() {
         apply(true);
       },
-    };
-    Object.defineProperty(win, KEY, { value: state });
+    });
+    defineProperty(win, KEY, { value: state });
     apply(true);
   };
   const install = (win) => {
@@ -5358,20 +5600,21 @@ function clipboardStandInFn(KEY, BINDING, capture, CALL_MS) {
   install(window);
 }
 
+const CLIPBOARD_STAND_IN_SCRIPT =
+  "(" +
+  clipboardStandInFn.toString() +
+  ")(" +
+  JSON.stringify(CLIPBOARD_STATE_KEY) +
+  "," +
+  JSON.stringify(CLIPBOARD_BINDING) +
+  "," +
+  clipboardCaptureFn.toString() +
+  "," +
+  CLIPBOARD_PAGE_CALL_MS +
+  ")";
+
 function clipboardStandInScript() {
-  return (
-    "(" +
-    clipboardStandInFn.toString() +
-    ")(" +
-    JSON.stringify(CLIPBOARD_STATE_KEY) +
-    "," +
-    JSON.stringify(CLIPBOARD_BINDING) +
-    "," +
-    clipboardCaptureFn.toString() +
-    "," +
-    CLIPBOARD_PAGE_CALL_MS +
-    ")"
-  );
+  return CLIPBOARD_STAND_IN_SCRIPT;
 }
 
 // Runs in the page: the browser's own clipboard functions back, in this document and in every
@@ -5799,13 +6042,22 @@ async function answerPageClipboard(session, tab, params) {
   if (call.op !== "write") {
     return settle(false);
   }
+  const rawFiles = Array.isArray(call.files) ? call.files : [];
+  if (rawFiles.length > MAX_CLIPBOARD_FILES) {
+    return settle(false);
+  }
   const files = [];
-  for (const file of Array.isArray(call.files) ? call.files : []) {
-    if (
-      !file ||
-      typeof file.data !== "string" ||
-      !/^[A-Za-z0-9+/]*={0,2}$/.test(file.data)
-    ) {
+  let totalBase64 = 0;
+  for (const file of rawFiles) {
+    if (!file || typeof file.data !== "string") {
+      return settle(false);
+    }
+    totalBase64 += file.data.length;
+    if (totalBase64 > MAX_UPLOAD_BASE64) {
+      return settle(false);
+    }
+    const byteLength = base64ByteLength(file.data);
+    if (byteLength < 0) {
       return settle(false);
     }
     files.push({
@@ -5814,7 +6066,7 @@ async function answerPageClipboard(session, tab, params) {
         0,
         MAX_CLIPBOARD_TYPE_CHARS,
       ),
-      size: Math.floor((file.data.length * 3) / 4),
+      size: byteLength,
       data: file.data,
     });
   }
@@ -5894,75 +6146,65 @@ async function releaseCdpObjects(session) {
 async function enableSessionDomains(session, state) {
   const tabId = state.id;
   state.networkInstrumented = false;
-  await sendCdp(tabId, "DOM.enable");
-  await sendCdp(tabId, "Accessibility.enable");
-  await sendCdp(tabId, "Page.enable");
-  await sendCdp(tabId, "Network.enable");
-  // What the page says about itself. Runtime carries console calls and uncaught exceptions; Log
-  // carries what the BROWSER reports about the page -- a blocked mixed-content load, a CSP
-  // violation, a failed subresource -- which never reaches the page's own console API. Both are
-  // read-only: they report, they cannot act.
-  await sendCdp(tabId, "Runtime.enable");
-  await sendCdp(tabId, "Log.enable");
+  // Wave 1: required CDP domains enabled in parallel (any failure aborts attach).
+  // Runtime carries console calls and uncaught exceptions; Log carries browser-level
+  // diagnostics (blocked mixed-content, CSP violations, failed subresources). Both are read-only.
+  await Promise.all([
+    sendCdp(tabId, "DOM.enable"),
+    sendCdp(tabId, "Accessibility.enable"),
+    sendCdp(tabId, "Page.enable"),
+    sendCdp(tabId, "Network.enable"),
+    sendCdp(tabId, "Runtime.enable"),
+    sendCdp(tabId, "Log.enable"),
+  ]);
   state.networkInstrumented = true;
   state.inflightRequests.clear();
   state.lastNetworkActivityMs = Date.now();
-  // The controlled window is normally NOT the OS-focused one: the user keeps working in other
-  // applications while the session drives this tab, and the session never raises the window to
-  // change that. Focus emulation lets the page behave as focused regardless -- focus/blur events,
-  // :focus styles, document.hasFocus() -- so typing into focus-gated widgets works in the
-  // background. It is an experimental CDP method, so a browser without it keeps control with
-  // real focus semantics rather than refusing to attach at all.
-  await sendCdp(tabId, "Emulation.setFocusEmulationEnabled", {
-    enabled: true,
-  }).catch((e) => {
-    console.warn("[ChromeControlMCP] focus emulation unavailable:", e);
-  });
-  // The frame and badge are drawn into every document this tab loads from now on, as the browser
-  // creates it -- not re-drawn afterwards from here. Re-drawing on Page.frameNavigated raced the new
-  // document: the evaluate could land in the old one, or before the new one could take it, and the
-  // page then showed no sign of control until the next command. The registration belongs to this
-  // attachment, so detaching removes it and nothing is drawn on a page no longer controlled.
-  await sendCdp(tabId, "Page.addScriptToEvaluateOnNewDocument", {
-    source: presenceOnNewDocumentScript(tabId),
-  }).catch((e) => {
-    console.warn("[ChromeControlMCP] presence registration unavailable:", e);
-  });
-  // The File System Access picker's stand-in (see armFilePickers), in this document and every one
-  // after it. Inert until a command arms it.
-  await sendCdp(tabId, "Runtime.addBinding", { name: PICKER_BINDING }).catch(
-    () => {},
-  );
-  await sendCdp(tabId, "Page.addScriptToEvaluateOnNewDocument", {
-    source: filePickerShimScript(),
-  }).catch(() => {});
-  await sendCdp(tabId, "Runtime.evaluate", {
-    expression: filePickerShimScript(),
-  }).catch(() => {});
-  // The page's clipboard API, answered from the agent's clipboard (see "Agent clipboards"), in
-  // this document and every one after it. Unlike the picker's this is never inert: a page in a held
-  // tab must not reach the system clipboard at any time, only the agent's, and only when the agent
-  // is acting on it.
-  await sendCdp(tabId, "Runtime.addBinding", { name: CLIPBOARD_BINDING }).catch(
-    () => {},
-  );
-  await sendCdp(tabId, "Page.addScriptToEvaluateOnNewDocument", {
-    source: clipboardStandInScript(),
-  }).catch((e) => {
-    console.warn("[ChromeControlMCP] clipboard stand-in unavailable:", e);
-  });
-  await sendCdp(tabId, "Runtime.evaluate", {
-    expression: clipboardStandInScript(),
-  }).catch(() => {});
-  // The page's change counter (see domChangesFn), in this document and every one after it.
-  await sendCdp(tabId, "Page.addScriptToEvaluateOnNewDocument", {
-    source: domChangesScript(),
-  }).catch((e) => {
-    console.warn("[ChromeControlMCP] change counter unavailable:", e);
-  });
-  await sendCdp(tabId, "Runtime.evaluate", {
-    expression: domChangesScript(),
-  }).catch(() => {});
+  // Wave 2: optional focus emulation, bindings, init scripts, and current-document installs in
+  // parallel (10 independent CDP calls -> 1 round-trip wave).
+  const pickerShim = filePickerShimScript();
+  const clipboardShim = clipboardStandInScript();
+  const changesShim = domChangesScript();
+  await Promise.all([
+    sendCdp(tabId, "Emulation.setFocusEmulationEnabled", {
+      enabled: true,
+    }).catch((e) => {
+      console.warn("[ChromeControlMCP] focus emulation unavailable:", e);
+    }),
+    sendCdp(tabId, "Page.addScriptToEvaluateOnNewDocument", {
+      source: presenceOnNewDocumentScript(tabId),
+    }).catch((e) => {
+      console.warn("[ChromeControlMCP] presence registration unavailable:", e);
+    }),
+    sendCdp(tabId, "Runtime.addBinding", { name: PICKER_BINDING }).catch(
+      () => {},
+    ),
+    sendCdp(tabId, "Page.addScriptToEvaluateOnNewDocument", {
+      source: pickerShim,
+    }).catch(() => {}),
+    sendCdp(tabId, "Runtime.evaluate", {
+      expression: pickerShim,
+    }).catch(() => {}),
+    sendCdp(tabId, "Runtime.addBinding", { name: CLIPBOARD_BINDING }).catch(
+      () => {},
+    ),
+    sendCdp(tabId, "Page.addScriptToEvaluateOnNewDocument", {
+      source: clipboardShim,
+    }).catch((e) => {
+      console.warn("[ChromeControlMCP] clipboard stand-in unavailable:", e);
+    }),
+    sendCdp(tabId, "Runtime.evaluate", {
+      expression: clipboardShim,
+    }).catch(() => {}),
+    sendCdp(tabId, "Page.addScriptToEvaluateOnNewDocument", {
+      source: changesShim,
+    }).catch((e) => {
+      console.warn("[ChromeControlMCP] change counter unavailable:", e);
+    }),
+    sendCdp(tabId, "Runtime.evaluate", {
+      expression: changesShim,
+    }).catch(() => {}),
+  ]);
 }
 
 async function ensureAttached(session, tabId) {
@@ -5985,10 +6227,12 @@ async function ensureAttached(session, tabId) {
     }
     await state.attaching;
   }
-  // Keep the control presence visible on every action (and re-created after a page wiped it);
-  // cheap + idempotent. This is what makes the assistant's control persistently apparent, not
-  // only during a pointer action.
-  await refreshControlPresence(tabId);
+  // Keep the control presence visible on every command (and re-created after a page wiped it),
+  // deduplicating repeated ensureAttached calls within the same command generation.
+  if (state.lastPresenceGen !== session.commandGeneration) {
+    state.lastPresenceGen = session.commandGeneration;
+    await refreshControlPresence(tabId);
+  }
 }
 
 async function attachTab(session, state) {
@@ -6024,8 +6268,8 @@ async function attachTab(session, state) {
       { cause: error },
     );
   }
-  if (!session.tabs.has(tabId) || session.ended) {
-    // Let go of while the attach was in flight: do not leave the debugger on a tab nobody holds.
+  if (!session.tabs.has(tabId) || session.ended || session.idle) {
+    // Let go of (or went idle) while the attach was in flight: do not leave the debugger attached.
     await chrome.debugger.detach({ tabId }).catch(() => {});
     throw new Error("Tab " + tabId + " is no longer held.");
   }
@@ -6081,9 +6325,12 @@ function releaseTabState(session, state) {
   state.networkInstrumented = false; // nor does the Network domain: the next attach enables its own
   state.originalUserAgent = null; // emulation overrides end with the attachment; recapture next time
   state.httpAuthCreds = null; // armed HTTP-auth credentials do not carry across attachments
+  state.fetchEnabled = false;
+  state.authAttempted.clear();
   state.lastFetchError = null; // nor does an interception failure from a page we no longer drive
   state.fileChooser = null; // a caught picker was the detached page's
   state.pickersArmed = false; // the interception ended with the attachment
+  state.lastPresenceGen = -1;
   if (state.disarmTimer) {
     clearTimeout(state.disarmTimer);
     state.disarmTimer = null;
@@ -6199,8 +6446,11 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
       return;
     }
     if (params && params.name === PICKER_BINDING) {
-      // Page-callable, so what it says is only a hint: a page that calls it on its own records a
-      // picker that browser_upload then finds nothing waiting for, and says so.
+      // Only honour the binding while pickers are actively armed during an agent command:
+      // an unsolicited page call outside that window must not overwrite tab.fileChooser.
+      if (!tab.pickersArmed) {
+        return;
+      }
       let multiple;
       try {
         multiple = JSON.parse(String(params.payload)).multiple === true;
@@ -6234,6 +6484,12 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
   // an id is not recorded -- an entry nothing can ever remove would wedge idle permanently.
   if (method === "Network.requestWillBeSent") {
     if (params && params.requestId) {
+      if (tab.inflightRequests.size >= 2048) {
+        const oldestReq = tab.inflightRequests.values().next();
+        if (!oldestReq.done) {
+          tab.inflightRequests.delete(oldestReq.value);
+        }
+      }
       tab.inflightRequests.add(params.requestId);
       const requestUrl = params.request ? String(params.request.url || "") : "";
       // Inline content is not network activity, and there is a lot of it: the media element's
@@ -6415,23 +6671,39 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
   // paused request or the page wedges: an auth challenge gets the armed credentials (or the
   // browser default when disarmed), and every other paused request is continued untouched.
   if (method === "Fetch.authRequired") {
-    // Only hand the armed credentials to a challenge from the SAME origin they were
-    // armed for. A bare urlPattern:"*" makes Fetch pause every request, so without
-    // this an armed 401 answer would also be sent to a cross-origin subresource or a
-    // redirected challenger and silently leak the password. Every other challenger
-    // gets the browser default (native dialog / cancel).
-    const challengeOrigin =
-      params && params.authChallenge ? params.authChallenge.origin : null;
+    // Only hand the armed credentials to a Server challenge from the SAME origin they were
+    // armed for (never a Proxy challenge), and at most once per requestId so wrong credentials
+    // cancel cleanly instead of triggering an infinite 401 retry loop.
+    const challenge = params && params.authChallenge;
+    const isServer =
+      !challenge || !challenge.source || challenge.source === "Server";
+    const challengeOrigin = challenge ? challenge.origin : null;
     const originMatches =
+      isServer &&
       tab.httpAuthCreds &&
       originsMatch(challengeOrigin, tab.httpAuthCreds.origin);
-    const response = originMatches
-      ? {
+    let response = { response: "Default" };
+    if (originMatches) {
+      const reqId = params && params.requestId;
+      if (reqId && tab.authAttempted.has(reqId)) {
+        response = { response: "CancelAuth" };
+      } else {
+        if (reqId) {
+          if (tab.authAttempted.size >= 256) {
+            const oldest = tab.authAttempted.values().next();
+            if (!oldest.done) {
+              tab.authAttempted.delete(oldest.value);
+            }
+          }
+          tab.authAttempted.add(reqId);
+        }
+        response = {
           response: "ProvideCredentials",
           username: tab.httpAuthCreds.username,
           password: tab.httpAuthCreds.password,
-        }
-      : { response: "Default" };
+        };
+      }
+    }
     sendCdp(source.tabId, "Fetch.continueWithAuth", {
       requestId: params.requestId,
       authChallengeResponse: response,
@@ -6468,9 +6740,14 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
       // what the last page loaded is still true, and every entry names its own URL.
       tab.networkPending.clear();
       tab.lastNetworkActivityMs = Date.now();
-      // Armed HTTP-auth credentials were meant for the page being left; disarm them so a
-      // navigation (or an attacker-driven redirect) cannot carry them into a new document.
+      // Armed HTTP-auth credentials were meant for the page being left; disarm them and disable
+      // Fetch interception so the new document does not pay urlPattern:"*" overhead or leak creds.
       tab.httpAuthCreds = null;
+      tab.authAttempted.clear();
+      if (tab.fetchEnabled) {
+        tab.fetchEnabled = false;
+        void sendCdp(source.tabId, "Fetch.disable").catch(() => {});
+      }
       // A file input the old document asked to fill is gone with it.
       tab.fileChooser = null;
       // The new document draws its own frame as it is created (enableSessionDomains). Re-drawing
@@ -6490,6 +6767,8 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
   const message =
     params && typeof params.message === "string" ? params.message : "";
   const frameUrl = params && typeof params.url === "string" ? params.url : "";
+  const boundedMessage = boundedText(message, 1024);
+  const boundedFrameUrl = boundedText(frameUrl, MAX_ENTRY_URL_CHARS);
   let accept = defaultDialogAccept(type);
   let promptText;
   tab.dialogsOpened += 1;
@@ -6522,15 +6801,23 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
   // handled would hide the one fact that explains it, and the one-shot arm is already spent.
   sendCdp(source.tabId, "Page.handleJavaScriptDialog", answer).then(
     () => {
-      tab.lastDialog = { type, message, accepted: accept, url: frameUrl };
+      tab.lastDialog = {
+        type,
+        message: boundedMessage,
+        accepted: accept,
+        url: boundedFrameUrl,
+      };
     },
     (e) => {
       tab.lastDialog = {
         type,
-        message,
+        message: boundedMessage,
         accepted: null,
-        url: frameUrl,
-        answer_failed: String(e && e.message ? e.message : e),
+        url: boundedFrameUrl,
+        answer_failed: boundedText(
+          String(e && e.message ? e.message : e),
+          MAX_ENTRY_TEXT_CHARS,
+        ),
       };
     },
   );
@@ -6619,9 +6906,24 @@ function addNodeBounds(map, backendIds, nodeIndex, bounds) {
 }
 
 // Whether a node carries one of the pointer handler attributes above. Attributes arrive as a
-// flat [nameIndex, valueIndex, ...] run of string-table indices.
-function hasPointerHandlerAttr(attributes, strings) {
-  for (let i = 0; i + 1 < (attributes || []).length; i += 2) {
+// flat [nameIndex, valueIndex, ...] run of string-table indices. When handlerAttrIndices is
+// pre-computed for a snapshot, checks membership in O(1) without per-node string allocations.
+function hasPointerHandlerAttr(attributes, strings, handlerAttrIndices) {
+  if (!attributes) {
+    return false;
+  }
+  if (handlerAttrIndices) {
+    if (handlerAttrIndices.size === 0) {
+      return false;
+    }
+    for (let i = 0; i + 1 < attributes.length; i += 2) {
+      if (handlerAttrIndices.has(attributes[i])) {
+        return true;
+      }
+    }
+    return false;
+  }
+  for (let i = 0; i + 1 < attributes.length; i += 2) {
     if (
       POINTER_HANDLER_ATTRS.has(String(strings[attributes[i]]).toLowerCase())
     ) {
@@ -6631,21 +6933,24 @@ function hasPointerHandlerAttr(attributes, strings) {
   return false;
 }
 
-// The computed cursor of every laid-out node in one document, keyed by its node index. Styles
-// arrive parallel to layout.nodeIndex, one array per node in the order captureSnapshot was asked
-// for them -- "cursor" is the only one asked for, so it is always element 0.
-function cursorsOfDocument(doc, strings) {
-  const cursors = new Map();
+// The node indices in one document whose computed cursor is "pointer". Styles arrive parallel
+// to layout.nodeIndex, one array per node in the order captureSnapshot was asked for them --
+// "cursor" is the only one asked for, so it is always element 0.
+function pointerNodesOfDocument(doc, pointerStringIndices) {
+  const pointerNodes = new Set();
+  if (pointerStringIndices.size === 0) {
+    return pointerNodes;
+  }
   const layout = (doc && doc.layout) || {};
   const nodeIndex = layout.nodeIndex || [];
   const styles = layout.styles || [];
   for (let i = 0; i < nodeIndex.length; i++) {
     const style = styles[i];
-    if (style && style.length > 0 && strings[style[0]] != null) {
-      cursors.set(nodeIndex[i], String(strings[style[0]]));
+    if (style && style.length > 0 && pointerStringIndices.has(style[0])) {
+      pointerNodes.add(nodeIndex[i]);
     }
   }
-  return cursors;
+  return pointerNodes;
 }
 
 // Why one node in a document counts as wired to the pointer, or null if nothing says it is.
@@ -6655,15 +6960,28 @@ function cursorsOfDocument(doc, strings) {
 // heading, its paragraph and its image. Measured, not assumed -- a child inside a pointer card
 // reports "pointer" itself. Comparing against the parent is what keeps the outermost element,
 // which is the one a click belongs on.
-function wiredReasonFor(index, nodes, cursors, strings, clickable) {
+function wiredReasonFor(
+  index,
+  nodes,
+  pointerNodes,
+  strings,
+  handlerAttrIndices,
+  clickable,
+) {
   if (clickable.has(index)) {
     return "click";
   }
-  if (hasPointerHandlerAttr((nodes.attributes || [])[index], strings)) {
+  if (
+    hasPointerHandlerAttr(
+      (nodes.attributes || [])[index],
+      strings,
+      handlerAttrIndices,
+    )
+  ) {
     return "hover";
   }
   const parent = (nodes.parentIndex || [])[index];
-  if (cursors.get(index) === "pointer" && cursors.get(parent) !== "pointer") {
+  if (pointerNodes.has(index) && !pointerNodes.has(parent)) {
     return "pointer";
   }
   return null;
@@ -6679,6 +6997,22 @@ function wiredReasonFor(index, nodes, cursors, strings, clickable) {
 function buildActionableMap(snapshot) {
   const map = new Map();
   const strings = (snapshot && snapshot.strings) || [];
+  const pointerStringIndices = new Set();
+  const handlerAttrIndices = new Set();
+  for (let i = 0; i < strings.length; i++) {
+    const raw = strings[i];
+    if (typeof raw !== "string") {
+      continue;
+    }
+    if (raw === "pointer") {
+      pointerStringIndices.add(i);
+    } else if (
+      (raw.charCodeAt(0) === 111 || raw.charCodeAt(0) === 79) &&
+      POINTER_HANDLER_ATTRS.has(raw.toLowerCase())
+    ) {
+      handlerAttrIndices.add(i);
+    }
+  }
   for (const doc of (snapshot && snapshot.documents) || []) {
     const nodes = (doc && doc.nodes) || {};
     const backendIds = nodes.backendNodeId || [];
@@ -6686,13 +7020,20 @@ function buildActionableMap(snapshot) {
     const clickable = new Set(
       (nodes.isClickable && nodes.isClickable.index) || [],
     );
-    const cursors = cursorsOfDocument(doc, strings);
+    const pointerNodes = pointerNodesOfDocument(doc, pointerStringIndices);
     for (let i = 0; i < backendIds.length; i++) {
       const backend = backendIds[i];
       if (backend === undefined || map.has(backend)) {
         continue;
       }
-      const reason = wiredReasonFor(i, nodes, cursors, strings, clickable);
+      const reason = wiredReasonFor(
+        i,
+        nodes,
+        pointerNodes,
+        strings,
+        handlerAttrIndices,
+        clickable,
+      );
       if (reason) {
         map.set(backend, reason);
       }
@@ -7447,6 +7788,11 @@ async function handleRead(session, tabId, args) {
   const scope = readScope(args);
   const { offset, maxChars } = readWindow(args);
   await ensureAttached(session, tabId);
+  const tab = tabStateOf(session, tabId);
+  const startEpoch = tab.domEpoch;
+  if (scope === "ref") {
+    requireSnapshotTab(session, tabId);
+  }
   const callArgs = [
     format,
     scope,
@@ -7497,6 +7843,11 @@ async function handleRead(session, tabId, args) {
   }
   const info = await tabInfo(tabId);
   const frames = await readOmittedFrames(tabId);
+  if (scope === "ref" && tab.domEpoch !== startEpoch) {
+    throw new Error(
+      "The page navigated while reading the element; take a fresh snapshot and try again.",
+    );
+  }
   return {
     format,
     content: value.content,
@@ -7508,6 +7859,7 @@ async function handleRead(session, tabId, args) {
     title: info.title,
     iframesOmitted: frames.iframesOmitted,
     omittedFrames: frames.omittedFrames,
+    omittedFramesTruncated: frames.omittedFramesTruncated,
   };
 }
 
@@ -7619,7 +7971,12 @@ function shotMatchesRender(tab, shot, now) {
 const framesForced = new Map(); // tabId -> { count, started, stopping }
 
 function tabIsRecorded(tabId) {
-  for (const session of [...sessions, ...pendingLeases.values()]) {
+  for (const session of sessions) {
+    if (session.recording && session.recording.tabId === tabId) {
+      return true;
+    }
+  }
+  for (const session of pendingLeases.values()) {
     if (session.recording && session.recording.tabId === tabId) {
       return true;
     }
@@ -7658,7 +8015,7 @@ async function withFrames(tabId, fn) {
       const ending = entry;
       ending.stopping = ending.started
         .then((on) =>
-          on
+          on && !tabIsRecorded(tabId)
             ? sendCdp(tabId, "Page.stopScreencast", {}).catch(() => undefined)
             : undefined,
         )
@@ -7863,6 +8220,7 @@ function screenshotRequest(args) {
 async function handleScreenshot(session, tabId, args) {
   const tab = tabStateOf(session, tabId);
   await ensureAttached(session, tabId);
+  const startEpoch = tab.domEpoch;
   const request = screenshotRequest(args);
   const fullPage = request.fullPage;
   const includeControlOverlay = Boolean(
@@ -7984,6 +8342,11 @@ async function handleScreenshot(session, tabId, args) {
   let zoom = null;
   const presentation = request.purpose === "presentation";
   if (zoomQuad || request.zoomRegion) {
+    if (!state.ok) {
+      throw new Error(
+        "Cannot zoom the screenshot: the browser did not report the page's viewport geometry.",
+      );
+    }
     const k = viewFactor(state);
     let region = request.zoomRegion;
     if (zoomQuad) {
@@ -8059,23 +8422,24 @@ async function handleScreenshot(session, tabId, args) {
   // fails closed ("no current screenshot") rather than trusting placeholder values. A zoom and a
   // presentation are other images: the coordinates stay those of the last view.
   if (!presentation && !zoom) {
-    tab.lastShot = state.ok
-      ? {
-          tabId,
-          fullPage,
-          dpr: state.dpr,
-          scale: state.scale,
-          factor,
-          offsetX: state.offsetX,
-          offsetY: state.offsetY,
-          scrollX: state.scrollX,
-          scrollY: state.scrollY,
-          href: state.href,
-          width: state.width,
-          height: state.height,
-          epoch: tab.domEpoch,
-        }
-      : null;
+    tab.lastShot =
+      state.ok && tab.domEpoch === startEpoch
+        ? {
+            tabId,
+            fullPage,
+            dpr: state.dpr,
+            scale: state.scale,
+            factor,
+            offsetX: state.offsetX,
+            offsetY: state.offsetY,
+            scrollX: state.scrollX,
+            scrollY: state.scrollY,
+            href: state.href,
+            width: state.width,
+            height: state.height,
+            epoch: startEpoch,
+          }
+        : null;
   }
   const info = await tabInfo(tabId);
   // Dimensions are read authoritatively from the PNG header on the bridge side, so they
@@ -8321,12 +8685,14 @@ async function resolveActionQuad(tabId, backendNodeId) {
   // reports a click at a point no one can see, so it is refused.
   const view = await viewportState(tabId);
   const centre = quadCenter(quad);
+  const viewWidth = view.ok ? view.width / (view.scale || 1) : 0;
+  const viewHeight = view.ok ? view.height / (view.scale || 1) : 0;
   if (
     !view.ok ||
     centre.x < 0 ||
     centre.y < 0 ||
-    centre.x > view.width ||
-    centre.y > view.height
+    centre.x > viewWidth ||
+    centre.y > viewHeight
   ) {
     throw new Error(
       "The element could not be brought on screen (its centre is at " +
@@ -8426,7 +8792,7 @@ function controlPresenceScript(x, y, look) {
     "animation:chromeControlMcpPulse 1.6s ease-out infinite';" +
     // The point is in the visual viewport's coordinates and position:fixed in the layout
     // viewport's; they differ by the pinch's offset.
-    "var v=window.visualViewport;" +
+    "var v=window.visualViewport||{offsetLeft:0,offsetTop:0};" +
     "c.style.transform='translate('+(" +
     px +
     "+v.offsetLeft)+'px,'+(" +
@@ -8486,7 +8852,7 @@ function cursorNudgeScript(x, y) {
   return (
     "(function(){var c=document.getElementById('" +
     AGENT_CURSOR_ID +
-    "');if(!c){return false;}var v=window.visualViewport;" +
+    "');if(!c){return false;}var v=window.visualViewport||{offsetLeft:0,offsetTop:0};" +
     "c.style.transform='translate('+(" +
     px +
     "+v.offsetLeft)+'px,'+(" +
@@ -8832,7 +9198,8 @@ async function occlusionAt(tabId, x, y, targetBackendId) {
       const call = await sendCdp(tabId, "Runtime.callFunctionOn", {
         objectId: targetObj,
         functionDeclaration:
-          "function(other){return this===other||this.contains(other);}",
+          "function(other){if(this===other||this.contains(other)){return true;}" +
+          "for(var n=other;n;n=n.parentNode||n.host||null){if(n===this){return true;}}return false;}",
         arguments: [{ objectId: hitObj }],
         returnByValue: true,
       });
@@ -9568,6 +9935,9 @@ async function handleSetValue(session, tabId, args) {
     if (!el) {
       return { ok: false, error: "no element" };
     }
+    if (el.disabled) {
+      return { ok: false, error: "element is disabled" };
+    }
     const type = (el.type || "").toLowerCase();
     if (mode === "checked") {
       // A checked request aimed at anything else is a mis-identified control (a text input, a
@@ -9582,7 +9952,25 @@ async function handleSetValue(session, tabId, args) {
       }
       el.checked = checked;
     } else if ("value" in el) {
-      el.value = value;
+      if (el.readOnly) {
+        return { ok: false, error: "element is read-only" };
+      }
+      const proto =
+        el.tagName === "TEXTAREA"
+          ? HTMLTextAreaElement.prototype
+          : el.tagName === "SELECT"
+            ? HTMLSelectElement.prototype
+            : el.tagName === "INPUT"
+              ? HTMLInputElement.prototype
+              : null;
+      const desc = proto
+        ? Object.getOwnPropertyDescriptor(proto, "value")
+        : null;
+      if (desc && typeof desc.set === "function") {
+        desc.set.call(el, value);
+      } else {
+        el.value = value;
+      }
     } else if (el.isContentEditable) {
       el.textContent = value;
     } else {
@@ -9590,11 +9978,16 @@ async function handleSetValue(session, tabId, args) {
     }
     el.dispatchEvent(new Event("input", { bubbles: true }));
     el.dispatchEvent(new Event("change", { bubbles: true }));
-    return {
+    const rawValue = String("value" in el ? el.value : el.textContent || "");
+    const out = {
       ok: true,
-      value: "value" in el ? el.value : el.textContent || "",
+      value: rawValue.length > 5000 ? rawValue.slice(0, 5000) : rawValue,
       checked: Boolean(el.checked),
     };
+    if (rawValue.length > 5000) {
+      out.value_truncated = true;
+    }
+    return out;
   };
   const mode = hasChecked ? "checked" : "value";
   const r = await callOnNode(tabId, objectId, setFn, [
@@ -9605,7 +9998,11 @@ async function handleSetValue(session, tabId, args) {
   if (!r || !r.ok) {
     throw new Error((r && r.error) || "browser_set_value failed");
   }
-  return { ok: true, value: r.value, checked: r.checked };
+  const reply = { ok: true, value: r.value, checked: r.checked };
+  if (r.value_truncated) {
+    reply.value_truncated = true;
+  }
+  return reply;
 }
 
 // browser_fill_form: a form's fields in one call, in order, stopping at the first that cannot take
@@ -9777,7 +10174,7 @@ async function handleMedia(session, tabId, args) {
   // the media moved to a position it never went to. Checked before the page is touched at all.
   if (
     (action === "seek" || action === "volume" || action === "rate") &&
-    isNaN(num)
+    !Number.isFinite(num)
   ) {
     throw new Error("browser_media " + action + " needs a numeric value.");
   }
@@ -9785,6 +10182,12 @@ async function handleMedia(session, tabId, args) {
   // range is the caller's to respect.
   if (action === "volume" && (num < 0 || num > 1)) {
     throw new Error("browser_media volume must be between 0 and 1.");
+  }
+  if (action === "seek" && num < 0) {
+    throw new Error("browser_media seek must be a non-negative number.");
+  }
+  if (action === "rate" && num <= 0) {
+    throw new Error("browser_media rate must be a positive number.");
   }
   const objectId = await resolveNodeObjectId(tabId, args.backendNodeId);
   const mediaFn = async function (requestedAction, numericValue) {
@@ -9832,13 +10235,21 @@ async function handleMedia(session, tabId, args) {
       rate: el.playbackRate,
     };
   };
-  const r = await callOnNode(
+  const callPromise = callOnNode(
     tabId,
     objectId,
     mediaFn,
-    [action, isNaN(num) ? 0 : num],
+    [action, Number.isFinite(num) ? num : 0],
     true,
   );
+  const settled =
+    action === "play"
+      ? await raceDeadline(callPromise, 10000)
+      : { value: await callPromise };
+  if (settled.timedOut) {
+    throw new Error("browser_media play did not settle in time.");
+  }
+  const r = settled.value;
   if (!r || !r.ok) {
     throw new Error((r && r.error) || "browser_media failed");
   }
@@ -10460,6 +10871,22 @@ function forgetUploads(session, files) {
   }
 }
 
+const UPLOAD_TTL_MS = 10 * 60000;
+
+function evictStaleUploads(session) {
+  const cutoff = Date.now() - UPLOAD_TTL_MS;
+  for (const [id, entry] of session.uploadChunks) {
+    if (
+      entry &&
+      typeof entry.createdAt === "number" &&
+      entry.createdAt < cutoff
+    ) {
+      releaseStagedUpload(entry);
+      session.uploadChunks.delete(id);
+    }
+  }
+}
+
 // One piece of a file. Pieces may arrive in any order; sequence numbers put them back together,
 // and a piece that would push this upload past its bounds is refused rather than truncated --
 // a truncated file uploaded as though whole is worse than no upload at all.
@@ -10477,12 +10904,16 @@ async function handleUploadChunk(session, args) {
   if (seq < 0 || seq >= total) {
     throw new Error("The upload chunk is out of range.");
   }
+  evictStaleUploads(session);
   let entry = session.uploadChunks.get(id);
+  if (entry && entry.staged) {
+    throw new Error("That upload_id is already in use by a staged upload.");
+  }
   if (!entry) {
     if (session.uploadChunks.size >= MAX_UPLOADS_IN_FLIGHT) {
       throw new Error("Too many uploads are in flight.");
     }
-    entry = { total, pieces: new Map(), bytes: 0 };
+    entry = { total, pieces: new Map(), bytes: 0, createdAt: Date.now() };
     session.uploadChunks.set(id, entry);
   }
   if (entry.total !== total) {
@@ -10535,6 +10966,7 @@ function stageAppendFn(piece, foldBytes) {
 async function beginStagedUpload(session, tabId, args, total, size) {
   await ensureAttached(session, tabId);
   const tab = tabStateOf(session, tabId);
+  const startEpoch = tab.domEpoch;
   stagedUploadCount += 1;
   const group = "ccmcp-upload-" + stagedUploadCount;
   const chooser = tab.fileChooser;
@@ -10577,10 +11009,15 @@ async function beginStagedUpload(session, tabId, args, total, size) {
     returnByValue: false,
     objectGroup: group,
   });
-  const objectId = created && created.result && created.result.objectId;
+  const objectId =
+    created && !created.exceptionDetails && created.result
+      ? created.result.objectId
+      : null;
   const entry = {
     staged: true,
     tabId,
+    domEpoch: startEpoch,
+    createdAt: Date.now(),
     group,
     objectId,
     total,
@@ -10588,7 +11025,7 @@ async function beginStagedUpload(session, tabId, args, total, size) {
     next: 0,
     bytes: 0,
   };
-  if (!objectId) {
+  if (!objectId || tab.domEpoch !== startEpoch) {
     releaseStagedUpload(entry);
     throw new Error("The page could not take the file; nothing was assigned.");
   }
@@ -10632,6 +11069,7 @@ async function handleUploadStage(session, tabId, args) {
   if (bytes < 0) {
     throw new Error("The upload piece is not base64.");
   }
+  evictStaleUploads(session);
   let entry = session.uploadChunks.get(id);
   if (!entry && seq === 0) {
     if (session.uploadChunks.size >= MAX_UPLOADS_IN_FLIGHT) {
@@ -10646,10 +11084,17 @@ async function handleUploadStage(session, tabId, args) {
   if (!entry || !entry.staged) {
     throw outOfOrder;
   }
+  const tab = tabStateOf(session, tabId);
   if (entry.tabId !== tabId || entry.total !== total || entry.size !== size) {
     forgetUploads(session, [{ upload_id: id }]);
     throw new Error(
       "The upload's pieces disagree about their tab or file; nothing was assigned.",
+    );
+  }
+  if (entry.domEpoch !== tab.domEpoch) {
+    forgetUploads(session, [{ upload_id: id }]);
+    throw new Error(
+      "The page changed while the file was being delivered; nothing was assigned. Send the upload again.",
     );
   }
   if (seq !== entry.next) {
@@ -10663,12 +11108,20 @@ async function handleUploadStage(session, tabId, args) {
     );
   }
   try {
-    await sendCdp(tabId, "Runtime.callFunctionOn", {
+    const appended = await sendCdp(tabId, "Runtime.callFunctionOn", {
       objectId: entry.objectId,
       functionDeclaration: String(stageAppendFn),
       arguments: [{ value: data }, { value: STAGE_FOLD_BYTES }],
       returnByValue: true,
     });
+    if (appended && appended.exceptionDetails) {
+      throw new Error(
+        (appended.exceptionDetails.exception &&
+          appended.exceptionDetails.exception.description) ||
+          appended.exceptionDetails.text ||
+          "stage append threw",
+      );
+    }
   } catch (error) {
     forgetUploads(session, [{ upload_id: id }]);
     throw new Error(
@@ -10737,7 +11190,18 @@ function resolveFileInputFrom(start) {
       return { input: byId };
     }
   }
-  if (typeof start.querySelector === "function") {
+  if (typeof start.querySelectorAll === "function") {
+    const inside = start.querySelectorAll('input[type="file"]');
+    if (inside.length > 1) {
+      return {
+        error:
+          "that control has several file inputs near it; name the input itself",
+      };
+    }
+    if (inside.length === 1) {
+      return { input: inside[0] };
+    }
+  } else if (typeof start.querySelector === "function") {
     const inside = start.querySelector('input[type="file"]');
     if (inside) {
       return { input: inside };
@@ -10817,12 +11281,15 @@ async function handleUpload(session, tabId, args) {
     if (entry && entry.staged) {
       if (
         entry.tabId !== tabId ||
+        entry.domEpoch !== tab.domEpoch ||
         entry.next !== entry.total ||
         entry.bytes !== entry.size
       ) {
         forgetUploads(session, files);
         throw new Error(
-          "The file did not arrive whole; nothing was assigned. Send the upload again.",
+          entry.domEpoch !== tab.domEpoch
+            ? "The page changed while the file was being delivered; nothing was assigned. Send the upload again."
+            : "The file did not arrive whole; nothing was assigned. Send the upload again.",
         );
       }
       payload.push({ stage: stages.length, name, mime, size: entry.size });
@@ -10855,107 +11322,108 @@ async function handleUpload(session, tabId, args) {
         ". Nothing was assigned.",
     );
   }
-  const objectId = await resolveNodeObjectId(tabId, backendNodeId);
-  const point = await resolveActionPoint(tabId, backendNodeId).catch(
-    () => null,
-  );
-  if (point) {
-    await moveAgentCursor(tabId, point.x, point.y);
-  }
-  // Runs in the page: the File and the DataTransfer are the page's own, which is why this works
-  // where the protocol's own file API does not. The resolver's source is inlined into the
-  // declaration rather than duplicated, so the page runs the very function the tests exercise.
-  const assignFn = function (delivered, ...staged) {
-    const transfer = new DataTransfer();
-    for (const item of delivered) {
-      let content;
-      if (typeof item.stage === "number") {
-        const stage = staged[item.stage];
-        content = new Blob([stage.blob, ...stage.pending]);
-      } else {
-        const binary = atob(item.data);
-        content = new Uint8Array(binary.length);
-        for (let i = 0; i < binary.length; i += 1) {
-          content[i] = binary.charCodeAt(i);
-        }
-      }
-      transfer.items.add(
-        new File(
-          [content],
-          item.name,
-          item.mime ? { type: item.mime } : undefined,
-        ),
-      );
-    }
-    const found = resolveFileInputFrom(this);
-    if (found.error && !found.none) {
-      return { ok: false, error: found.error };
-    }
-    if (found.error) {
-      // No file input anywhere near it: a drop zone, which takes files only by drag and drop.
-      // Deliver them the way a drag from the desktop would. A drop zone accepts a drag by
-      // cancelling dragover; an element that does not was never going to take files, and saying
-      // "uploaded" for a drop nothing caught would be a claim about the page nobody observed.
-      const drag = (type) =>
-        new DragEvent(type, {
-          bubbles: true,
-          cancelable: true,
-          composed: true,
-          dataTransfer: transfer,
-        });
-      this.dispatchEvent(drag("dragenter"));
-      const accepted = !this.dispatchEvent(drag("dragover"));
-      if (!accepted) {
-        this.dispatchEvent(drag("dragleave"));
-        return {
-          ok: false,
-          error: found.error + ", and it does not accept dropped files either",
-        };
-      }
-      this.dispatchEvent(drag("drop"));
-      const dropped = [];
-      for (const file of transfer.files) {
-        dropped.push({ name: file.name, size: file.size, type: file.type });
-      }
-      return { ok: true, files: dropped, delivered_by: "drop" };
-    }
-    const el = found.input;
-    if (delivered.length > 1 && !el.multiple) {
-      return {
-        ok: false,
-        error: "that file input takes one file; it is not marked multiple",
-      };
-    }
-    if (el.disabled) {
-      return { ok: false, error: "that file input is disabled" };
-    }
-    el.files = transfer.files;
-    // What the input holds is read BEFORE the page hears about it: many sites read the file in
-    // their change handler and then empty the input (GitHub does), and a list read afterwards
-    // reported a successful upload as no files at all.
-    const assigned = [];
-    for (const file of el.files) {
-      assigned.push({ name: file.name, size: file.size, type: file.type });
-    }
-    // A page learns about a user's choice through these two events; a site listening for only one
-    // of them would otherwise never see the file.
-    el.dispatchEvent(new Event("input", { bubbles: true }));
-    el.dispatchEvent(new Event("change", { bubbles: true }));
-    const reply = { ok: true, files: assigned, delivered_by: "input" };
-    if (el.files.length === 0 && assigned.length > 0) {
-      reply.page_cleared_input = true; // the page took the files and reset its input, as sites do
-    }
-    return reply;
-  };
-  // The page gets one self-contained declaration: the resolver's own source in place of the name
-  // the worker knows it by. Nothing is re-implemented for the page, so what runs there and what
-  // the unit tests call are the same function.
-  const declaration = String(assignFn).replace(
-    "resolveFileInputFrom(this)",
-    `(${String(resolveFileInputFrom)})(this)`,
-  );
   let result;
   try {
+    const objectId = await resolveNodeObjectId(tabId, backendNodeId);
+    const point = await resolveActionPoint(tabId, backendNodeId).catch(
+      () => null,
+    );
+    if (point) {
+      await moveAgentCursor(tabId, point.x, point.y);
+    }
+    // Runs in the page: the File and the DataTransfer are the page's own, which is why this works
+    // where the protocol's own file API does not. The resolver's source is inlined into the
+    // declaration rather than duplicated, so the page runs the very function the tests exercise.
+    const assignFn = function (delivered, ...staged) {
+      const transfer = new DataTransfer();
+      for (const item of delivered) {
+        let content;
+        if (typeof item.stage === "number") {
+          const stage = staged[item.stage];
+          content = new Blob([stage.blob, ...stage.pending]);
+        } else {
+          const binary = atob(item.data);
+          content = new Uint8Array(binary.length);
+          for (let i = 0; i < binary.length; i += 1) {
+            content[i] = binary.charCodeAt(i);
+          }
+        }
+        transfer.items.add(
+          new File(
+            [content],
+            item.name,
+            item.mime ? { type: item.mime } : undefined,
+          ),
+        );
+      }
+      const found = resolveFileInputFrom(this);
+      if (found.error && !found.none) {
+        return { ok: false, error: found.error };
+      }
+      if (found.error) {
+        // No file input anywhere near it: a drop zone, which takes files only by drag and drop.
+        // Deliver them the way a drag from the desktop would. A drop zone accepts a drag by
+        // cancelling dragover; an element that does not was never going to take files, and saying
+        // "uploaded" for a drop nothing caught would be a claim about the page nobody observed.
+        const drag = (type) =>
+          new DragEvent(type, {
+            bubbles: true,
+            cancelable: true,
+            composed: true,
+            dataTransfer: transfer,
+          });
+        this.dispatchEvent(drag("dragenter"));
+        const accepted = !this.dispatchEvent(drag("dragover"));
+        if (!accepted) {
+          this.dispatchEvent(drag("dragleave"));
+          return {
+            ok: false,
+            error:
+              found.error + ", and it does not accept dropped files either",
+          };
+        }
+        this.dispatchEvent(drag("drop"));
+        const dropped = [];
+        for (const file of transfer.files) {
+          dropped.push({ name: file.name, size: file.size, type: file.type });
+        }
+        return { ok: true, files: dropped, delivered_by: "drop" };
+      }
+      const el = found.input;
+      if (delivered.length > 1 && !el.multiple) {
+        return {
+          ok: false,
+          error: "that file input takes one file; it is not marked multiple",
+        };
+      }
+      if (el.disabled) {
+        return { ok: false, error: "that file input is disabled" };
+      }
+      el.files = transfer.files;
+      // What the input holds is read BEFORE the page hears about it: many sites read the file in
+      // their change handler and then empty the input (GitHub does), and a list read afterwards
+      // reported a successful upload as no files at all.
+      const assigned = [];
+      for (const file of el.files) {
+        assigned.push({ name: file.name, size: file.size, type: file.type });
+      }
+      // A page learns about a user's choice through these two events; a site listening for only one
+      // of them would otherwise never see the file.
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+      el.dispatchEvent(new Event("change", { bubbles: true }));
+      const reply = { ok: true, files: assigned, delivered_by: "input" };
+      if (el.files.length === 0 && assigned.length > 0) {
+        reply.page_cleared_input = true; // the page took the files and reset its input, as sites do
+      }
+      return reply;
+    };
+    // The page gets one self-contained declaration: the resolver's own source in place of the name
+    // the worker knows it by. Nothing is re-implemented for the page, so what runs there and what
+    // the unit tests call are the same function.
+    const declaration = String(assignFn).replace(
+      "resolveFileInputFrom(this)",
+      `(${String(resolveFileInputFrom)})(this)`,
+    );
     result = await sendCdp(tabId, "Runtime.callFunctionOn", {
       objectId,
       functionDeclaration: declaration,
@@ -11369,11 +11837,13 @@ const scrollEndScript = (x, y, before) =>
   SCROLL_MOVED_SOURCE +
   `var read=${scrollOffsetsFn.toString()};` +
   `var before=${JSON.stringify(before)};` +
-  `function clear(){removeEventListener('scrollend',onEnd,true);}` +
+  `var timer=null;` +
+  `function clear(){removeEventListener('scrollend',onEnd,true);` +
+  `if(timer!==null&&typeof clearTimeout==='function'){clearTimeout(timer);timer=null;}}` +
   `function onEnd(){var now=read(${Number(x)}, ${Number(y)});` +
   `if(!scrollMovedFn(before,now)){return;}clear();done(now);}` +
   `addEventListener('scrollend',onEnd,true);` +
-  `setTimeout(function(){clear();done(null);},${SCROLL_END_PAGE_TIMEOUT_MS});})`;
+  `timer=setTimeout(function(){timer=null;clear();done(null);},${SCROLL_END_PAGE_TIMEOUT_MS});})`;
 // How long to wait for that scrollend. A scroll that moves nothing -- an edge already reached,
 // nothing scrollable under the pointer -- never fires one, and that is the answer: it moved 0.
 const SCROLL_END_TIMEOUT_MS = 2000;
@@ -11435,7 +11905,7 @@ function scrollerPathFn(el) {
 }
 
 function scrollOffsetsFn(x, y) {
-  const vv = window.visualViewport;
+  const vv = window.visualViewport || { offsetLeft: 0, offsetTop: 0 };
   const seen = [];
   const offsets = [["visual-viewport", vv.offsetLeft, vv.offsetTop]];
   // The page's own scroller keeps its plain name wherever it is found. It reaches `add` by two
@@ -11515,7 +11985,7 @@ function armScrollEnd(tabId, x, y, before) {
 // plain contains() test reads every element in a shadow root as "missed". Climbing through
 // .host as well as .parentNode is what makes the shadow button in the E2E fixture scrollable.
 function pointLandsOnFn(x, y) {
-  const v = window.visualViewport;
+  const v = window.visualViewport || { offsetLeft: 0, offsetTop: 0 };
   const name = (e) => (e ? e.tagName + (e.id ? "#" + e.id : "") : null);
   const climbs = (from, to) => {
     let e = from;
@@ -11577,7 +12047,7 @@ async function pointLandsOn(tabId, backendNodeId, x, y) {
 // reached the scroller at all, and those want opposite fixes -- without the room left, the reply
 // says "scrolled 0" for both and a model cannot tell which it got.
 function scrollContextFn(x, y) {
-  const vv = window.visualViewport;
+  const vv = window.visualViewport || { offsetLeft: 0, offsetTop: 0 };
   const target = document.elementFromPoint(x + vv.offsetLeft, y + vv.offsetTop);
   const name = (e) => (e ? e.tagName + (e.id ? "#" + e.id : "") : null);
   const seen = [];
@@ -11930,12 +12400,33 @@ async function handleDialog(session, tabId, args) {
 
 function normalizeUrl(raw) {
   const url = String(raw || "").trim();
-  // Only http(s): never let the model drive the tab to javascript:/data:/file:.
-  if (/^https?:\/\//i.test(url)) {
-    return url;
+  if (
+    !url ||
+    // eslint-disable-next-line no-control-regex
+    /[\u0000-\u001f\u007f\s]/.test(url)
+  ) {
+    return null;
   }
-  if (/^[\w.-]+\.[a-z]{2,}(\/|$|:)/i.test(url)) {
-    return "https://" + url;
+  // Only http(s): never let the model drive the tab to javascript:/data:/file:.
+  let candidate = null;
+  if (/^https?:\/\//i.test(url)) {
+    candidate = url;
+  } else if (/^[\w.-]+\.[a-z]{2,}(\/|$|:)/i.test(url)) {
+    candidate = "https://" + url;
+  }
+  if (!candidate) {
+    return null;
+  }
+  try {
+    const parsed = new URL(candidate);
+    if (
+      (parsed.protocol === "http:" || parsed.protocol === "https:") &&
+      parsed.hostname.length > 0
+    ) {
+      return candidate;
+    }
+  } catch (_e) {
+    return null;
   }
   return null;
 }
@@ -11986,6 +12477,7 @@ function waitForComplete(tabId, priorUrl) {
         timer = null;
       }
       chrome.tabs.onUpdated.removeListener(listener);
+      chrome.tabs.onRemoved.removeListener(onRemoved);
       fn(value);
     };
     const finish = (completed) => settle(resolve, completed);
@@ -11994,7 +12486,13 @@ function waitForComplete(tabId, priorUrl) {
         finish(true);
       }
     };
+    const onRemoved = (id) => {
+      if (id === tabId) {
+        settle(reject, new Error("The tab closed while navigating."));
+      }
+    };
     chrome.tabs.onUpdated.addListener(listener);
+    chrome.tabs.onRemoved.addListener(onRemoved);
     // On this worker's clock, which Chrome coalesces while it is in the background: the page
     // that would keep better time is the one being replaced by this very navigation, so there is
     // none to ask. A late deadline only reports a load that never completed later than it could.
@@ -12280,7 +12778,10 @@ async function tabIdsFromIndices(session, spec) {
 function groupUpdateFrom(args) {
   const update = {};
   if (args && typeof args.title === "string" && args.title.length > 0) {
-    update.title = args.title;
+    const clean = tabStripText(args.title, 64);
+    if (clean.length > 0) {
+      update.title = clean;
+    }
   }
   if (args && typeof args.color === "string") {
     if (!GROUP_COLORS.has(args.color)) {
@@ -12368,7 +12869,7 @@ async function handleSelectTab(session, args) {
       throw new Error("There is no tab " + named + ".");
     }
   } else {
-    tab = await tabByIndex(session, Number(args && args.index));
+    tab = await tabByIndex(session, suppliedNumber(args && args.index));
   }
   requireUnleasedTab(session, tab);
   // Retarget the session -- and nothing else. The tab is NOT activated: its window shows the tab
@@ -12454,7 +12955,7 @@ async function handleCloseTab(session, args) {
     }
     tab = await heldTab(session, named);
   } else if (args && args.index !== undefined && args.index !== null) {
-    tab = await tabByIndex(session, Number(args.index));
+    tab = await tabByIndex(session, suppliedNumber(args.index));
     requireUnleasedTab(session, tab);
   } else {
     tab = await activeTab(session);
@@ -12737,7 +13238,21 @@ async function handleWindow(session, args) {
     );
   }
   requireClosableWindow(session, windowId, tabs); // action === "close"
+  if (
+    session.recording &&
+    Array.isArray(tabs) &&
+    tabs.some((tab) => tab.id === session.recording.tabId)
+  ) {
+    requireNotRecording(session, "browser_window close");
+  }
   await chrome.windows.remove(windowId);
+  if (Array.isArray(tabs)) {
+    for (const tab of tabs) {
+      if (session.tabs.has(tab.id)) {
+        await dropTab(session, tab.id, { closed: true });
+      }
+    }
+  }
   session.lastWindowListing.delete(windowId); // that window is gone; it can never be named again
   return Object.assign({ ok: true, window_id: windowId, closed: true }, facts);
 }
@@ -12778,17 +13293,15 @@ async function resetEmulation(session, tabId) {
   };
 }
 
-// A viewport is width AND height together. Skipping the override because one of them was missing
-// or non-positive leaves the tab laid out at a size nobody asked for, while the reply lists
-// whatever else did apply -- so a metrics request that cannot be honored is refused rather than
-// dropped, and a device_scale_factor is never quietly rewritten to 1.
-async function applyDeviceMetrics(tabId, args, applied) {
+// Validate a device metrics request before sending any CDP commands so an invalid combination
+// cannot leave another override (like user_agent or touch) partially applied.
+function validateDeviceMetrics(args) {
   if (
     !argProvided(args.width) &&
     !argProvided(args.height) &&
     !argProvided(args.device_scale_factor)
   ) {
-    return;
+    return null;
   }
   const w = Number(args.width);
   const h = Number(args.height);
@@ -12806,17 +13319,31 @@ async function applyDeviceMetrics(tabId, args, applied) {
       "browser_emulate device_scale_factor must be a positive number.",
     );
   }
-  await sendCdp(tabId, "Emulation.setDeviceMetricsOverride", {
+  return {
     width: Math.round(w),
     height: Math.round(h),
     deviceScaleFactor: Number.isFinite(dsf) && dsf > 0 ? dsf : 1,
+    hasDsf: argProvided(args.device_scale_factor),
+    dsf,
     mobile: args.mobile === true,
+  };
+}
+
+async function applyDeviceMetrics(tabId, metrics, applied) {
+  if (!metrics) {
+    return;
+  }
+  await sendCdp(tabId, "Emulation.setDeviceMetricsOverride", {
+    width: metrics.width,
+    height: metrics.height,
+    deviceScaleFactor: metrics.deviceScaleFactor,
+    mobile: metrics.mobile,
   });
-  applied.width = Math.round(w);
-  applied.height = Math.round(h);
-  applied.mobile = args.mobile === true;
-  if (argProvided(args.device_scale_factor)) {
-    applied.device_scale_factor = dsf;
+  applied.width = metrics.width;
+  applied.height = metrics.height;
+  applied.mobile = metrics.mobile;
+  if (metrics.hasDsf) {
+    applied.device_scale_factor = metrics.dsf;
   }
 }
 
@@ -12863,27 +13390,41 @@ async function handleEmulate(session, tabId, args) {
   if (args.reset === true) {
     return await resetEmulation(session, tabId);
   }
-  const applied = {};
-  await applyDeviceMetrics(tabId, args, applied);
-  await applyUserAgentOverride(session, tabId, args, applied);
-  if (typeof args.touch === "boolean") {
-    // maxTouchPoints makes navigator.maxTouchPoints reflect touch live (the 'ontouchstart' in
-    // window feature flag is fixed at page load, so it only flips after a reload).
-    await sendCdp(tabId, "Emulation.setTouchEmulationEnabled", {
-      enabled: args.touch,
-      maxTouchPoints: args.touch ? 5 : 0,
-    });
-    applied.touch = args.touch;
-  }
-  if (Object.keys(applied).length === 0) {
+  const metrics = validateDeviceMetrics(args);
+  const wantsUa =
+    typeof args.user_agent === "string" && args.user_agent.length > 0;
+  const wantsTouch = typeof args.touch === "boolean";
+  if (!metrics && !wantsUa && !wantsTouch) {
     throw new Error(
       "browser_emulate needs width+height, user_agent, touch, or reset.",
     );
   }
-  // Emulation relays the page out (a new viewport, a UA-gated variant): any outstanding
-  // screenshot describes a render that no longer exists, so a coordinate click must not be
-  // able to match its fingerprint.
-  tab.lastShot = null;
+  if (wantsUa && !tab.originalUserAgent) {
+    throw new Error(
+      "Cannot override the user agent: the browser's real user agent could not " +
+        "be read, so the override could not be undone.",
+    );
+  }
+  const applied = {};
+  try {
+    await applyDeviceMetrics(tabId, metrics, applied);
+    await applyUserAgentOverride(session, tabId, args, applied);
+    if (wantsTouch) {
+      // maxTouchPoints makes navigator.maxTouchPoints reflect touch live (the 'ontouchstart' in
+      // window feature flag is fixed at page load, so it only flips after a reload).
+      await sendCdp(tabId, "Emulation.setTouchEmulationEnabled", {
+        enabled: args.touch,
+        maxTouchPoints: args.touch ? 5 : 0,
+      });
+      applied.touch = args.touch;
+    }
+  } finally {
+    // Emulation relays the page out (a new viewport, a UA-gated variant): even if a later
+    // override failed, an earlier one may already have applied, so retire any screenshot.
+    if (Object.keys(applied).length > 0) {
+      tab.lastShot = null;
+    }
+  }
   return { ok: true, applied };
 }
 
@@ -13117,7 +13658,10 @@ function siteRefusal(tool) {
 async function requireSiteNotOtherHosts(session, url, tool) {
   const host = hostOf(url);
   const sites = await otherHostSites(session);
-  if (host && sites.some((site) => relatedHosts(host, site))) {
+  if (
+    sites.length > 0 &&
+    (!host || sites.some((site) => relatedHosts(host, site)))
+  ) {
     throw siteRefusal(tool);
   }
   return sites;
@@ -13442,6 +13986,9 @@ async function handleStorage(session, tabId, args) {
     );
   }
   const storageId = storageIdFor(info.url, area);
+  if (area === "local") {
+    await requireSiteNotOtherHosts(session, info.url, "browser_storage");
+  }
   const result = await storageOperation(
     tabId,
     storageId,
@@ -13530,11 +14077,33 @@ function cookieDetails(url, args) {
   return details;
 }
 
-async function cookiesSet(url, args) {
+async function cookieStoreIdFor(session, tab) {
+  let targetTab = tab;
+  if (!targetTab && session.currentTabId !== null) {
+    targetTab = await chrome.tabs.get(session.currentTabId).catch(() => null);
+  }
+  if (!targetTab || !targetTab.incognito) {
+    return undefined;
+  }
+  const stores = await chrome.cookies.getAllCookieStores().catch(() => []);
+  if (!Array.isArray(stores)) {
+    return undefined;
+  }
+  const match = stores.find(
+    (store) =>
+      Array.isArray(store.tabIds) && store.tabIds.includes(targetTab.id),
+  );
+  return match && typeof match.id === "string" ? match.id : undefined;
+}
+
+async function cookiesSet(url, args, storeId) {
   if (typeof args.value !== "string") {
     throw new Error("browser_cookies set needs a string value.");
   }
   const details = cookieDetails(url, args);
+  if (storeId !== undefined) {
+    details.storeId = storeId;
+  }
   const cookie = await chrome.cookies.set(details);
   if (!cookie) {
     throw new Error(
@@ -13568,9 +14137,10 @@ async function handleCookies(session, args) {
     throw new Error("browser_cookies url must be a non-empty http(s) url.");
   }
   let url = args && args.url ? String(args.url).trim() : null;
+  let sourceTab = null;
   if (!url) {
-    const tab = await activeTab(session);
-    url = tab && tab.url ? tab.url : null;
+    sourceTab = await activeTab(session);
+    url = sourceTab && sourceTab.url ? sourceTab.url : null;
   }
   if (!url || !/^https?:/i.test(url)) {
     throw new Error(
@@ -13578,10 +14148,12 @@ async function handleCookies(session, args) {
     );
   }
   const sites = await requireSiteNotOtherHosts(session, url, "browser_cookies");
+  const storeId = await cookieStoreIdFor(session, sourceTab);
+  const storeQuery = storeId !== undefined ? { url, storeId } : { url };
   if (action === "get") {
     // Every cookie sent to a site the other application is working on is left out, and the reply
     // says how many were: a list that silently came back shorter would read as the whole jar.
-    const every = await chrome.cookies.getAll({ url });
+    const every = await chrome.cookies.getAll(storeQuery);
     const all = every.filter((cookie) => !cookieReachesAny(cookie, sites));
     const reply = {
       ok: true,
@@ -13603,10 +14175,11 @@ async function handleCookies(session, args) {
   }
   await requireCookieNotOtherHosts(url, String(args.name), sites, action);
   if (action === "remove") {
-    const removed = await chrome.cookies.remove({
-      url,
-      name: String(args.name),
-    });
+    const removeOpts = { url, name: String(args.name) };
+    if (storeId !== undefined) {
+      removeOpts.storeId = storeId;
+    }
+    const removed = await chrome.cookies.remove(removeOpts);
     return {
       ok: true,
       url,
@@ -13614,7 +14187,7 @@ async function handleCookies(session, args) {
       removed: Boolean(removed),
     };
   }
-  return await cookiesSet(url, args);
+  return await cookiesSet(url, args, storeId);
 }
 
 // -- downloads (chrome.downloads) --------------------------------------------
@@ -13653,15 +14226,13 @@ async function handleDownload(session, tabId, args) {
   if (!/^https?:/i.test(url)) {
     throw new Error("browser_download needs a valid http(s) url.");
   }
+  await requireSiteNotOtherHosts(session, url, "browser_download");
   const opts = { url, conflictAction: "uniquify", saveAs: false };
   if (typeof args.filename === "string" && args.filename.trim().length > 0) {
-    const fn = args.filename.trim();
-    if (/^([a-zA-Z]:|\\|\/)/.test(fn) || fn.indexOf("..") >= 0) {
-      throw new Error(
-        "browser_download filename must be a relative name without '..'.",
-      );
-    }
-    opts.filename = fn;
+    opts.filename = validateRelativeDownloadFilename(
+      args.filename.trim(),
+      "browser_download",
+    );
   }
   let timeoutMs = suppliedNumber(args && args.timeout_ms);
   if (!Number.isFinite(timeoutMs)) {
@@ -13689,12 +14260,18 @@ async function handleDownload(session, tabId, args) {
       path: item.filename || null,
     };
   }
+  const bytes =
+    typeof item.fileSize === "number" && item.fileSize >= 0
+      ? item.fileSize
+      : typeof item.totalBytes === "number" && item.totalBytes >= 0
+        ? item.totalBytes
+        : 0;
   return {
     ok: true,
     id,
     state: item.state,
     path: item.filename || null,
-    bytes: item.fileSize || item.totalBytes || 0,
+    bytes,
     url,
   };
 }
@@ -13722,9 +14299,11 @@ async function handleHttpAuth(session, tabId, args) {
   await ensureAttached(session, tabId);
   if (args && args.clear === true) {
     tab.httpAuthCreds = null;
+    tab.authAttempted.clear();
     // Not swallowed: while Fetch is still enabled every request stays paused for a handler that no
     // longer answers them, and the page wedges. Saying "cleared" then would be a false report.
     await sendCdp(tabId, "Fetch.disable");
+    tab.fetchEnabled = false;
     return fetchStateReply(tab, { ok: true, armed: false });
   }
   const username =
@@ -13770,10 +14349,12 @@ async function handleHttpAuth(session, tabId, args) {
     );
   }
   tab.httpAuthCreds = { username, password, origin };
+  tab.authAttempted.clear();
   await sendCdp(tabId, "Fetch.enable", {
     handleAuthRequests: true,
     patterns: [{ urlPattern: "*" }],
   });
+  tab.fetchEnabled = true;
   return fetchStateReply(tab, { ok: true, armed: true, username, origin });
 }
 
@@ -13803,21 +14384,30 @@ chrome.runtime.onStartup.addListener(connectIfIdle);
 function reconnectEveryHost() {
   for (const hub of HUBS) {
     resetReconnectDelay(hub);
-    connect(hub, { force: true });
+    if (!hubPortOpen(hub)) {
+      connect(hub, { force: true });
+    }
   }
 }
 
-const onActionClicked = async () => {
-  if (bridgePaused) {
-    await setBridgePaused(false);
-    reconnectEveryHost();
-    return;
-  }
-  if (anyPortOpen()) {
-    await setBridgePaused(true);
-    return;
-  }
-  reconnectEveryHost();
+let actionClickChain = Promise.resolve();
+
+const onActionClicked = () => {
+  actionClickChain = actionClickChain
+    .then(async () => {
+      if (bridgePaused) {
+        await setBridgePaused(false);
+        reconnectEveryHost();
+        return;
+      }
+      if (anyPortOpen()) {
+        await setBridgePaused(true);
+        return;
+      }
+      reconnectEveryHost();
+    })
+    .catch(() => {});
+  return actionClickChain;
 };
 chrome.action.onClicked.addListener(() => {
   void onActionClicked();
@@ -13881,7 +14471,20 @@ function reconnectHub(hub) {
 }
 
 if (chrome.alarms) {
-  chrome.alarms.create(RECONNECT_ALARM, { periodInMinutes: 0.5 });
+  const ensureReconnectAlarm = () => {
+    chrome.alarms.create(RECONNECT_ALARM, { periodInMinutes: 0.5 });
+  };
+  if (typeof chrome.alarms.get === "function") {
+    Promise.resolve(chrome.alarms.get(RECONNECT_ALARM))
+      .then((existing) => {
+        if (!existing || existing.name !== RECONNECT_ALARM) {
+          ensureReconnectAlarm();
+        }
+      })
+      .catch(ensureReconnectAlarm);
+  } else {
+    ensureReconnectAlarm();
+  }
   chrome.alarms.onAlarm.addListener((alarm) => {
     if (alarm.name !== RECONNECT_ALARM) {
       return;
@@ -13898,7 +14501,13 @@ if (chrome.alarms) {
 }
 
 // Expose the last health snapshot to a popup / options page later.
-chrome.runtime.onMessage.addListener((request, _sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
+  if (
+    sender &&
+    ((chrome.runtime.id && sender.id !== chrome.runtime.id) || sender.tab)
+  ) {
+    return false;
+  }
   if (request && request.type === "chrome_control_mcp.getHealth") {
     connectIfIdle();
     // One worker now serves several sessions, so health is a list. The first

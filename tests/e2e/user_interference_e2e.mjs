@@ -25,7 +25,9 @@ import { McpClient, refFor } from "./mcp_client.mjs";
 import { decodePng } from "./png.mjs";
 
 const sleep = (milliseconds) =>
-  new Promise((resolve) => setTimeout(resolve, milliseconds));
+  new Promise((resolve) => {
+    setTimeout(resolve, milliseconds);
+  });
 
 // A dedicated browser (isolated_run.mjs) is driven through its own DevTools endpoint: its process
 // singleton does not listen in headless mode, so a second process cannot hand it a URL. The tab or
@@ -49,7 +51,11 @@ async function opensInDedicatedBrowser(flag, url) {
     socket.onmessage = (event) => {
       const message = JSON.parse(event.data);
       if (message.id === 1) {
-        message.error ? reject(new Error(message.error.message)) : resolve();
+        if (message.error) {
+          reject(new Error(message.error.message));
+        } else {
+          resolve();
+        }
       }
     };
     setTimeout(() => reject(new Error("Target.createTarget timed out")), 15000);

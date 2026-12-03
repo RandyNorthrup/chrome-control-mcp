@@ -104,11 +104,14 @@ export function changelogAnchor(version, date) {
 // repository.
 export function absoluteLinks(markdown) {
   return markdown.replace(
-    /\]\((?![a-z]+:|#)([^)\s]+)\)/gi,
+    /\]\((?![a-z][a-z0-9+.-]*:|#|\/\/)([^)\s]+)\)/gi,
     (_match, target) => {
       const resolved = path.posix.normalize(
         path.posix.join("docs/releases", target),
       );
+      if (resolved === ".." || resolved.startsWith("../")) {
+        fail(`release note link escapes the repository root: ${target}`);
+      }
       const release = /^docs\/releases\/(v\d+\.\d+\.\d+)\.md$/.exec(resolved);
       return release
         ? `](${REPOSITORY}/releases/tag/${release[1]})`
@@ -146,6 +149,14 @@ export function downloadsSection(tag, assetNames) {
     fail(`${tag} has no ${CHECKSUMS}`);
   }
   const withVsix = rows.some((row) => row.vsix);
+  if (withVsix) {
+    const missingVsix = rows
+      .filter((row) => !row.vsix)
+      .map((row) => `chrome-control-mcp-${version}-${row.platform.vsix}.vsix`);
+    if (missingVsix.length > 0) {
+      fail(`${tag} is missing VS Code packages: ${missingVsix.join(", ")}`);
+    }
+  }
   const link = (name) => `[${name}](${assetUrl(tag, name)})`;
   const table = withVsix
     ? [

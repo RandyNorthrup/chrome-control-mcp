@@ -11,9 +11,15 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: live-${{ github.ref }}
+  cancel-in-progress: false
+
 env:
   # The browser the live suites measure against, pinned like every other tool in these workflows.
   CHROME_VERSION: 153.0.8010.52
+  PUPPETEER_BROWSERS_VERSION: 3.3.1
+  RELEASE_182_SHA256: 85871eadc0a760b1c9002a290be563ba8dc4303d735f58140f48f0c3eff55aa9
 
 jobs:
   live-browser:
@@ -59,25 +65,38 @@ jobs:
             executable: build/Release/chrome_control_mcp.exe
             cmake-args: -A x64
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
 
-      - uses: jurplel/install-qt-action@v4
+      - uses: jurplel/install-qt-action@b344308e4483fc892e0d27b3cd1b173ebdd95f06 # v4.5.0
         with:
           version: "6.10.0"
           arch: ${{ matrix.qt-arch }}
           cache: true
 
       - name: Configure
-        run: cmake -S . -B build ${{ matrix.cmake-args }} -DBUILD_TESTING=ON
+        shell: bash
+        env:
+          CMAKE_ARGS: ${{ matrix.cmake-args }}
+        run: |
+          read -r -a args <<< "$CMAKE_ARGS"
+          cmake -S . -B build "${args[@]}" -DBUILD_TESTING=ON
 
       # --config is what a multi-config generator needs and what a single-config one ignores;
       # without it the Visual Studio generator would quietly build Debug.
       - name: Build
         run: cmake --build build --config Release --parallel
+
+      - name: Cache Chrome for Testing
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .chrome-for-testing
+          key: chrome-for-testing-${{ runner.os }}-${{ runner.arch }}-${{ env.CHROME_VERSION }}
 
       # A dedicated browser for the suites: its own profile, its own bridge, headless. Chrome for
       # Testing is required -- branded Chrome ignores --load-extension. Pinned like every other
@@ -89,10 +108,16 @@ jobs:
         # parses.
         shell: bash
         run: |
-          installed=$(npx -y @puppeteer/browsers@latest install chrome@${{ env.CHROME_VERSION }} --path "$PWD/.chrome-for-testing")
+          mkdir -p live-reports
+          installed="$(npx -y "@puppeteer/browsers@${PUPPETEER_BROWSERS_VERSION}" install "chrome@${CHROME_VERSION}" --path "$PWD/.chrome-for-testing")"
+          chrome_path="${installed#* }"
+          if [ ! -f "$chrome_path" ]; then
+            echo "Unexpected Chrome for Testing path: $chrome_path" >&2
+            exit 1
+          fi
           {
             echo "path<<CHROME_PATH_EOF"
-            echo "${installed#* }"
+            echo "$chrome_path"
             echo "CHROME_PATH_EOF"
           } >> "$GITHUB_OUTPUT"
 
@@ -103,7 +128,9 @@ jobs:
       - name: Register the native messaging host
         if: runner.os == 'Windows'
         shell: bash
-        run: npm run extension -- install "${{ matrix.executable }}"
+        env:
+          SERVER_EXECUTABLE: ${{ matrix.executable }}
+        run: npm run extension -- install "$SERVER_EXECUTABLE"
 
       # shell: bash on the piped steps below is load-bearing. The default non-Windows
       # shell is `bash -e {0}`, which does not set pipefail, so a pipeline reports tee's
@@ -116,11 +143,16 @@ jobs:
       # results that way. The job still fails if any suite does.
       - name: Display scale, zoom, and pinch matrix
         shell: bash
-        run: >-
-          node tests/e2e/display_matrix_e2e.mjs
-          --chrome="${{ steps.chrome.outputs.path }}" --parallel=2
-          --executable="${{ matrix.executable }}"
-          ${{ matrix.chrome-args }} | tee display-matrix.json
+        env:
+          CHROME_PATH: ${{ steps.chrome.outputs.path }}
+          SERVER_EXECUTABLE: ${{ matrix.executable }}
+          CHROME_ARGS: ${{ matrix.chrome-args }}
+        run: |
+          read -r -a chrome_args <<< "$CHROME_ARGS"
+          node tests/e2e/display_matrix_e2e.mjs \
+            --chrome="$CHROME_PATH" --parallel=2 \
+            --executable="$SERVER_EXECUTABLE" \
+            "${chrome_args[@]}" | tee live-reports/display-matrix.json
 
       # Not on Linux: this runner's Chrome never answers a screenshot taken under an emulated
       # fractional device-scale override (measured four times, across --no-sandbox, --disable-gpu,
@@ -130,52 +162,77 @@ jobs:
       - name: Full browser E2E
         if: ${{ !cancelled() && steps.chrome.outcome == 'success' && runner.os != 'Linux' }}
         shell: bash
-        run: >-
-          node tests/e2e/isolated_run.mjs --chrome="${{ steps.chrome.outputs.path }}"
-          --executable="${{ matrix.executable }}"
-          ${{ matrix.chrome-args }} tests/e2e/full_browser_e2e.mjs | tee full-browser-e2e.json
+        env:
+          CHROME_PATH: ${{ steps.chrome.outputs.path }}
+          SERVER_EXECUTABLE: ${{ matrix.executable }}
+          CHROME_ARGS: ${{ matrix.chrome-args }}
+        run: |
+          read -r -a chrome_args <<< "$CHROME_ARGS"
+          node tests/e2e/isolated_run.mjs --chrome="$CHROME_PATH" \
+            --executable="$SERVER_EXECUTABLE" \
+            "${chrome_args[@]}" tests/e2e/full_browser_e2e.mjs | tee live-reports/full-browser-e2e.json
 
       - name: User interference E2E
         if: ${{ !cancelled() && steps.chrome.outcome == 'success' }}
         shell: bash
-        run: >-
-          node tests/e2e/isolated_run.mjs --chrome="${{ steps.chrome.outputs.path }}"
-          --executable="${{ matrix.executable }}"
-          ${{ matrix.chrome-args }} tests/e2e/user_interference_e2e.mjs
-          | tee user-interference-e2e.json
+        env:
+          CHROME_PATH: ${{ steps.chrome.outputs.path }}
+          SERVER_EXECUTABLE: ${{ matrix.executable }}
+          CHROME_ARGS: ${{ matrix.chrome-args }}
+        run: |
+          read -r -a chrome_args <<< "$CHROME_ARGS"
+          node tests/e2e/isolated_run.mjs --chrome="$CHROME_PATH" \
+            --executable="$SERVER_EXECUTABLE" \
+            "${chrome_args[@]}" tests/e2e/user_interference_e2e.mjs \
+            | tee live-reports/user-interference-e2e.json
 
       # Actions in the agent's tab, behind the browser's own: a scroll, click or hover must not wait
       # for the frame Chrome draws a background tab about once a second.
       - name: Action latency E2E
         if: ${{ !cancelled() && steps.chrome.outcome == 'success' }}
         shell: bash
-        run: >-
-          node tests/e2e/isolated_run.mjs --chrome="${{ steps.chrome.outputs.path }}"
-          --executable="${{ matrix.executable }}"
-          ${{ matrix.chrome-args }} tests/e2e/action_latency_e2e.mjs
-          | tee action-latency-e2e.json
+        env:
+          CHROME_PATH: ${{ steps.chrome.outputs.path }}
+          SERVER_EXECUTABLE: ${{ matrix.executable }}
+          CHROME_ARGS: ${{ matrix.chrome-args }}
+        run: |
+          read -r -a chrome_args <<< "$CHROME_ARGS"
+          node tests/e2e/isolated_run.mjs --chrome="$CHROME_PATH" \
+            --executable="$SERVER_EXECUTABLE" \
+            "${chrome_args[@]}" tests/e2e/action_latency_e2e.mjs \
+            | tee live-reports/action-latency-e2e.json
 
       # What each action changed, in its own reply; a snapshot in the same call; a page that has not
       # changed answered in one line; and a form filled in one call.
       - name: Action changes E2E
         if: ${{ !cancelled() && steps.chrome.outcome == 'success' }}
         shell: bash
-        run: >-
-          node tests/e2e/isolated_run.mjs --chrome="${{ steps.chrome.outputs.path }}"
-          --executable="${{ matrix.executable }}"
-          ${{ matrix.chrome-args }} tests/e2e/action_changes_e2e.mjs
-          | tee action-changes-e2e.json
+        env:
+          CHROME_PATH: ${{ steps.chrome.outputs.path }}
+          SERVER_EXECUTABLE: ${{ matrix.executable }}
+          CHROME_ARGS: ${{ matrix.chrome-args }}
+        run: |
+          read -r -a chrome_args <<< "$CHROME_ARGS"
+          node tests/e2e/isolated_run.mjs --chrome="$CHROME_PATH" \
+            --executable="$SERVER_EXECUTABLE" \
+            "${chrome_args[@]}" tests/e2e/action_changes_e2e.mjs \
+            | tee live-reports/action-changes-e2e.json
 
       # Two servers and two agents in one browser: separate tabs, refs and groups, no reaching
       # into another's tab, file pickers answered without a dialog, and cleanup on release and exit.
       - name: Multi-agent E2E
         if: ${{ !cancelled() && steps.chrome.outcome == 'success' }}
         shell: bash
-        run: >-
-          node tests/e2e/isolated_run.mjs --chrome="${{ steps.chrome.outputs.path }}"
-          --executable="${{ matrix.executable }}"
-          ${{ matrix.chrome-args }} tests/e2e/multi_agent_e2e.mjs
-          | tee multi-agent-e2e.json
+        env:
+          CHROME_PATH: ${{ steps.chrome.outputs.path }}
+          SERVER_EXECUTABLE: ${{ matrix.executable }}
+          CHROME_ARGS: ${{ matrix.chrome-args }}
+        run: |
+          read -r -a chrome_args <<< "$CHROME_ARGS"
+          node tests/e2e/isolated_run.mjs --chrome="$CHROME_PATH" \
+            --executable="$SERVER_EXECUTABLE" \
+            "${chrome_args[@]}" tests/e2e/multi_agent_e2e.mjs \
+            | tee live-reports/multi-agent-e2e.json
 
       # Each agent's own clipboard: copy, cut and paste by key, by tool and through a page's own
       # buttons, into editors that take a paste three different ways -- while a sentinel the "user"
@@ -183,11 +240,16 @@ jobs:
       - name: Per-agent clipboard E2E
         if: ${{ !cancelled() && steps.chrome.outcome == 'success' }}
         shell: bash
-        run: >-
-          node tests/e2e/isolated_run.mjs --chrome="${{ steps.chrome.outputs.path }}"
-          --executable="${{ matrix.executable }}"
-          ${{ matrix.chrome-args }} tests/e2e/clipboard_e2e.mjs
-          | tee clipboard-e2e.json
+        env:
+          CHROME_PATH: ${{ steps.chrome.outputs.path }}
+          SERVER_EXECUTABLE: ${{ matrix.executable }}
+          CHROME_ARGS: ${{ matrix.chrome-args }}
+        run: |
+          read -r -a chrome_args <<< "$CHROME_ARGS"
+          node tests/e2e/isolated_run.mjs --chrome="$CHROME_PATH" \
+            --executable="$SERVER_EXECUTABLE" \
+            "${chrome_args[@]}" tests/e2e/clipboard_e2e.mjs \
+            | tee live-reports/clipboard-e2e.json
 
       # An extension older than its server, three ways: none (nothing is said and nothing
       # reloads), this build's extension under an older manifest version (the agent is told once
@@ -198,11 +260,16 @@ jobs:
       - name: Extension version E2E (same version)
         if: ${{ !cancelled() && steps.chrome.outcome == 'success' }}
         shell: bash
-        run: >-
-          node tests/e2e/isolated_run.mjs --chrome="${{ steps.chrome.outputs.path }}"
-          --executable="${{ matrix.executable }}"
-          ${{ matrix.chrome-args }} tests/e2e/extension_version_e2e.mjs
-          | tee extension-version-current.json
+        env:
+          CHROME_PATH: ${{ steps.chrome.outputs.path }}
+          SERVER_EXECUTABLE: ${{ matrix.executable }}
+          CHROME_ARGS: ${{ matrix.chrome-args }}
+        run: |
+          read -r -a chrome_args <<< "$CHROME_ARGS"
+          node tests/e2e/isolated_run.mjs --chrome="$CHROME_PATH" \
+            --executable="$SERVER_EXECUTABLE" \
+            "${chrome_args[@]}" tests/e2e/extension_version_e2e.mjs \
+            | tee live-reports/extension-version-current.json
 
       # The same case with the extension under the Chrome Web Store's public key: it runs with the
       # store build's ID (mbkacllnbffbadcajpkkpelifdkfgcbd), the native host's registration lets it
@@ -210,36 +277,51 @@ jobs:
       - name: Extension version E2E (Chrome Web Store build)
         if: ${{ !cancelled() && steps.chrome.outcome == 'success' }}
         shell: bash
-        run: >-
-          node tests/e2e/isolated_run.mjs --chrome="${{ steps.chrome.outputs.path }}"
-          --executable="${{ matrix.executable }}" --store-key
-          ${{ matrix.chrome-args }} tests/e2e/extension_version_e2e.mjs
-          | tee extension-version-store.json
+        env:
+          CHROME_PATH: ${{ steps.chrome.outputs.path }}
+          SERVER_EXECUTABLE: ${{ matrix.executable }}
+          CHROME_ARGS: ${{ matrix.chrome-args }}
+        run: |
+          read -r -a chrome_args <<< "$CHROME_ARGS"
+          node tests/e2e/isolated_run.mjs --chrome="$CHROME_PATH" \
+            --executable="$SERVER_EXECUTABLE" --store-key \
+            "${chrome_args[@]}" tests/e2e/extension_version_e2e.mjs \
+            | tee live-reports/extension-version-store.json
 
       - name: Extension version E2E (older extension reloads itself)
         if: ${{ !cancelled() && steps.chrome.outcome == 'success' }}
         shell: bash
-        run: >-
-          node tests/e2e/isolated_run.mjs --chrome="${{ steps.chrome.outputs.path }}"
-          --executable="${{ matrix.executable }}" --extension-version=1.0.0
-          ${{ matrix.chrome-args }} tests/e2e/extension_version_e2e.mjs
-          | tee extension-version-older.json
+        env:
+          CHROME_PATH: ${{ steps.chrome.outputs.path }}
+          SERVER_EXECUTABLE: ${{ matrix.executable }}
+          CHROME_ARGS: ${{ matrix.chrome-args }}
+        run: |
+          read -r -a chrome_args <<< "$CHROME_ARGS"
+          node tests/e2e/isolated_run.mjs --chrome="$CHROME_PATH" \
+            --executable="$SERVER_EXECUTABLE" --extension-version=1.0.0 \
+            "${chrome_args[@]}" tests/e2e/extension_version_e2e.mjs \
+            | tee live-reports/extension-version-older.json
 
       - name: Extension version E2E (released 1.8.2 extension)
         if: ${{ !cancelled() && steps.chrome.outcome == 'success' }}
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          CHROME_PATH: ${{ steps.chrome.outputs.path }}
+          SERVER_EXECUTABLE: ${{ matrix.executable }}
+          CHROME_ARGS: ${{ matrix.chrome-args }}
         run: |
           # The extension is the same JavaScript on every platform; any archive carries it.
           gh release download v1.8.2 --repo "$GITHUB_REPOSITORY" \
             -p 'chrome-control-mcp-v1.8.2-linux-x64.tar.gz' -D released-1.8.2
+          echo "${RELEASE_182_SHA256}  released-1.8.2/chrome-control-mcp-v1.8.2-linux-x64.tar.gz" | sha256sum -c -
           tar -xzf released-1.8.2/chrome-control-mcp-v1.8.2-linux-x64.tar.gz -C released-1.8.2
-          node tests/e2e/isolated_run.mjs --chrome="${{ steps.chrome.outputs.path }}" \
-            --executable="${{ matrix.executable }}" \
+          read -r -a chrome_args <<< "$CHROME_ARGS"
+          node tests/e2e/isolated_run.mjs --chrome="$CHROME_PATH" \
+            --executable="$SERVER_EXECUTABLE" \
             --extension=released-1.8.2/chrome-control-mcp-v1.8.2-linux-x64/extension \
-            ${{ matrix.chrome-args }} tests/e2e/extension_version_e2e.mjs \
-            | tee extension-version-released.json
+            "${chrome_args[@]}" tests/e2e/extension_version_e2e.mjs \
+            | tee live-reports/extension-version-released.json
 
       # Chrome profiles, chosen per call: two profiles of one headed Chrome served by one server --
       # names, the options page, routing, merged listings, release, and one profile leaving (Linux
@@ -249,21 +331,31 @@ jobs:
       - name: Chrome profiles E2E (two profiles)
         if: ${{ !cancelled() && steps.chrome.outcome == 'success' && runner.os == 'Linux' }}
         shell: bash
-        run: >-
-          xvfb-run -a node tests/e2e/isolated_run.mjs --chrome="${{ steps.chrome.outputs.path }}"
-          --executable="${{ matrix.executable }}" --headed --second-profile="Profile 2"
-          ${{ matrix.chrome-args }} tests/e2e/profiles_e2e.mjs
-          | tee profiles-two.json
+        env:
+          CHROME_PATH: ${{ steps.chrome.outputs.path }}
+          SERVER_EXECUTABLE: ${{ matrix.executable }}
+          CHROME_ARGS: ${{ matrix.chrome-args }}
+        run: |
+          read -r -a chrome_args <<< "$CHROME_ARGS"
+          xvfb-run -a node tests/e2e/isolated_run.mjs --chrome="$CHROME_PATH" \
+            --executable="$SERVER_EXECUTABLE" --headed --second-profile="Profile 2" \
+            "${chrome_args[@]}" tests/e2e/profiles_e2e.mjs \
+            | tee live-reports/profiles-two.json
 
       - name: Chrome profiles E2E (update into the identity permissions)
         if: ${{ !cancelled() && steps.chrome.outcome == 'success' }}
         shell: bash
-        run: >-
-          node tests/e2e/isolated_run.mjs --chrome="${{ steps.chrome.outputs.path }}"
-          --executable="${{ matrix.executable }}" --extension-version=1.0.0
-          --extension-strip-permissions=identity,identity.email
-          ${{ matrix.chrome-args }} tests/e2e/profiles_e2e.mjs
-          | tee profiles-upgrade.json
+        env:
+          CHROME_PATH: ${{ steps.chrome.outputs.path }}
+          SERVER_EXECUTABLE: ${{ matrix.executable }}
+          CHROME_ARGS: ${{ matrix.chrome-args }}
+        run: |
+          read -r -a chrome_args <<< "$CHROME_ARGS"
+          node tests/e2e/isolated_run.mjs --chrome="$CHROME_PATH" \
+            --executable="$SERVER_EXECUTABLE" --extension-version=1.0.0 \
+            --extension-strip-permissions=identity,identity.email \
+            "${chrome_args[@]}" tests/e2e/profiles_e2e.mjs \
+            | tee live-reports/profiles-upgrade.json
 
       # Files far past the old 16 MiB bound, staged in the page a piece at a time: a 300 MiB file by
       # ref and 40 MiB ones through a caught picker, a drop zone and showOpenFilePicker, each hashed
@@ -271,19 +363,24 @@ jobs:
       - name: Large uploads E2E
         if: ${{ !cancelled() && steps.chrome.outcome == 'success' }}
         shell: bash
-        run: >-
-          node tests/e2e/isolated_run.mjs --chrome="${{ steps.chrome.outputs.path }}"
-          --executable="${{ matrix.executable }}"
-          ${{ matrix.chrome-args }} tests/e2e/large_upload_e2e.mjs
-          | tee large-upload.json
+        env:
+          CHROME_PATH: ${{ steps.chrome.outputs.path }}
+          SERVER_EXECUTABLE: ${{ matrix.executable }}
+          CHROME_ARGS: ${{ matrix.chrome-args }}
+        run: |
+          read -r -a chrome_args <<< "$CHROME_ARGS"
+          node tests/e2e/isolated_run.mjs --chrome="$CHROME_PATH" \
+            --executable="$SERVER_EXECUTABLE" \
+            "${chrome_args[@]}" tests/e2e/large_upload_e2e.mjs \
+            | tee live-reports/large-upload.json
 
       # What each suite measured, kept whether it passed or failed: the reports carry the
       # per-configuration numbers a failure has to be read against.
       - name: Keep the suites' reports
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: live-browser-reports-${{ matrix.name }}
-          path: "*.json"
+          path: live-reports/*.json
           if-no-files-found: warn
           retention-days: 14

@@ -42,7 +42,9 @@ const MEDIUM_MIB = 40;
 const CAP_MIB = 64;
 const UPLOAD_TIMEOUT_MS = 600000;
 const sleep = (milliseconds) =>
-  new Promise((resolve) => setTimeout(resolve, milliseconds));
+  new Promise((resolve) => {
+    setTimeout(resolve, milliseconds);
+  });
 
 // The pages: each way in reports name, size, type and the digest of its slices' digests. A drop
 // zone takes files only when no file input is in scope -- the tool gives an input the files when
@@ -164,7 +166,9 @@ async function main() {
       PAGES[new URL(request.url, "http://x").pathname] || PAGES["/large"],
     );
   });
-  await new Promise((resolve) => site.listen(0, "127.0.0.1", resolve));
+  await new Promise((resolve) => {
+    site.listen(0, "127.0.0.1", resolve);
+  });
   const origin = `http://127.0.0.1:${site.address().port}`;
   const dir = mkdtempSync(path.join(os.tmpdir(), "ccmcp-large-upload-"));
   const server = new McpClient(executable);

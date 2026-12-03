@@ -78,7 +78,9 @@ try {
     },
     stdio: ["ignore", "inherit", "inherit"],
   });
-  const exited = new Promise((resolve) => child.once("close", resolve));
+  const exited = new Promise((resolve) => {
+    child.once("close", resolve);
+  });
   try {
     await browser.launch();
   } catch (error) {

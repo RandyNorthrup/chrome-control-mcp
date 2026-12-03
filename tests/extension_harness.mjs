@@ -163,7 +163,9 @@ function routeHosts(overrides, sakHost) {
 export async function settle(turns = 12) {
   for (let i = 0; i < turns; i += 1) {
     await Promise.resolve();
-    await new Promise((resolve) => setTimeout(resolve, 0));
+    await new Promise((resolve) => {
+      setTimeout(resolve, 0);
+    });
   }
 }
 

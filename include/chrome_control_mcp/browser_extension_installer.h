@@ -5,6 +5,7 @@
 #include <QString>
 
 #include <array>
+#include <cstdint>
 
 namespace chrome_control_mcp {
 
@@ -23,7 +24,7 @@ inline constexpr char kBrowserExtensionVersion[] = "1.16.0";
 inline constexpr char kBrowserExtensionDirectoryName[] = "extension";
 inline constexpr char kNativeHostName[] = "com.chromecontrolmcp.browser";
 
-enum class ExtensionInstallState {
+enum class ExtensionInstallState : std::uint8_t {
   NotPrepared,
   Prepared,
   Partial,

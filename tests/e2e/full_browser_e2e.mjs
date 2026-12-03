@@ -104,7 +104,9 @@ const NOT_EXERCISED_HERE = new Map([
 ]);
 
 const sleep = (milliseconds) =>
-  new Promise((resolve) => setTimeout(resolve, milliseconds));
+  new Promise((resolve) => {
+    setTimeout(resolve, milliseconds);
+  });
 
 function assertIncludes(value, expected, message) {
   assert.ok(

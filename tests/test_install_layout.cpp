@@ -87,6 +87,12 @@ void InstallLayoutTests::safeVersionNamesRejectTraversal() {
   QVERIFY(!isSafeVersionName(QStringLiteral("1.3.1/evil")));
   QVERIFY(!isSafeVersionName(QStringLiteral("1.3.1\\evil")));
   QVERIFY(!isSafeVersionName(QStringLiteral("C:1.3.1")));
+  QVERIFY(!isSafeVersionName(QStringLiteral("CON")));
+  QVERIFY(!isSafeVersionName(QStringLiteral("nul.txt")));
+  QVERIFY(!isSafeVersionName(QStringLiteral("COM1")));
+  QVERIFY(!isSafeVersionName(QStringLiteral("LPT9")));
+  QVERIFY(!isSafeVersionName(QStringLiteral("1.3.1.")));
+  QVERIFY(!isSafeVersionName(QStringLiteral("1.3.1 ")));
 }
 
 void InstallLayoutTests::versionDirectoryRefusesUnsafeNames() {

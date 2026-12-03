@@ -22,6 +22,8 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 
+#include <algorithm>
+#include <array>
 #include <cstdio>
 #include <cstdint>
 #include <cstring>
@@ -38,6 +40,8 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#else
+#include <csignal>
 #endif
 
 namespace chrome_control_mcp {
@@ -48,26 +52,52 @@ namespace {
 // unbounded memory growth on this process. 4 MiB comfortably clears any real
 // tool call while bounding a hostile/runaway stream.
 constexpr std::size_t kMaxRequestLineBytes = std::size_t{4} * 1024U * 1024U;
+constexpr int kJsonRpcParseError = -32'700;
 
 enum class LineRead : std::uint8_t { Ok, Eof, TooLong };
 
-// Read one newline-delimited line, failing closed (TooLong) once the ceiling is
-// crossed instead of letting std::getline grow the string without bound. A
-// trailing unterminated line at EOF is returned once as Ok, then Eof.
-LineRead readBoundedLine(std::istream &in, std::string &line) {
-  line.clear();
-  char ch = 0;
-  while (in.get(ch)) {
-    if (ch == '\n') {
-      return LineRead::Ok;
-    }
-    line.push_back(ch);
-    if (line.size() > kMaxRequestLineBytes) {
-      return LineRead::TooLong;
+// Buffered line reader over stdio using 64 KiB fread() blocks and memchr()
+// scans instead of byte-at-a-time std::cin.get(). Enforces the line ceiling
+// before the string can grow unboundedly.
+class BufferedLineReader {
+public:
+  explicit BufferedLineReader(FILE *stream) : stream_(stream) {}
+
+  LineRead readLine(std::string &line) {
+    line.clear();
+    while (true) {
+      if (pos_ < len_) {
+        const char *start = buffer_.data() + pos_;
+        const std::size_t avail = len_ - pos_;
+        const auto *nl =
+            static_cast<const char *>(std::memchr(start, '\n', avail));
+        const std::size_t chunk =
+            nl != nullptr ? static_cast<std::size_t>(nl - start) : avail;
+        if (line.size() + chunk > kMaxRequestLineBytes) {
+          pos_ = len_;
+          return LineRead::TooLong;
+        }
+        line.append(start, chunk);
+        if (nl != nullptr) {
+          pos_ += chunk + 1U;
+          return LineRead::Ok;
+        }
+        pos_ = len_;
+      }
+      len_ = std::fread(buffer_.data(), 1, buffer_.size(), stream_);
+      pos_ = 0;
+      if (len_ == 0) {
+        return line.empty() ? LineRead::Eof : LineRead::Ok;
+      }
     }
   }
-  return line.empty() ? LineRead::Eof : LineRead::Ok;
-}
+
+private:
+  FILE *stream_{nullptr};
+  std::array<char, 65'536> buffer_{};
+  std::size_t pos_{0};
+  std::size_t len_{0};
+};
 
 // Write one line of plain output, checked. The same rule as writeResponse:
 // a caller that never received the path this prints cannot act on it, so a
@@ -96,9 +126,10 @@ bool writeResponse(const QJsonObject &response) {
 // that desynchronized the stream, or a failed response write -- so the caller
 // can propagate the distinction as an exit code instead of always exiting 0.
 bool serveRequests(BrowserControl *browser_ptr, const McpServerPolicy &policy) {
+  BufferedLineReader reader(stdin);
   std::string line;
   while (true) {
-    const LineRead status = readBoundedLine(std::cin, line);
+    const LineRead status = reader.readLine(line);
     if (status == LineRead::Eof) {
       return true; // clean end-of-stream
     }
@@ -107,19 +138,35 @@ bool serveRequests(BrowserControl *browser_ptr, const McpServerPolicy &policy) {
                 << kMaxRequestLineBytes << " bytes; closing stream\n";
       return false; // desynchronized stream: abnormal teardown
     }
-    if (line.empty()) {
+    const QByteArray raw = QByteArray::fromRawData(
+        line.data(), static_cast<qsizetype>(line.size()));
+    if (raw.trimmed().isEmpty()) {
       continue;
     }
-    QString parse_error;
-    const QJsonObject request = chrome_control_mcp::mcp::parseJsonLine(
-        QByteArray::fromStdString(line), &parse_error);
-    if (!parse_error.isEmpty()) {
-      // A malformed line carries no reliable id to answer against; drop it and
-      // keep serving rather than desynchronizing the stream.
+    QJsonParseError parse_error;
+    const QJsonDocument doc = QJsonDocument::fromJson(raw, &parse_error);
+    if (parse_error.error != QJsonParseError::NoError || !doc.isObject()) {
+      const QJsonObject parse_err_response{
+          {QStringLiteral("jsonrpc"), QStringLiteral("2.0")},
+          {QStringLiteral("id"), QJsonValue::Null},
+          {QStringLiteral("error"),
+           QJsonObject{
+               {QStringLiteral("code"), kJsonRpcParseError},
+               {QStringLiteral("message"),
+                QStringLiteral("Parse error: %1")
+                    .arg(parse_error.error != QJsonParseError::NoError
+                             ? parse_error.errorString()
+                             : QStringLiteral(
+                                   "request must be a JSON object"))}}}};
+      if (!writeResponse(parse_err_response)) {
+        std::cerr
+            << "chrome-control-mcp: response write failed; closing stream\n";
+        return false;
+      }
       continue;
     }
     const std::optional<QJsonObject> response =
-        handleRequest(request, browser_ptr, policy);
+        handleRequest(doc.object(), browser_ptr, policy);
     if (response.has_value() && !writeResponse(response.value())) {
       std::cerr
           << "chrome-control-mcp: response write failed; closing stream\n";
@@ -134,9 +181,12 @@ bool serveRequests(BrowserControl *browser_ptr, const McpServerPolicy &policy) {
 // the browser-control relay. The explicit --browser-relay flag is accepted too,
 // for local testing.
 bool wantsRelayMode(int argc, char *const *argv) {
+  if (argv == nullptr) {
+    return false;
+  }
   for (int i = 1; i < argc; ++i) {
-    if (std::strcmp(argv[i], "--browser-relay") == 0 ||
-        isOurExtensionOrigin(argv[i])) {
+    if (argv[i] != nullptr && (std::strcmp(argv[i], "--browser-relay") == 0 ||
+                               isOurExtensionOrigin(argv[i]))) {
       return true;
     }
   }
@@ -144,8 +194,11 @@ bool wantsRelayMode(int argc, char *const *argv) {
 }
 
 bool wantsFlag(int argc, char *const *argv, const char *flag) {
+  if (argv == nullptr || flag == nullptr) {
+    return false;
+  }
   for (int i = 1; i < argc; ++i) {
-    if (std::strcmp(argv[i], flag) == 0) {
+    if (argv[i] != nullptr && std::strcmp(argv[i], flag) == 0) {
       return true;
     }
   }
@@ -262,6 +315,13 @@ int runMcpProcess(int argc, char *const *argv) {
         << "chrome-control-mcp: could not set binary stdio mode; aborting\n";
     return 1;
   }
+#else
+  {
+    struct sigaction sa{};
+    sa.sa_handler = SIG_IGN;
+    sigemptyset(&sa.sa_mask);
+    (void)sigaction(SIGPIPE, &sa, nullptr);
+  }
 #endif
 
   // Relay mode (launched by Chrome for the browser-control extension): pump
@@ -283,6 +343,12 @@ int runMcpProcess(int argc, char *const *argv) {
     return writeLine(identity.toUtf8()) ? 0 : 1;
   }
 
+  // Enforce the security profile / output redaction the provider gateway set in
+  // this process's environment BEFORE touching disk or registry: under the
+  // read-only profile, startup must not rewrite native-host registrations.
+  const chrome_control_mcp::McpServerPolicy policy =
+      chrome_control_mcp::McpServerPolicy::fromEnvironment();
+
   // MCP server mode: own the browser authority (pipe server + session) so a
   // browser_* tool call drives the live extension through the relay. If the
   // bridge fails to start here (squatted, or another instance owned it at this
@@ -295,7 +361,7 @@ int runMcpProcess(int argc, char *const *argv) {
   // extension's origin, and Chrome would refuse the Chrome Web Store build
   // until something rewrote it. One file read when it is current; a
   // registration naming another copy is left alone.
-  {
+  if (!policy.read_only_profile) {
     chrome_control_mcp::BrowserExtensionInstaller installer;
     if (installer.refreshOwnRegistration()) {
       std::cerr << "chrome-control-mcp: brought this server's native-host "
@@ -311,12 +377,6 @@ int runMcpProcess(int argc, char *const *argv) {
               << " (retried on the next browser tool call)\n";
   }
   chrome_control_mcp::BrowserControl *const browser_ptr = &browser;
-
-  // Enforce the security profile / output redaction the provider gateway set in
-  // this process's environment. The gateway pools a distinct process per
-  // profile, so reading it once here holds for the process lifetime.
-  const chrome_control_mcp::McpServerPolicy policy =
-      chrome_control_mcp::McpServerPolicy::fromEnvironment();
 
   const bool clean_exit = serveRequests(browser_ptr, policy);
   browser.stop();

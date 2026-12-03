@@ -8,7 +8,9 @@ import { spawn } from "node:child_process";
 import readline from "node:readline";
 
 const sleep = (milliseconds) =>
-  new Promise((resolve) => setTimeout(resolve, milliseconds));
+  new Promise((resolve) => {
+    setTimeout(resolve, milliseconds);
+  });
 
 export class McpClient {
   constructor(executable, env = process.env) {
@@ -133,14 +135,18 @@ export class McpClient {
     if (!this.exited) {
       this.child.stdin.end();
       await Promise.race([
-        new Promise((resolve) => this.child.once("exit", resolve)),
+        new Promise((resolve) => {
+          this.child.once("exit", resolve);
+        }),
         sleep(5000),
       ]);
     }
     if (!this.exited) {
       this.child.kill();
       await Promise.race([
-        new Promise((resolve) => this.child.once("exit", resolve)),
+        new Promise((resolve) => {
+          this.child.once("exit", resolve);
+        }),
         sleep(5000),
       ]);
     }
@@ -148,7 +154,9 @@ export class McpClient {
       // A server that ignored both is killed outright: this runs in a suite's cleanup, and
       // waiting on it for ever would hold up every configuration behind it.
       this.child.kill("SIGKILL");
-      await new Promise((resolve) => this.child.once("exit", resolve));
+      await new Promise((resolve) => {
+        this.child.once("exit", resolve);
+      });
     }
   }
 }

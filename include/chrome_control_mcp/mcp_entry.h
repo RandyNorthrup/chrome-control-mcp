@@ -38,8 +38,8 @@ namespace chrome_control_mcp {
 // The MCP server and Chrome browser-control host share one executable. main()
 // selects one of two roles at launch:
 //
-//   * MCP server: CHROME_CONTROL_MCP_MODE is set. Serves newline-delimited MCP
-//     JSON-RPC on stdio and owns the browser-control bridge.
+//   * MCP server (default): serves newline-delimited MCP JSON-RPC on stdio and
+//     owns the browser-control bridge.
 //   * Browser relay: launched by Chrome as the native messaging host, which
 //     passes the calling extension's chrome-extension://<id>/ origin (or
 //     --browser-relay for tests) as an argument. Pumps native-messaging frames

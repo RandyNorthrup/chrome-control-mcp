@@ -27,16 +27,24 @@ export class PayloadError extends Error {
   }
 }
 
+function isRegularFile(filePath) {
+  try {
+    return fs.lstatSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
 /**
  * The server needs its extension folder beside it -- that folder is what the
  * user loads into Chrome -- so a payload without one installs a server that can
  * never attach to a browser.
  */
 export function validatePayload(root, executable) {
-  if (!fs.existsSync(path.join(root, executable))) {
+  if (!isRegularFile(path.join(root, executable))) {
     throw new PayloadError(`${root} does not contain ${executable}`);
   }
-  if (!fs.existsSync(path.join(root, "extension", "manifest.json"))) {
+  if (!isRegularFile(path.join(root, "extension", "manifest.json"))) {
     throw new PayloadError(`${root} does not contain extension/manifest.json`);
   }
 }
@@ -82,7 +90,7 @@ export function prunePayload(directory) {
 }
 
 /**
- * Refuse to hand vsce a tree that still holds a link.
+ * Refuse to hand vsce a tree that still holds a link or special file.
  *
  * vsce's own messages name the file and not the reason -- one of them names no
  * reason at all -- so a link that survives the walk costs a build and a bisect
@@ -98,6 +106,10 @@ export function assertPayloadHasNoLinks(directory) {
     }
     if (entry.isDirectory()) {
       assertPayloadHasNoLinks(full);
+    } else if (!entry.isFile()) {
+      throw new PayloadError(
+        `${full} is not a regular file; a VSIX cannot carry special files`,
+      );
     }
   }
 }

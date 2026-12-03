@@ -141,7 +141,9 @@ public:
   /// bounded by the caller. Not reachable from tools/call: MCP dispatch only
   /// knows the catalog, and @p cmd is never in it.
   [[nodiscard]] Outgoing beginInternalCommand(const QString &cmd,
-                                              const QJsonObject &payload);
+                                              const QJsonObject &payload,
+                                              qint64 tab_id = 0,
+                                              bool mutates_dom = true);
 
   /// Feed a reply frame from the extension. A frame whose id does not match the
   /// outstanding op is dropped (matched == false) -- this is how a late reply
@@ -182,15 +184,17 @@ private:
     bool stale{false};
     quint64 dom_epoch{0};
     bool have_dom_epoch{false};
-    // The tab's snapshots, numbered from 1, and a digest of the last one's
-    // outline as shown (with the options it was shown under): what
-    // browser_snapshot's if_changed compares against.
+    // The tab's snapshots, numbered from 1, a digest of the last one's outline
+    // as shown (with the options it was shown under), and the refs last shown
+    // to the model: what browser_snapshot's if_changed compares against.
     int snapshot_seq{0};
     QByteArray outline_digest;
     int element_count{0};
+    QSet<QString> last_shown_refs;
   };
 
   static Outgoing refuse(const QString &reason);
+  void clearOutstanding();
   // Returns the tab a snapshot reply was installed under, or 0 when nothing
   // was installed (not a snapshot, failed, or refused).
   qint64 fillResult(const QString &sent_cmd, quint64 sent_epoch,
@@ -276,6 +280,9 @@ private:
   QString outstanding_cmd_;
   // The tab_id the outstanding command was sent with, 0 when it named none.
   qint64 outstanding_tab_id_{0};
+  // Whether retiring the outstanding op on timeout should mark refs stale
+  // (false for read-only internal routing probes like profileState/findTab).
+  bool outstanding_mutates_{true};
   // The tool and arguments of the outstanding call, kept for the tools whose
   // reply is shaped by what they asked: find, snapshot and read.
   QString outstanding_tool_;

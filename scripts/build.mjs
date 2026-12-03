@@ -8,14 +8,20 @@ import { fileURLToPath } from "node:url";
 const scriptDirectory = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(scriptDirectory, "..");
 const args = new Set(process.argv.slice(2));
-const configuration =
-  process.argv
-    .find((arg) => arg.startsWith("--configuration="))
-    ?.split("=")[1] || "Release";
+const VALID_CONFIGS = new Set(["Debug", "Release", "RelWithDebInfo"]);
+function flagValue(prefix) {
+  const match = process.argv.find((arg) => arg.startsWith(prefix));
+  return match ? match.slice(prefix.length) : undefined;
+}
+const configuration = flagValue("--configuration=") || "Release";
+if (!VALID_CONFIGS.has(configuration)) {
+  throw new Error(
+    `Invalid --configuration=${configuration}; expected one of ${[...VALID_CONFIGS].join(", ")}`,
+  );
+}
 const buildDirectory = path.resolve(
   repoRoot,
-  process.argv.find((arg) => arg.startsWith("--build-dir="))?.split("=")[1] ||
-    "build",
+  flagValue("--build-dir=") || "build",
 );
 
 const spawnOptions = {

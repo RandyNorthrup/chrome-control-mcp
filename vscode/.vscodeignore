@@ -5,3 +5,6 @@ node_modules/**
 tsconfig.json
 out/**/*.map
 **/*.ts
+package-lock.json
+*.vsix
+**/.DS_Store

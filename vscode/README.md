@@ -6,7 +6,7 @@
 and without ever taking your screen.**
 
 This extension installs the [Chrome Control MCP](https://github.com/RandyNorthrup/chrome-control-mcp)
-server and registers it with VS Code, so its 54 tools are available to chat without editing an
+server and registers it with VS Code, so its 55 tools are available to chat without editing an
 `mcp.json` or knowing a path. The same server works with any MCP client -- Claude Code, Codex,
 Cursor, Claude Desktop -- and several of them can share one browser at once.
 

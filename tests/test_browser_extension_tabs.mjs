@@ -153,7 +153,9 @@ test("dragging a tab out of the AI group takes it back; dragging one in hands it
   const groupId = b.tabs.get(aiTab.id).groupId;
 
   // The user drags the spare tab out (long after the worker's own grouping settled).
-  await new Promise((r) => setTimeout(r, 1600));
+  await new Promise((r) => {
+    setTimeout(r, 1600);
+  });
   b.tabs.get(spare.id).groupId = -1;
   b.fire(
     "tabs.onUpdated",
@@ -167,7 +169,9 @@ test("dragging a tab out of the AI group takes it back; dragging one in hands it
 
   // And drags one of their own in.
   const theirs = b.addTab({ active: false });
-  await new Promise((r) => setTimeout(r, 3100)); // older than Chrome's own auto-grouping window
+  await new Promise((r) => {
+    setTimeout(r, 3100);
+  }); // older than Chrome's own auto-grouping window
   b.tabs.get(theirs.id).groupId = groupId;
   b.fire(
     "tabs.onUpdated",
@@ -943,7 +947,10 @@ test("overlapping work on one tab shares one cast, stopped after the last of it"
   let releaseFirst;
   const first = b.worker.withFrames(
     tab.id,
-    () => new Promise((r) => (releaseFirst = r)),
+    () =>
+      new Promise((r) => {
+        releaseFirst = r;
+      }),
   );
   await settle();
   const second = b.worker.withFrames(tab.id, async () => "second");
