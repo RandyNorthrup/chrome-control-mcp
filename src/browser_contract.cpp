@@ -130,15 +130,11 @@ bool asBackendId(const QJsonValue &value, qint64 *out) {
     return false;
   }
   const double raw = value.toDouble();
-  if (!std::isfinite(raw) || raw < 1.0 ||
-      raw > kMaxExactIntegerDouble) { // stay within exact-integer double range
+  if (!std::isfinite(raw) || raw < 1.0 || raw > kMaxExactIntegerDouble ||
+      std::abs(raw - std::trunc(raw)) > 0.0) {
     return false;
   }
-  const auto id = static_cast<qint64>(raw);
-  if (static_cast<double>(id) != raw) { // reject non-integral values
-    return false;
-  }
-  *out = id;
+  *out = static_cast<qint64>(raw);
   return true;
 }
 
@@ -1118,13 +1114,16 @@ QString applyAgentName(const QJsonObject &arguments, QJsonObject &command) {
   }
   const QString name = value.toString().trimmed();
   qsizetype characters = 0;
-  for (qsizetype i = 0; i < name.size(); ++i) {
+  qsizetype i = 0;
+  while (i < name.size()) {
     char32_t point = name.at(i).unicode();
     // A well-formed pair is one character; a half on its own falls through as
     // a surrogate code point, which is not printable and is refused.
     if (QChar::isHighSurrogate(point) && i + 1 < name.size() &&
         name.at(i + 1).isLowSurrogate()) {
       point = QChar::surrogateToUcs4(name.at(i), name.at(i + 1));
+      i += 2;
+    } else {
       ++i;
     }
     if (!agentNameCharIsPrintable(point)) {
@@ -1157,11 +1156,14 @@ QString checkProfileArg(const QJsonObject &arguments) {
   }
   const QString profile = value.toString().trimmed();
   qsizetype characters = 0;
-  for (qsizetype i = 0; i < profile.size(); ++i) {
+  qsizetype i = 0;
+  while (i < profile.size()) {
     char32_t point = profile.at(i).unicode();
     if (QChar::isHighSurrogate(point) && i + 1 < profile.size() &&
         profile.at(i + 1).isLowSurrogate()) {
       point = QChar::surrogateToUcs4(profile.at(i), profile.at(i + 1));
+      i += 2;
+    } else {
       ++i;
     }
     if (!agentNameCharIsPrintable(point)) {
@@ -3505,7 +3507,8 @@ std::optional<QRegularExpression> compileFindRegex(const QString &pattern,
   // Scan unescaped tokens for PCRE2 verbs (*...), backreferences (\1..\9, \g,
   // \k), and recursion/subroutine calls ((?R, (?0..(?9, (?&, (?P>, (?+, (?-).
   bool in_char_class = false;
-  for (qsizetype i = 0; i < pattern.size(); ++i) {
+  qsizetype i = 0;
+  while (i < pattern.size()) {
     const QChar ch = pattern.at(i);
     if (ch == QLatin1Char('\\')) {
       if (i + 1 < pattern.size()) {
@@ -3519,19 +3522,24 @@ std::optional<QRegularExpression> compileFindRegex(const QString &pattern,
           }
           return std::nullopt;
         }
-        ++i;
+        i += 2;
+        continue;
       }
+      ++i;
       continue;
     }
     if (ch == QLatin1Char('[')) {
       in_char_class = true;
+      ++i;
       continue;
     }
     if (ch == QLatin1Char(']') && in_char_class) {
       in_char_class = false;
+      ++i;
       continue;
     }
     if (in_char_class || ch != QLatin1Char('(') || i + 1 >= pattern.size()) {
+      ++i;
       continue;
     }
     const QChar next = pattern.at(i + 1);
@@ -3559,6 +3567,7 @@ std::optional<QRegularExpression> compileFindRegex(const QString &pattern,
         return std::nullopt;
       }
     }
+    ++i;
   }
   const QString bounded =
       QStringLiteral("(*LIMIT_MATCH=10000)(*LIMIT_DEPTH=200)") + pattern;

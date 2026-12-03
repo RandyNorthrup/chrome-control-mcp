@@ -732,7 +732,7 @@ void BrowserBridgePipeServer::run() {
     {
       const std::lock_guard<std::mutex> lock(mutex_);
       if (running_ && connections_.size() <
-                          static_cast<size_t>(kMaxBridgeConnections + 2)) {
+                          static_cast<size_t>(kMaxBridgeConnections) + 2) {
         connection->id = ++next_connection_id_;
         connections_.push_back(connection);
         try {

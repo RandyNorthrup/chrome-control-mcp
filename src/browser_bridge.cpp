@@ -59,7 +59,7 @@ bool domEpochFromJson(const QJsonValue &value, quint64 *out) {
   }
   const double raw = value.toDouble(-1.0);
   if (!std::isfinite(raw) || raw < 0.0 || raw > kMaxTrustworthyDomEpoch ||
-      std::floor(raw) != raw) {
+      std::abs(raw - std::trunc(raw)) > 0.0) {
     return false;
   }
   if (out != nullptr) {

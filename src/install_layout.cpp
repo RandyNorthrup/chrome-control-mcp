@@ -782,9 +782,11 @@ bool pointCurrentAtVersion(const InstallLock &lock, const InstallLayout &layout,
     return false;
   }
   const QFileInfo target_info(target);
-  bool target_is_link = target_info.isSymLink();
 #ifdef Q_OS_WIN
-  target_is_link = target_is_link || target_info.isJunction();
+  const bool target_is_link =
+      target_info.isSymLink() || target_info.isJunction();
+#else
+  const bool target_is_link = target_info.isSymLink();
 #endif
   if (!target_info.isDir() || target_is_link) {
     if (error != nullptr) {

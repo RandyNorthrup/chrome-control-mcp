@@ -268,12 +268,12 @@ async function recordedApi(t, script) {
         return;
       }
       const name = `publishers/${PUBLISHER}/items/${ITEM}`;
-      const routes = {
-        [`POST /upload/v2/${name}:upload`]: script.upload,
-        [`GET /v2/${name}:fetchStatus`]: script.status,
-        [`POST /v2/${name}:publish`]: script.publish,
-      };
-      const handler = routes[`${request.method} ${url}`];
+      const routes = new Map([
+        [`POST /upload/v2/${name}:upload`, script.upload],
+        [`GET /v2/${name}:fetchStatus`, script.status],
+        [`POST /v2/${name}:publish`, script.publish],
+      ]);
+      const handler = routes.get(`${request.method} ${url}`);
       if (!handler) {
         reply(404, {
           error: {

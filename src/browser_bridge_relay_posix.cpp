@@ -315,11 +315,6 @@ NativeIpcHandle relayConnect(const QString &rendezvous_path, QString *token_out,
                  "Rendezvous record is missing the endpoint or server pid."));
     return kInvalidNativeIpcHandle;
   }
-  if (QDir::isRelativePath(record.pipe_name)) {
-    setError(error, QStringLiteral(
-                        "Rendezvous record names an invalid socket endpoint."));
-    return kInvalidNativeIpcHandle;
-  }
   if (!isOwnExecutable(static_cast<pid_t>(record.app_pid))) {
     // Name both images: the commonest cause is two copies of this program, not
     // an intruder. Chrome starts whichever executable its native-messaging
@@ -331,6 +326,11 @@ NativeIpcHandle relayConnect(const QString &rendezvous_path, QString *token_out,
                  record.app_pid,
                  QFileInfo(QCoreApplication::applicationFilePath())
                      .canonicalFilePath()));
+    return kInvalidNativeIpcHandle;
+  }
+  if (QDir::isRelativePath(record.pipe_name)) {
+    setError(error, QStringLiteral(
+                        "Rendezvous record names an invalid socket endpoint."));
     return kInvalidNativeIpcHandle;
   }
 

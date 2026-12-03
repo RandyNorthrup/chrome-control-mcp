@@ -25,10 +25,10 @@
 #else
 #include <cerrno>
 #include <cstdio>
-#include <cstring>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <system_error>
 #include <unistd.h>
 #endif
 
@@ -94,6 +94,11 @@ bool runtimeDirectoryOverride(QString *path, QString *error) {
 }
 
 #ifndef Q_OS_WIN
+QString errnoMessage(int err) {
+  return QString::fromStdString(
+      std::error_code(err, std::generic_category()).message());
+}
+
 QString bridgeRuntimeDirectory(QString *error) {
   QString configured;
   if (runtimeDirectoryOverride(&configured, error)) {
@@ -112,12 +117,12 @@ QString bridgeRuntimeDirectory(QString *error) {
   const QString base =
       QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation);
   if (!base.isEmpty()) {
-    const QString candidate = QDir::cleanPath(QDir(base).filePath(suffix));
+    QString candidate = QDir::cleanPath(QDir(base).filePath(suffix));
     if (fits(candidate)) {
       return candidate;
     }
   }
-  const QString temp_candidate =
+  QString temp_candidate =
       QDir::cleanPath(QDir(QDir::tempPath()).filePath(suffix));
   if (fits(temp_candidate)) {
     return temp_candidate;
@@ -144,8 +149,10 @@ bool ensurePrivateDirectory(const QString &path, QString *error) {
   // Open without following symlinks and verify ownership and mode on the
   // actual directory inode so a symlink or pre-created directory planted by
   // another user cannot capture our sockets or rendezvous tokens.
+  // NOLINTBEGIN(cppcoreguidelines-pro-type-vararg) -- POSIX open is variadic.
   const int dir_fd = ::open(encoded.constData(),
                             O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  // NOLINTEND(cppcoreguidelines-pro-type-vararg)
   if (dir_fd < 0) {
     setError(
         error,
@@ -435,15 +442,14 @@ bool writeRendezvousRecord(const QString &path, const RendezvousRecord &record,
 #else
   const QByteArray encoded_temp = QFile::encodeName(temp_path);
   const QByteArray encoded_target = QFile::encodeName(path);
-  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg) -- POSIX open is
-  // variadic.
+  // NOLINTBEGIN(cppcoreguidelines-pro-type-vararg) -- POSIX open is variadic.
   const int fd =
       ::open(encoded_temp.constData(),
              O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+  // NOLINTEND(cppcoreguidelines-pro-type-vararg)
   if (fd < 0) {
-    setError(error,
-             QStringLiteral("Cannot open %1 for writing: %2")
-                 .arg(path, QString::fromLocal8Bit(std::strerror(errno))));
+    setError(error, QStringLiteral("Cannot open %1 for writing: %2")
+                        .arg(path, errnoMessage(errno)));
     return false;
   }
   qsizetype written_total = 0;
@@ -471,18 +477,16 @@ bool writeRendezvousRecord(const QString &path, const RendezvousRecord &record,
   }
   if (!write_ok) {
     ::unlink(encoded_temp.constData());
-    setError(error,
-             QStringLiteral("Cannot write %1: %2")
-                 .arg(path, QString::fromLocal8Bit(std::strerror(
-                                write_errno != 0 ? write_errno : errno))));
+    setError(error, QStringLiteral("Cannot write %1: %2")
+                        .arg(path, errnoMessage(write_errno != 0 ? write_errno
+                                                                 : errno)));
     return false;
   }
   if (::rename(encoded_temp.constData(), encoded_target.constData()) != 0) {
     const int rename_errno = errno;
     ::unlink(encoded_temp.constData());
     setError(error, QStringLiteral("Cannot secure rendezvous record %1: %2")
-                        .arg(path, QString::fromLocal8Bit(
-                                       std::strerror(rename_errno))));
+                        .arg(path, errnoMessage(rename_errno)));
     return false;
   }
   return true;
@@ -522,7 +526,8 @@ bool readRendezvousRecord(const QString &path, RendezvousRecord *out,
   const QJsonValue pid_value = object.value(QStringLiteral("app_pid"));
   const double pid_raw = pid_value.toDouble(-1.0);
   if (!pid_value.isDouble() || !std::isfinite(pid_raw) || pid_raw < 1.0 ||
-      pid_raw > kMaxAppPidDouble || std::floor(pid_raw) != pid_raw) {
+      pid_raw > kMaxAppPidDouble ||
+      std::abs(pid_raw - std::trunc(pid_raw)) > 0.0) {
     setError(error,
              QStringLiteral("Rendezvous record has an invalid app_pid."));
     return false;

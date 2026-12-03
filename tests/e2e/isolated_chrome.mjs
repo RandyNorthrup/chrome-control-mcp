@@ -496,7 +496,15 @@ async function enableDeveloperMode(devtools) {
   const base = `http://127.0.0.1:${devtools.port}`;
   const page = await openInBackground(base, "chrome://extensions");
   try {
-    const socket = new WebSocket(page.webSocketDebuggerUrl);
+    const wsUrl = new URL(page.webSocketDebuggerUrl);
+    if (
+      wsUrl.protocol !== "ws:" ||
+      wsUrl.hostname !== "127.0.0.1" ||
+      wsUrl.port !== String(devtools.port)
+    ) {
+      throw new Error("Unexpected DevTools WebSocket URL");
+    }
+    const socket = new WebSocket(wsUrl.href);
     await new Promise((resolve, reject) => {
       socket.onopen = resolve;
       socket.onerror = () =>
@@ -543,7 +551,12 @@ async function enableDeveloperMode(devtools) {
       throw new Error("Developer mode could not be turned on");
     }
   } finally {
-    await fetch(`${base}/json/close/${page.id}`).catch(() => {});
+    const pageId = String(page.id ?? "");
+    if (/^[A-Za-z0-9_-]+$/.test(pageId)) {
+      await fetch(`${base}/json/close/${encodeURIComponent(pageId)}`).catch(
+        () => {},
+      );
+    }
     // Closing answers before the tab is gone. A suite that reads the active tab straight away --
     // as the display matrix does, to check the user's tab stays in front -- has been handed this
     // one (measured once in 35 configurations), so wait until it has left the target list.

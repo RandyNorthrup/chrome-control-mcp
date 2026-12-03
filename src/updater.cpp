@@ -469,9 +469,10 @@ bool verifyExtractedTree(const QString &extraction_root, QString *error) {
                                 QDir::System | QDir::NoDotAndDotDot);
     for (const QFileInfo &entry : entries) {
       const QString full = entry.absoluteFilePath();
-      bool is_link = entry.isSymLink();
 #ifdef Q_OS_WIN
-      is_link = is_link || entry.isJunction();
+      const bool is_link = entry.isSymLink() || entry.isJunction();
+#else
+      const bool is_link = entry.isSymLink();
 #endif
       if (is_link) {
 #ifdef Q_OS_MACOS
@@ -615,9 +616,10 @@ bool copyDirectory(const QString &source, const QString &destination,
     for (const QFileInfo &entry : entries) {
       const QString target =
           QDir::cleanPath(QDir(to).filePath(entry.fileName()));
-      bool is_link = entry.isSymLink();
 #ifdef Q_OS_WIN
-      is_link = is_link || entry.isJunction();
+      const bool is_link = entry.isSymLink() || entry.isJunction();
+#else
+      const bool is_link = entry.isSymLink();
 #endif
       if (is_link) {
 #ifndef Q_OS_WIN

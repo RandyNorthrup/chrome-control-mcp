@@ -26,9 +26,9 @@
 #include <windows.h>
 #else
 #include <cerrno>
-#include <cstring>
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <system_error>
 #include <unistd.h>
 #ifdef Q_OS_MACOS
 #include <sys/param.h>
@@ -36,6 +36,15 @@
 #endif
 
 namespace chrome_control_mcp::browser {
+
+#ifndef Q_OS_WIN
+namespace {
+QString errnoMessage(int err) {
+  return QString::fromStdString(
+      std::error_code(err, std::generic_category()).message());
+}
+} // namespace
+#endif
 
 struct UploadHandle {
 #ifdef Q_OS_WIN
@@ -115,9 +124,8 @@ struct UploadHandle {
         if (errno == EINTR) {
           continue;
         }
-        setError(error,
-                 QStringLiteral("Cannot read %1: %2")
-                     .arg(name, QString::fromLocal8Bit(std::strerror(errno))));
+        setError(error, QStringLiteral("Cannot read %1: %2")
+                            .arg(name, errnoMessage(errno)));
         return false;
       }
       if (got == 0) {
@@ -368,8 +376,8 @@ UploadPlan planUploadFiles(const QStringList &paths, const QString &roots,
     }
     // NOLINTEND(cppcoreguidelines-pro-type-vararg)
     if (fd < 0) {
-      plan.error = QStringLiteral("Cannot read %1: %2")
-                       .arg(path, QString::fromLocal8Bit(std::strerror(errno)));
+      plan.error =
+          QStringLiteral("Cannot read %1: %2").arg(path, errnoMessage(errno));
       return plan;
     }
     handle = std::make_shared<UploadHandle>(fd);

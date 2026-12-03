@@ -276,9 +276,10 @@ QByteArray hostManifestBytes(const ExtensionInstallConfig &config) {
 bool writeFileAtomic(const QString &path, const QByteArray &bytes,
                      QString *error) {
   const QFileInfo existing(path);
-  bool existing_is_link = existing.isSymLink();
 #ifdef Q_OS_WIN
-  existing_is_link = existing_is_link || existing.isJunction();
+  const bool existing_is_link = existing.isSymLink() || existing.isJunction();
+#else
+  const bool existing_is_link = existing.isSymLink();
 #endif
   if (existing_is_link) {
     setError(error,

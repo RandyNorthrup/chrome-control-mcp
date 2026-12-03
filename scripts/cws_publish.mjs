@@ -417,9 +417,7 @@ export async function run({
       }
       keyNote = `; its key gives ${derived}`;
     }
-    log(
-      `Signed in as ${account.clientEmail}; ${describeStatus(status)}${keyNote}`,
-    );
+    log(`Signed in to Chrome Web Store; ${describeStatus(status)}${keyNote}`);
     return { status };
   }
   if (!packageBytes) {
