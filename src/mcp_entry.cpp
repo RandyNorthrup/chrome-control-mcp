@@ -114,11 +114,13 @@ private:
         _read(fd_, buffer_.data(), static_cast<unsigned int>(buffer_.size()));
     return n > 0 ? static_cast<std::size_t>(n) : 0U;
 #else
-    ssize_t n = 0;
-    do {
-      n = ::read(fd_, buffer_.data(), buffer_.size());
-    } while (n < 0 && errno == EINTR);
-    return n > 0 ? static_cast<std::size_t>(n) : 0U;
+    while (true) {
+      const ssize_t n = ::read(fd_, buffer_.data(), buffer_.size());
+      if (n < 0 && errno == EINTR) {
+        continue;
+      }
+      return n > 0 ? static_cast<std::size_t>(n) : 0U;
+    }
 #endif
   }
 
