@@ -67,7 +67,7 @@ jobs:
       - name: Build C++ targets
         if: matrix.language == 'c-cpp'
         run: |
-          cmake -S . -B build-codeql -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF
+          cmake -S . -B build-codeql -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -DENABLE_PCH=OFF -DENABLE_LTO=OFF
           cmake --build build-codeql --parallel
 
       - name: Perform CodeQL Analysis
