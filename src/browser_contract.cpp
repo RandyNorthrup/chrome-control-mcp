@@ -1507,12 +1507,15 @@ QString applyFillFormFields(const QJsonObject &arguments,
   qsizetype total_chars = 0;
   QString first_ref;
   qint64 first_tab = 0;
+  // Validate each {ref, value} entry and reject duplicate or cross-tab refs
+  // before mutating any control on the page.
   for (qsizetype index = 0; index < fields.size(); ++index) {
     const QString where = QStringLiteral("fields[%1]").arg(index);
     if (!fields.at(index).isObject()) {
       return where + QStringLiteral(" must be an object: {ref, value}");
     }
     const QJsonObject field = fields.at(index).toObject();
+    // Refuse unexpected keys on each field entry so typos fail closed.
     for (auto it = field.constBegin(); it != field.constEnd(); ++it) {
       if (it.key() != QLatin1String("ref") &&
           it.key() != QLatin1String("value")) {
@@ -1566,6 +1569,8 @@ QString applyFillFormFields(const QJsonObject &arguments,
           .arg(first_ref)
           .arg(first_tab);
     }
+    // Bind every field ref to the same tab so a single fill_form call cannot
+    // straddle two documents.
     const QString unbound = bindRefTab(ref, entry, command);
     if (!unbound.isEmpty()) {
       return unbound;
@@ -1576,6 +1581,8 @@ QString applyFillFormFields(const QJsonObject &arguments,
                                 {QStringLiteral("value"), text}});
   }
   command.insert(QStringLiteral("fields"), resolved);
+  // Optional submit_ref resolves a submit button on the same tab (mutually
+  // exclusive with submit:true so the caller's intent is unambiguous).
   if (arguments.contains(QStringLiteral("submit_ref"))) {
     if (arguments.value(QStringLiteral("submit")).toBool()) {
       return QStringLiteral(
@@ -1920,6 +1927,7 @@ QJsonObject toolEntry(const QString &name, const QString &description,
 // Register navigation, snapshot/search, history, reading, and screenshot tool
 // schemas for the MCP tools/list catalog.
 void appendNavTools(QJsonArray &tools) {
+  // Primary page navigation with configurable load readiness (load/DCL/commit).
   tools.append(toolEntry(
       QStringLiteral("browser_navigate"),
       QStringLiteral("Navigate tab to an http(s) URL (bare host -> https)."),
@@ -1933,6 +1941,7 @@ void appendNavTools(QJsonArray &tools) {
                    {QStringLiteral("load"), QStringLiteral("domcontentloaded"),
                     QStringLiteral("commit")})}},
           QJsonArray{QStringLiteral("url")})));
+  // Accessibility outline capture with subtree, depth, filter, and diff modes.
   tools.append(toolEntry(
       QStringLiteral("browser_snapshot"),
       QStringLiteral(
@@ -1980,6 +1989,7 @@ void appendNavTools(QJsonArray &tools) {
                boundedInteger(QStringLiteral("Max matches (default 10)."), 1,
                               kMaxFindResults)}},
           {})));
+  // History traversal and reload tools share the active tab context.
   tools.append(toolEntry(QStringLiteral("browser_back"),
                          QStringLiteral("Go back one entry in tab history."),
                          toolSchema({}, {})));
@@ -1988,6 +1998,7 @@ void appendNavTools(QJsonArray &tools) {
                          toolSchema({}, {})));
   tools.append(toolEntry(QStringLiteral("browser_reload"),
                          QStringLiteral("Reload tab."), toolSchema({}, {})));
+  // Paged text/HTML extraction scoped to page, main region, selector, or ref.
   tools.append(toolEntry(
       QStringLiteral("browser_read"),
       QStringLiteral(
@@ -2014,6 +2025,7 @@ void appendNavTools(QJsonArray &tools) {
                        choiceProperty(QStringLiteral("Main page content only."),
                                       {QStringLiteral("main")})}},
           {})));
+  // Visual capture with viewport sizing, zoom crops, and opt-in JPEG/WebP.
   tools.append(toolEntry(
       QStringLiteral("browser_screenshot"),
       QStringLiteral(
@@ -2242,8 +2254,10 @@ void appendFillFormTool(QJsonArray &tools) {
           QJsonArray{QStringLiteral("fields")})));
 }
 
+// Register form control, upload, media playback, and isolated clipboard tools.
 void appendFormControlTools(QJsonArray &tools) {
   appendFillFormTool(tools);
+  // Single and multi-select option picking by value, label, or index.
   tools.append(toolEntry(
       QStringLiteral("browser_select"),
       QStringLiteral("Select option(s) in <select> [ref] by value, label, "
@@ -2268,6 +2282,7 @@ void appendFormControlTools(QJsonArray &tools) {
                    {QStringLiteral("description"),
                     QStringLiteral("Values/labels for multi-select.")}}}},
           QJsonArray{QStringLiteral("ref")})));
+  // Local file upload routed directly to an input ref or caught chooser.
   tools.append(toolEntry(
       QStringLiteral("browser_upload"),
       QStringLiteral(
@@ -2287,6 +2302,7 @@ void appendFormControlTools(QJsonArray &tools) {
                            {QStringLiteral("description"),
                             QStringLiteral("Absolute file paths.")}}}},
           QJsonArray{QStringLiteral("paths")})));
+  // Direct value/checked assignment for non-text controls (sliders, dates).
   tools.append(toolEntry(
       QStringLiteral("browser_set_value"),
       QStringLiteral(
@@ -2301,6 +2317,7 @@ void appendFormControlTools(QJsonArray &tools) {
                        typedProperty(QStringLiteral("boolean"),
                                      QStringLiteral("Checkbox/radio state."))}},
           QJsonArray{QStringLiteral("ref")})));
+  // Audio/video element playback and volume/seek controls.
   tools.append(toolEntry(
       QStringLiteral("browser_media"),
       QStringLiteral(
@@ -2319,6 +2336,7 @@ void appendFormControlTools(QJsonArray &tools) {
                stringProperty(
                    QStringLiteral("Seconds (seek), 0..1 (volume), or rate."))}},
           QJsonArray{QStringLiteral("ref"), QStringLiteral("action")})));
+  // Per-agent isolated clipboard that never reads or mutates the OS clipboard.
   tools.append(toolEntry(
       QStringLiteral("browser_clipboard"),
       QStringLiteral(
@@ -2351,7 +2369,9 @@ void appendFormControlTools(QJsonArray &tools) {
           QJsonArray{QStringLiteral("action")})));
 }
 
+// Register tab lifecycle, console/network diagnostics, and tab-group tools.
 void appendTabTools(QJsonArray &tools) {
+  // Read-only tab listing and buffered console/network diagnostics.
   tools.append(toolEntry(
       QStringLiteral("browser_tabs"),
       QStringLiteral("List tabs with tab_id, index, profile, title, and URL."),
@@ -2392,6 +2412,7 @@ void appendTabTools(QJsonArray &tools) {
                typedProperty(QStringLiteral("boolean"),
                              QStringLiteral("Clear buffer after reading."))}},
           {})));
+  // Session tab targeting, background tab creation, closing, and release.
   tools.append(toolEntry(
       QStringLiteral("browser_select_tab"),
       QStringLiteral(
@@ -2437,6 +2458,7 @@ void appendTabTools(QJsonArray &tools) {
               {QStringLiteral("tab_id"),
                tabIdProperty(QStringLiteral("Chrome tab id to close."))}},
           {})));
+  // Hand borrowed tabs back and close session-opened tabs when work finishes.
   tools.append(toolEntry(
       QStringLiteral("browser_release"),
       QStringLiteral(
@@ -2452,6 +2474,7 @@ void appendTabTools(QJsonArray &tools) {
                            QStringLiteral("boolean"),
                            QStringLiteral("Keep opened tabs open for user."))}},
           {})));
+  // Tab-group organization helpers for user-visible tab grouping.
   tools.append(toolEntry(
       QStringLiteral("browser_group_tabs"),
       QStringLiteral("Group tabs into a named/colored Chrome tab group."),
