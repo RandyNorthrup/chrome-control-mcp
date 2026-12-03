@@ -208,8 +208,9 @@ private:
                             const QJsonObject &frame, Incoming &incoming);
   // An action's reply that carries the snapshot it was asked to end with: the
   // action's JSON, then the snapshot, whose refs are installed for the tab.
-  qint64 fillActionSnapshotResult(quint64 sent_epoch, const QJsonObject &frame,
-                                  Incoming &incoming);
+  qint64 fillActionSnapshotResult(quint64 sent_epoch,
+                                  const QJsonObject &sent_args,
+                                  const QJsonObject &frame, Incoming &incoming);
   // Install @p capture as @p tab's refs, carrying the refs its nodes already
   // had. @p known receives the refs carried, @p had_baseline whether the tab
   // had a snapshot of this same document to compare with.
@@ -225,7 +226,7 @@ private:
   // A view or zoom goes to the client as an image; a presentation is written
   // to a file and only its path goes back.
   static void fillScreenshotResult(const QJsonObject &payload,
-                                   const QJsonObject &sent_args,
+                                   const QJsonObject &sent_args, qint64 tab_id,
                                    Incoming &incoming);
   static void saveScreenshot(const QByteArray &png, const QJsonObject &payload,
                              Incoming &incoming);

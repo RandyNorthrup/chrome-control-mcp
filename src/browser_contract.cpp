@@ -243,8 +243,17 @@ bool nodeIsRenderable(const QJsonObject &node, bool interactable,
 // so browser_get_value / get_attribute / box cannot target it even though the
 // model may need to read it.
 bool nodeIsRefWorthy(const QJsonObject &node, bool interactable) {
-  if (interactable || node.contains(QStringLiteral("value")) ||
-      roleIsContainer(node.value(QStringLiteral("role")).toString())) {
+  const QString role = node.value(QStringLiteral("role")).toString();
+  if (interactable || node.contains(QStringLiteral("value"))) {
+    return true;
+  }
+  if (roleIsContainer(role)) {
+    // Unnamed lists and trees are structural noise on almost every page and
+    // otherwise flood filter:"interactive" with non-actionable container refs.
+    if ((role == QLatin1String("list") || role == QLatin1String("tree")) &&
+        node.value(QStringLiteral("name")).toString().trimmed().isEmpty()) {
+      return false;
+    }
     return true;
   }
   return node.contains(QStringLiteral("valuemin")) &&
@@ -346,7 +355,8 @@ QHash<QString, CmdSpec> interactionCommandSpecs() {
       {QStringLiteral("browser_navigate"),
        {QStringLiteral("navigate"),
         QStringLiteral("none"),
-        {{QStringLiteral("url"), QStringLiteral("string"), true}}}},
+        {{QStringLiteral("url"), QStringLiteral("string"), true},
+         {QStringLiteral("wait_until"), QStringLiteral("string"), false}}}},
       {QStringLiteral("browser_snapshot"),
        {QStringLiteral("snapshot"),
         QStringLiteral("optional"),
@@ -390,6 +400,7 @@ QHash<QString, CmdSpec> interactionCommandSpecs() {
        {QStringLiteral("type"),
         QStringLiteral("required"),
         {{QStringLiteral("text"), QStringLiteral("string"), true},
+         {QStringLiteral("clear"), QStringLiteral("bool"), false},
          {QStringLiteral("submit"), QStringLiteral("bool"), false}}}},
       {QStringLiteral("browser_press_key"),
        {QStringLiteral("pressKey"),
@@ -482,6 +493,8 @@ QHash<QString, CmdSpec> pageAndTabCommandSpecs() {
          {QStringLiteral("include_control_overlay"), QStringLiteral("bool"),
           false},
          {QStringLiteral("purpose"), QStringLiteral("string"), false},
+         {QStringLiteral("format"), QStringLiteral("string"), false},
+         {QStringLiteral("quality"), QStringLiteral("int"), false},
          {QStringLiteral("x"), QStringLiteral("int"), false},
          {QStringLiteral("y"), QStringLiteral("int"), false},
          {QStringLiteral("width"), QStringLiteral("int"), false},
@@ -509,7 +522,8 @@ QHash<QString, CmdSpec> pageAndTabCommandSpecs() {
       {QStringLiteral("browser_new_tab"),
        {QStringLiteral("newTab"),
         QStringLiteral("none"),
-        {{QStringLiteral("url"), QStringLiteral("string"), false}}}},
+        {{QStringLiteral("url"), QStringLiteral("string"), false},
+         {QStringLiteral("wait_until"), QStringLiteral("string"), false}}}},
       {QStringLiteral("browser_close_tab"),
        {QStringLiteral("closeTab"),
         QStringLiteral("none"),
@@ -607,7 +621,9 @@ QHash<QString, CmdSpec> infraCommandSpecs() {
       // Its fields, each a ref and a value, are checked and resolved by
       // applyFillFormFields: the spec carries no scalar arguments.
       {QStringLiteral("browser_fill_form"),
-       {QStringLiteral("fillForm"), QStringLiteral("none"), {}}},
+       {QStringLiteral("fillForm"),
+        QStringLiteral("none"),
+        {{QStringLiteral("submit"), QStringLiteral("bool"), false}}}},
       {QStringLiteral("browser_permission"),
        {QStringLiteral("permission"),
         QStringLiteral("none"),
@@ -752,14 +768,21 @@ bool takesActionSnapshot(const QString &cmd) {
       QStringLiteral("setValue"), QStringLiteral("hover"),
       QStringLiteral("drag"),     QStringLiteral("upload"),
       QStringLiteral("scroll"),   QStringLiteral("navigate"),
-      QStringLiteral("back"),     QStringLiteral("forward"),
-      QStringLiteral("reload"),   QStringLiteral("fillForm")};
+      QStringLiteral("newTab"),   QStringLiteral("back"),
+      QStringLiteral("forward"),  QStringLiteral("reload"),
+      QStringLiteral("fillForm")};
   return kCommands.contains(cmd);
 }
 
 const ArgSpec &actionSnapshotArgSpec() {
   static const ArgSpec kSpec{QStringLiteral("snapshot"), QStringLiteral("bool"),
                              false};
+  return kSpec;
+}
+
+const ArgSpec &actionSnapshotFilterArgSpec() {
+  static const ArgSpec kSpec{QStringLiteral("snapshot_filter"),
+                             QStringLiteral("string"), false};
   return kSpec;
 }
 
@@ -976,6 +999,24 @@ QString argSemanticError(const QString &key, const QJsonValue &value) {
                    purpose == QLatin1String("presentation")
                ? QString()
                : QStringLiteral("purpose must be \"view\" or \"presentation\"");
+  }
+  if (key == QLatin1String("wait_until")) {
+    const QString mode = value.toString();
+    return mode == QLatin1String("load") ||
+                   mode == QLatin1String("domcontentloaded") ||
+                   mode == QLatin1String("commit")
+               ? QString()
+               : QStringLiteral("wait_until must be \"load\", "
+                                "\"domcontentloaded\", or \"commit\"");
+  }
+  if (key == QLatin1String("snapshot_filter")) {
+    const QString filter = value.toString();
+    return filter == QLatin1String("all") ||
+                   filter == QLatin1String("interactive") ||
+                   filter == QLatin1String("viewport")
+               ? QString()
+               : QStringLiteral("snapshot_filter must be \"all\", "
+                                "\"interactive\", or \"viewport\"");
   }
   return QString();
 }
@@ -1339,6 +1380,24 @@ QString applyScreenshotExtra(const QJsonObject &arguments) {
           .arg(static_cast<int>(kMaxScreenshotCoordinate));
     }
   }
+  const QString fmt = arguments.value(QStringLiteral("format")).toString();
+  if (arguments.contains(QStringLiteral("format"))) {
+    if (fmt != QLatin1String("png") && fmt != QLatin1String("jpeg") &&
+        fmt != QLatin1String("webp")) {
+      return QStringLiteral("format must be \"png\", \"jpeg\", or \"webp\"");
+    }
+    if (fmt != QLatin1String("png") &&
+        arguments.value(QStringLiteral("purpose")).toString() ==
+            QLatin1String("presentation")) {
+      return QStringLiteral("purpose \"presentation\" saves lossless PNG only");
+    }
+  }
+  if (arguments.contains(QStringLiteral("quality"))) {
+    const int quality = arguments.value(QStringLiteral("quality")).toInt(-1);
+    if (quality < 1 || quality > 100) {
+      return QStringLiteral("quality must be between 1 and 100");
+    }
+  }
   return QString();
 }
 
@@ -1517,6 +1576,41 @@ QString applyFillFormFields(const QJsonObject &arguments,
                                 {QStringLiteral("value"), text}});
   }
   command.insert(QStringLiteral("fields"), resolved);
+  if (arguments.contains(QStringLiteral("submit_ref"))) {
+    if (arguments.value(QStringLiteral("submit")).toBool()) {
+      return QStringLiteral(
+          "browser_fill_form takes either submit or submit_ref, not both");
+    }
+    const QJsonValue submit_value =
+        arguments.value(QStringLiteral("submit_ref"));
+    if (!submit_value.isString() || submit_value.toString().isEmpty()) {
+      return QStringLiteral("submit_ref must be an element ref");
+    }
+    const QString submit_ref = submit_value.toString();
+    if (!ref_index.contains(submit_ref)) {
+      return QStringLiteral(
+                 "Unknown element ref '%1'; call browser_snapshot to refresh")
+          .arg(submit_ref);
+    }
+    const QJsonObject submit_entry = ref_index.value(submit_ref).toObject();
+    qint64 submit_tab = 0;
+    (void)tabIdFromJson(submit_entry.value(QStringLiteral("tabId")),
+                        &submit_tab);
+    if (submit_tab != first_tab) {
+      return QStringLiteral("submit_ref '%1' is on tab %2 but ref '%3' is on "
+                            "tab %4; a form is filled on one tab")
+          .arg(submit_ref)
+          .arg(submit_tab)
+          .arg(first_ref)
+          .arg(first_tab);
+    }
+    const QString unbound = bindRefTab(submit_ref, submit_entry, command);
+    if (!unbound.isEmpty()) {
+      return unbound;
+    }
+    command.insert(QStringLiteral("submit_backendNodeId"),
+                   submit_entry.value(QStringLiteral("backendNodeId")));
+  }
   return {};
 }
 
@@ -1634,9 +1728,11 @@ const QSet<QString> &allowedArgKeys(const QString &tool) {
       }
       if (takesActionSnapshot(spec.m_cmd)) {
         allowed.insert(actionSnapshotArgSpec().m_key);
+        allowed.insert(actionSnapshotFilterArgSpec().m_key);
       }
       if (name == QLatin1String("browser_fill_form")) {
         allowed.insert(QStringLiteral("fields"));
+        allowed.insert(QStringLiteral("submit_ref"));
       }
       if (name == QLatin1String("browser_drag")) {
         allowed.insert(QStringLiteral("to_ref"));
@@ -1723,11 +1819,7 @@ QJsonObject tabIdProperty(const QString &description) {
 // sets permissions in.
 QJsonObject profileProperty(const QString &what) {
   QJsonObject property = stringProperty(
-      QStringLiteral("The Chrome profile to %1, by the name browser_tabs and "
-                     "browser_extension_status show (a name such as work, or "
-                     "the profile's account email; case does not matter). "
-                     "Omit for the profile of the Chrome window the user last "
-                     "used.")
+      QStringLiteral("Chrome profile name/email to %1 (default: last used).")
           .arg(what));
   property.insert(QStringLiteral("minLength"), 1);
   property.insert(QStringLiteral("maxLength"),
@@ -1737,24 +1829,16 @@ QJsonObject profileProperty(const QString &what) {
 
 QJsonObject agentProperty() {
   QJsonObject property = stringProperty(QStringLiteral(
-      "A short name for the agent doing this work (e.g. \"research\"). Tabs "
-      "with the same name share one tab group with its own colour, so the "
-      "user can tell agents apart; tabs a page opens from them join the same "
-      "group. Omit to use the session's shared group."));
+      "Short agent name (e.g. \"research\"); same-name tabs share one tab "
+      "group."));
   property.insert(QStringLiteral("minLength"), 1);
   property.insert(QStringLiteral("maxLength"),
                   static_cast<int>(kMaxAgentNameChars));
   return property;
 }
 
-// What tab_id means on a tool that acts on one tab. The last sentence is the
-// reason it exists: the session's current tab is shared by every agent on this
-// server, so an agent that leans on it is one other agent's browser_new_tab
-// away from acting on the wrong page.
 QString tabIdDescription() {
-  return QStringLiteral(
-      "Your tab's id, from browser_new_tab or browser_tabs. Omit for this "
-      "session's current tab.");
+  return QStringLiteral("Tab id from browser_new_tab (default: current).");
 }
 
 // Add tab_id to every tab-scoped tool's schema, from the command specs rather
@@ -1801,7 +1885,12 @@ QJsonArray withActionSnapshotArguments(const QJsonArray &tools,
       properties.insert(
           actionSnapshotArgSpec().m_key,
           typedProperty(QStringLiteral("boolean"),
-                        QStringLiteral("Return a snapshot once settled.")));
+                        QStringLiteral("Return settled snapshot.")));
+      properties.insert(
+          actionSnapshotFilterArgSpec().m_key,
+          choiceProperty(QStringLiteral("Filter when snapshot:true."),
+                         {QStringLiteral("all"), QStringLiteral("interactive"),
+                          QStringLiteral("viewport")}));
       schema.insert(QStringLiteral("properties"), properties);
       tool.insert(QStringLiteral("inputSchema"), schema);
     }
@@ -1812,10 +1901,13 @@ QJsonArray withActionSnapshotArguments(const QJsonArray &tools,
 
 QJsonObject toolSchema(const QJsonObject &properties,
                        const QJsonArray &required) {
-  return QJsonObject{{QStringLiteral("type"), QStringLiteral("object")},
+  QJsonObject schema{{QStringLiteral("type"), QStringLiteral("object")},
                      {QStringLiteral("properties"), properties},
-                     {QStringLiteral("required"), required},
                      {QStringLiteral("additionalProperties"), false}};
+  if (!required.isEmpty()) {
+    schema.insert(QStringLiteral("required"), required);
+  }
+  return schema;
 }
 
 QJsonObject toolEntry(const QString &name, const QString &description,
@@ -1828,169 +1920,128 @@ QJsonObject toolEntry(const QString &name, const QString &description,
 // Register navigation, snapshot/search, history, reading, and screenshot tool
 // schemas for the MCP tools/list catalog.
 void appendNavTools(QJsonArray &tools) {
-  // Primary page navigation and structural capture (outline + targeted find).
   tools.append(toolEntry(
       QStringLiteral("browser_navigate"),
-      QStringLiteral("Navigate the active tab to an http(s) URL (a bare host "
-                     "is read as https; javascript:, data: and file: URLs are "
-                     "refused)."),
+      QStringLiteral("Navigate tab to an http(s) URL (bare host -> https)."),
       toolSchema(
-          QJsonObject{{QStringLiteral("url"), stringProperty(QStringLiteral(
-                                                  "Absolute URL to open."))}},
+          QJsonObject{
+              {QStringLiteral("url"),
+               stringProperty(QStringLiteral("URL to open."))},
+              {QStringLiteral("wait_until"),
+               choiceProperty(
+                   QStringLiteral("When to return (default \"load\")."),
+                   {QStringLiteral("load"), QStringLiteral("domcontentloaded"),
+                    QStringLiteral("commit")})}},
           QJsonArray{QStringLiteral("url")})));
-  // Snapshot outlines with optional subtree, depth, filter, and char-budget
-  // caps.
   tools.append(toolEntry(
       QStringLiteral("browser_snapshot"),
       QStringLiteral(
-          "Capture the page as an outline of its elements, each with a [ref] "
-          "that browser_click, browser_type and the other element tools take. "
-          "To locate one element, browser_find is far smaller. Options narrow "
-          "it: ref (one element's subtree), depth, filter (\"interactive\": "
-          "elements with refs and headings; \"viewport\": what is on screen) "
-          "and max_chars (a cap that collapses off-screen regions to one line "
-          "each instead of cutting the end)."),
+          "Capture page element outline with [ref]s for element tools. Prefer "
+          "browser_find to locate a single element."),
       toolSchema(
           QJsonObject{
               {QStringLiteral("ref"),
-               stringProperty(QStringLiteral(
-                   "Show only this element's subtree: a ref from an earlier "
-                   "snapshot or find, such as a dialog, form or region."))},
+               stringProperty(QStringLiteral("Subtree root ref."))},
               {QStringLiteral("depth"),
-               boundedInteger(QStringLiteral("Levels below the root to show."),
-                              0, kMaxOutlineDepth)},
+               boundedInteger(QStringLiteral("Max depth below root."), 0,
+                              kMaxOutlineDepth)},
               {QStringLiteral("filter"),
                choiceProperty(
-                   QStringLiteral(
-                       "\"all\" (the default), \"interactive\" (elements with "
-                       "refs, plus headings) or \"viewport\" (only what is on "
-                       "screen)."),
+                   QStringLiteral("all (default), interactive, or viewport."),
                    {QStringLiteral("all"), QStringLiteral("interactive"),
                     QStringLiteral("viewport")})},
               {QStringLiteral("max_chars"),
                boundedInteger(
-                   QStringLiteral(
-                       "Cap the outline at this many characters: the largest "
-                       "off-screen regions collapse to one line each, with "
-                       "the ref to read them by."),
+                   QStringLiteral("Char cap; collapses off-screen regions."),
                    kMinOutlineChars, kMaxOutlineChars)},
               {QStringLiteral("if_changed"),
                typedProperty(
                    QStringLiteral("boolean"),
-                   QStringLiteral("Say so in one line if nothing changed since "
-                                  "this tab's last snapshot; otherwise mark "
-                                  "new refs with *."))}},
+                   QStringLiteral("Short unchanged reply if identical; else "
+                                  "mark new refs with *."))}},
           {})));
-  // Targeted element search (substring, natural query, regex, or ARIA role).
   tools.append(toolEntry(
       QStringLiteral("browser_find"),
       QStringLiteral(
-          "Find elements on the page by visible text or name and get their "
-          "refs: the snapshot's lines for just the matches, best first, each "
-          "with the dialog or landmark it sits in -- far smaller than a whole "
-          "browser_snapshot. Give text (the words to look for), query (the "
-          "same as a phrase, where a role word such as button, link, field, "
-          "checkbox, tab, menu or heading filters by role) or regex. The refs "
-          "work with every element tool right away."),
+          "Find elements by visible text, natural query (role words filter "
+          "role), or regex; returns matching snapshot lines with usable refs."),
       toolSchema(
           QJsonObject{
               {QStringLiteral("text"),
-               stringProperty(QStringLiteral(
-                   "Words in the element's name or value, any case."))},
+               stringProperty(QStringLiteral("Case-insensitive text match."))},
               {QStringLiteral("query"),
                stringProperty(QStringLiteral(
-                   "The same as a phrase, e.g. \"Send message button\": role "
-                   "words become a role filter."))},
+                   "Natural phrase, e.g. \"Send message button\"."))},
               {QStringLiteral("regex"),
-               stringProperty(
-                   QStringLiteral("A pattern the name must match, any case."))},
+               stringProperty(QStringLiteral("Case-insensitive regex."))},
               {QStringLiteral("role"),
-               stringProperty(QStringLiteral(
-                   "Only elements of this role, e.g. button, link, field."))},
+               stringProperty(QStringLiteral("ARIA role filter."))},
               {QStringLiteral("max_results"),
-               boundedInteger(
-                   QStringLiteral("Most matches to show (default 10)."), 1,
-                   kMaxFindResults)}},
+               boundedInteger(QStringLiteral("Max matches (default 10)."), 1,
+                              kMaxFindResults)}},
           {})));
-  // Session history traversal (back, forward, reload).
-  tools.append(toolEntry(
-      QStringLiteral("browser_back"),
-      QStringLiteral(
-          "Go back one entry in the active tab's history. Chrome does not "
-          "create a history entry for a navigation the user never interacted "
-          "with, so a browser_navigate that nobody clicked on may leave "
-          "nothing to go back to -- that refusal is Chrome's, not this "
-          "tool's."),
-      toolSchema({}, {})));
-  tools.append(toolEntry(
-      QStringLiteral("browser_forward"),
-      QStringLiteral(
-          "Go forward one entry in the active tab's history. There is nothing "
-          "forward of the newest entry, and following a fresh navigation "
-          "there usually is none."),
-      toolSchema({}, {})));
-  tools.append(toolEntry(QStringLiteral("browser_reload"),
-                         QStringLiteral("Reload the active tab."),
+  tools.append(toolEntry(QStringLiteral("browser_back"),
+                         QStringLiteral("Go back one entry in tab history."),
                          toolSchema({}, {})));
-  // Page content extraction (text/HTML slices) and viewport/zoom screenshots.
+  tools.append(toolEntry(QStringLiteral("browser_forward"),
+                         QStringLiteral("Go forward one entry in tab history."),
+                         toolSchema({}, {})));
+  tools.append(toolEntry(QStringLiteral("browser_reload"),
+                         QStringLiteral("Reload tab."), toolSchema({}, {})));
   tools.append(toolEntry(
       QStringLiteral("browser_read"),
       QStringLiteral(
-          "Read the page's text (default) or html, 30,000 characters at a "
-          "time: a longer page's reply gives next_offset, which offset takes "
-          "to continue. ref or selector reads one element; mode \"main\" "
-          "reads the page's main content."),
+          "Read page text (default) or html in 30k-char pages (continue via "
+          "offset=next_offset)."),
       toolSchema(
-          QJsonObject{
-              {QStringLiteral("format"),
-               choiceProperty(
-                   QStringLiteral("\"text\" or \"html\"."),
-                   {QStringLiteral("text"), QStringLiteral("html")})},
-              {QStringLiteral("max_chars"),
-               boundedInteger(
-                   QStringLiteral("Characters to return (default 30000)."), 1,
-                   static_cast<int>(kMaxReadChars))},
-              {QStringLiteral("offset"),
-               boundedInteger(
-                   QStringLiteral("Where to start: a reply's next_offset."), 0,
-                   std::numeric_limits<int>::max())},
-              {QStringLiteral("ref"),
-               stringProperty(QStringLiteral("Read only this element."))},
-              {QStringLiteral("selector"),
-               stringProperty(QStringLiteral(
-                   "Read only the first element this CSS selector matches."))},
-              {QStringLiteral("mode"),
-               choiceProperty(
-                   QStringLiteral("\"main\": the page's main content."),
-                   {QStringLiteral("main")})}},
+          QJsonObject{{QStringLiteral("format"),
+                       choiceProperty(
+                           QStringLiteral("\"text\" or \"html\"."),
+                           {QStringLiteral("text"), QStringLiteral("html")})},
+                      {QStringLiteral("max_chars"),
+                       boundedInteger(
+                           QStringLiteral("Chars to return (default 30000)."),
+                           1, static_cast<int>(kMaxReadChars))},
+                      {QStringLiteral("offset"),
+                       boundedInteger(QStringLiteral("Start char offset."), 0,
+                                      std::numeric_limits<int>::max())},
+                      {QStringLiteral("ref"), stringProperty(QStringLiteral(
+                                                  "Read only this element."))},
+                      {QStringLiteral("selector"),
+                       stringProperty(
+                           QStringLiteral("Read first CSS selector match."))},
+                      {QStringLiteral("mode"),
+                       choiceProperty(QStringLiteral("Main page content only."),
+                                      {QStringLiteral("main")})}},
           {})));
-  // Viewport, full-page, element-zoom, or presentation-file PNG capture.
   tools.append(toolEntry(
       QStringLiteral("browser_screenshot"),
       QStringLiteral(
-          "PNG of the tab's viewport at one pixel per CSS pixel, long edge "
-          "at most 1568 (one to two thousand image tokens). Zoom for detail: "
-          "ref, or x/y/width/height in screenshot pixels. purpose "
-          "\"presentation\" saves full resolution to a file and returns its "
-          "path. Control overlay hidden unless included."),
+          "Screenshot tab at 1px/CSS px (max 1568px). Zoom with ref or "
+          "x/y/width/height; purpose \"presentation\" saves full-res PNG to "
+          "file."),
       toolSchema(
           QJsonObject{
               {QStringLiteral("full_page"),
-               typedProperty(
-                   QStringLiteral("boolean"),
-                   QStringLiteral("Capture the full scroll height."))},
+               typedProperty(QStringLiteral("boolean"),
+                             QStringLiteral("Full scroll height."))},
               {QStringLiteral("include_control_overlay"),
-               typedProperty(
-                   QStringLiteral("boolean"),
-                   QStringLiteral("Include the visible control frame, badge, "
-                                  "and agent cursor for documentation."))},
+               typedProperty(QStringLiteral("boolean"),
+                             QStringLiteral("Keep control frame/cursor."))},
               {QStringLiteral("ref"),
-               stringProperty(QStringLiteral("Element to zoom to."))},
+               stringProperty(QStringLiteral("Element ref to zoom to."))},
               {QStringLiteral("purpose"),
                choiceProperty(
-                   QStringLiteral("\"view\" (default) or "
-                                  "\"presentation\"."),
+                   QStringLiteral("\"view\" (default) or \"presentation\"."),
                    {QStringLiteral("view"), QStringLiteral("presentation")})},
+              {QStringLiteral("format"),
+               choiceProperty(QStringLiteral("Image format (default \"png\")."),
+                              {QStringLiteral("png"), QStringLiteral("jpeg"),
+                               QStringLiteral("webp")})},
+              {QStringLiteral("quality"),
+               boundedInteger(
+                   QStringLiteral("JPEG/WebP quality 1-100 (default 80)."), 1,
+                   100)},
               {QStringLiteral("x"), typedProperty(QStringLiteral("integer"),
                                                   QStringLiteral("Zoom x."))},
               {QStringLiteral("y"), typedProperty(QStringLiteral("integer"),
@@ -2007,40 +2058,35 @@ void appendNavTools(QJsonArray &tools) {
 void appendActionTools(QJsonArray &tools) {
   tools.append(toolEntry(
       QStringLiteral("browser_click"),
-      QStringLiteral(
-          "Click the element with [ref] from the latest snapshot (injected at "
-          "the "
-          "browser level, so the user's mouse is untouched). button is left "
-          "(default), right (context menu), or middle; click_count 2 "
-          "double-clicks "
-          "and 3 triple-clicks; modifiers like \"Control+Shift\" enable "
-          "multi/range "
-          "select."),
+      QStringLiteral("Click element [ref] at browser level (user mouse "
+                     "untouched)."),
       toolSchema(
           QJsonObject{
               {QStringLiteral("ref"),
                stringProperty(QStringLiteral("Element ref, e.g. \"e5\"."))},
               {QStringLiteral("button"),
-               stringProperty(
-                   QStringLiteral("left | right | middle (optional)."))},
+               choiceProperty(
+                   QStringLiteral("Mouse button (default \"left\")."),
+                   {QStringLiteral("left"), QStringLiteral("right"),
+                    QStringLiteral("middle")})},
               {QStringLiteral("click_count"),
-               typedProperty(QStringLiteral("integer"),
-                             QStringLiteral("1, 2, or 3 (optional)."))},
+               boundedInteger(QStringLiteral("Click count (default 1)."), 1,
+                              3)},
               {QStringLiteral("modifiers"),
-               stringProperty(QStringLiteral("e.g. \"Control\", \"Shift\" "
-                                             "(optional)."))}},
+               stringProperty(QStringLiteral("e.g. \"Control+Shift\"."))}},
           QJsonArray{QStringLiteral("ref")})));
   tools.append(toolEntry(
       QStringLiteral("browser_type"),
-      QStringLiteral("Type text into the element with [ref] from the latest "
-                     "snapshot. Set submit "
-                     "to press Enter afterward."),
+      QStringLiteral("Type text into element [ref]."),
       toolSchema(
           QJsonObject{
               {QStringLiteral("text"),
                stringProperty(QStringLiteral("Text to type."))},
-              {QStringLiteral("ref"), stringProperty(QStringLiteral(
-                                          "Target element ref, e.g. \"e5\"."))},
+              {QStringLiteral("ref"),
+               stringProperty(QStringLiteral("Element ref."))},
+              {QStringLiteral("clear"),
+               typedProperty(QStringLiteral("boolean"),
+                             QStringLiteral("Clear existing text first."))},
               {QStringLiteral("submit"),
                typedProperty(QStringLiteral("boolean"),
                              QStringLiteral("Press Enter after typing."))}},
@@ -2048,151 +2094,117 @@ void appendActionTools(QJsonArray &tools) {
   tools.append(toolEntry(
       QStringLiteral("browser_press_key"),
       QStringLiteral(
-          "Press a key or chord, e.g. \"Enter\", \"Escape\", \"Shift+Tab\". "
-          "A chord means what it means on the browser's platform: select all "
-          "is \"Meta+A\" on macOS and \"Control+A\" on Windows and Linux."),
-      toolSchema(
-          QJsonObject{{QStringLiteral("keys"), stringProperty(QStringLiteral(
-                                                   "Key or chord to press."))}},
-          QJsonArray{QStringLiteral("keys")})));
+          "Press a key or platform chord, e.g. \"Enter\", \"Escape\", "
+          "\"Shift+Tab\", \"Control+A\"/\"Meta+A\"."),
+      toolSchema(QJsonObject{{QStringLiteral("keys"),
+                              stringProperty(QStringLiteral("Key or chord."))}},
+                 QJsonArray{QStringLiteral("keys")})));
   tools.append(toolEntry(
       QStringLiteral("browser_scroll"),
       QStringLiteral(
-          "Scroll the page, or the element with [ref] if given (brought into "
-          "view first if needed). Replies once the scroll has come to rest, "
-          "with how far that scroll moved the content (scrolled), what the "
-          "wheel landed on (hit), and how far the scrollers under it could "
-          "still travel that way when it did (room). scrolled 0 with room 0 "
-          "is an edge already reached; scrolled 0 with room left means the "
-          "wheel never reached the scroller."),
+          "Scroll page or element [ref]; reports scrolled px, hit target, and "
+          "remaining room."),
       toolSchema(
-          QJsonObject{{QStringLiteral("ref"),
-                       stringProperty(QStringLiteral(
-                           "Element ref to scroll (optional)."))},
-                      {QStringLiteral("direction"),
-                       stringProperty(QStringLiteral("\"up\" or \"down\"."))},
-                      {QStringLiteral("amount"),
-                       typedProperty(QStringLiteral("integer"),
-                                     QStringLiteral("Pixels to scroll."))}},
+          QJsonObject{
+              {QStringLiteral("ref"),
+               stringProperty(QStringLiteral("Element ref to scroll."))},
+              {QStringLiteral("direction"),
+               choiceProperty(QStringLiteral("Scroll direction."),
+                              {QStringLiteral("up"), QStringLiteral("down")})},
+              {QStringLiteral("amount"),
+               typedProperty(QStringLiteral("integer"),
+                             QStringLiteral("Pixels to scroll."))}},
           {})));
-  tools.append(
-      toolEntry(QStringLiteral("browser_dialog"),
-                QStringLiteral("Set how the NEXT JavaScript dialog is answered "
-                               "and report the last one. "
-                               "Dialogs are auto-answered (alert/beforeunload "
-                               "accepted, confirm/prompt "
-                               "dismissed); call this with action \"accept\" "
-                               "just before the step that "
-                               "opens a confirm/prompt you want to accept."),
-                toolSchema(QJsonObject{{QStringLiteral("action"),
-                                        stringProperty(QStringLiteral(
-                                            "\"accept\" or \"dismiss\" "
-                                            "(default) for the next dialog."))},
-                                       {QStringLiteral("text"),
-                                        stringProperty(QStringLiteral(
-                                            "Text for an accepted prompt() "
-                                            "dialog (optional)."))}},
-                           {})));
+  tools.append(toolEntry(
+      QStringLiteral("browser_dialog"),
+      QStringLiteral(
+          "Pre-arm action for the NEXT JS dialog (alert auto-accepts; "
+          "confirm/prompt auto-dismiss unless armed \"accept\") and report "
+          "last dialog."),
+      toolSchema(
+          QJsonObject{
+              {QStringLiteral("action"),
+               choiceProperty(
+                   QStringLiteral("Action for next dialog."),
+                   {QStringLiteral("accept"), QStringLiteral("dismiss")})},
+              {QStringLiteral("text"),
+               stringProperty(QStringLiteral("Prompt text when accepting."))}},
+          {})));
 }
 
 void appendPointerTools(QJsonArray &tools) {
   tools.append(toolEntry(
       QStringLiteral("browser_click_at"),
-      QStringLiteral("Click at pixel coordinates read from the most recent "
-                     "browser_screenshot "
-                     "(x,y in that image's pixels). Use this only for targets "
-                     "with no [ref] "
-                     "(canvas, image maps); prefer browser_click by ref "
-                     "otherwise. Supports "
-                     "button, click_count, and modifiers like browser_click."),
+      QStringLiteral("Click screenshot pixel (x,y) for ref-less targets "
+                     "(canvas/image maps); prefer browser_click."),
       toolSchema(
           QJsonObject{
               {QStringLiteral("x"),
                typedProperty(QStringLiteral("number"),
-                             QStringLiteral("X in screenshot pixels."))},
+                             QStringLiteral("Screenshot x."))},
               {QStringLiteral("y"),
                typedProperty(QStringLiteral("number"),
-                             QStringLiteral("Y in screenshot pixels."))},
+                             QStringLiteral("Screenshot y."))},
               {QStringLiteral("button"),
-               stringProperty(
-                   QStringLiteral("left | right | middle (optional)."))},
+               choiceProperty(
+                   QStringLiteral("Mouse button (default \"left\")."),
+                   {QStringLiteral("left"), QStringLiteral("right"),
+                    QStringLiteral("middle")})},
               {QStringLiteral("click_count"),
-               typedProperty(QStringLiteral("integer"),
-                             QStringLiteral("1, 2, or 3 (optional)."))},
+               boundedInteger(QStringLiteral("Click count (default 1)."), 1,
+                              3)},
               {QStringLiteral("modifiers"),
-               stringProperty(
-                   QStringLiteral("e.g. \"Control+Shift\" (optional)."))}},
+               stringProperty(QStringLiteral("e.g. \"Control+Shift\"."))}},
           QJsonArray{QStringLiteral("x"), QStringLiteral("y")})));
   tools.append(toolEntry(
       QStringLiteral("browser_hover"),
       QStringLiteral(
-          "Move the pointer over the element with [ref] to reveal hover menus, "
-          "tooltips, or row actions; its changes say whether anything "
-          "appeared. duration_ms lets hover-intent UI settle. An element with "
-          "no accessibility role -- a link with no href, a div with only an "
-          "onmouseenter handler -- gets no ref; hover it by x/y instead, which "
-          "are pixels of the latest browser_screenshot, exactly as "
-          "browser_click_at takes them. Give a ref or x/y, never both."),
+          "Hover element [ref] or screenshot (x,y) (give one, not both) to "
+          "reveal menus/tooltips."),
       toolSchema(
           QJsonObject{
               {QStringLiteral("ref"),
-               stringProperty(
-                   QStringLiteral("Element ref to hover, e.g. \"e5\"."))},
+               stringProperty(QStringLiteral("Element ref."))},
               {QStringLiteral("x"),
                typedProperty(QStringLiteral("number"),
-                             QStringLiteral(
-                                 "Screenshot x, for an element with no ref."))},
+                             QStringLiteral("Screenshot x."))},
               {QStringLiteral("y"),
                typedProperty(QStringLiteral("number"),
-                             QStringLiteral(
-                                 "Screenshot y, for an element with no ref."))},
+                             QStringLiteral("Screenshot y."))},
               {QStringLiteral("duration_ms"),
                typedProperty(QStringLiteral("integer"),
-                             QStringLiteral("Dwell time in ms (optional)."))},
+                             QStringLiteral("Dwell time in ms."))},
               {QStringLiteral("modifiers"),
-               stringProperty(
-                   QStringLiteral("e.g. \"Control+Shift\" (optional)."))}},
-          QJsonArray{})));
+               stringProperty(QStringLiteral("e.g. \"Control+Shift\"."))}},
+          {})));
   tools.append(toolEntry(
       QStringLiteral("browser_drag"),
-      QStringLiteral(
-          "Drag from a source to a target with interpolated moves (sliders, "
-          "sortable/kanban lists, splitters, canvas, media scrubbers). Give "
-          "the "
-          "source as [ref] or from_x/from_y and the target as to_ref or "
-          "to_x/to_y. x/y are pixels of the most recent browser_screenshot, "
-          "as for browser_click_at. "
-          "hold_ms pauses after press for long-press pickup."),
+      QStringLiteral("Drag from [ref] or from_x/from_y to to_ref or to_x/to_y "
+                     "(screenshot pixels)."),
       toolSchema(
           QJsonObject{
               {QStringLiteral("ref"),
-               stringProperty(QStringLiteral(
-                   "Source element ref (optional if from_x/from_y)."))},
+               stringProperty(QStringLiteral("Source ref."))},
               {QStringLiteral("to_ref"),
-               stringProperty(QStringLiteral(
-                   "Target element ref (optional if to_x/to_y)."))},
+               stringProperty(QStringLiteral("Target ref."))},
               {QStringLiteral("from_x"),
                typedProperty(QStringLiteral("number"),
-                             QStringLiteral(
-                                 "Source X in screenshot pixels (optional)."))},
+                             QStringLiteral("Source x."))},
               {QStringLiteral("from_y"),
                typedProperty(QStringLiteral("number"),
-                             QStringLiteral(
-                                 "Source Y in screenshot pixels (optional)."))},
+                             QStringLiteral("Source y."))},
               {QStringLiteral("to_x"),
                typedProperty(QStringLiteral("number"),
-                             QStringLiteral(
-                                 "Target X in screenshot pixels (optional)."))},
+                             QStringLiteral("Target x."))},
               {QStringLiteral("to_y"),
                typedProperty(QStringLiteral("number"),
-                             QStringLiteral(
-                                 "Target Y in screenshot pixels (optional)."))},
+                             QStringLiteral("Target y."))},
               {QStringLiteral("steps"),
                typedProperty(QStringLiteral("integer"),
-                             QStringLiteral("Interpolated moves (optional)."))},
+                             QStringLiteral("Interpolated moves."))},
               {QStringLiteral("hold_ms"),
                typedProperty(QStringLiteral("integer"),
-                             QStringLiteral("Hold after press (optional)."))}},
+                             QStringLiteral("Hold after press (ms)."))}},
           {})));
 }
 
@@ -2201,377 +2213,270 @@ void appendFillFormTool(QJsonArray &tools) {
       {QStringLiteral("type"), QStringLiteral("object")},
       {QStringLiteral("properties"),
        QJsonObject{{QStringLiteral("ref"),
-                    stringProperty(QStringLiteral("The field's ref."))},
+                    stringProperty(QStringLiteral("Field ref."))},
                    {QStringLiteral("value"),
                     stringProperty(QStringLiteral(
-                        "Text; an option's text; \"true\" or \"false\" for a "
-                        "checkbox; \"true\" for a radio."))}}},
+                        "Text, option text, or \"true\"/\"false\"."))}}},
       {QStringLiteral("required"),
        QJsonArray{QStringLiteral("ref"), QStringLiteral("value")}},
       {QStringLiteral("additionalProperties"), false}};
   tools.append(toolEntry(
       QStringLiteral("browser_fill_form"),
-      QStringLiteral("Fill a form in one call: text fields, selects (by option "
-                     "text), checkboxes and radios, in order, stopping at the "
-                     "first that cannot take its value."),
-      toolSchema(QJsonObject{{QStringLiteral("fields"),
-                              QJsonObject{{QStringLiteral("type"),
-                                           QStringLiteral("array")},
-                                          {QStringLiteral("items"), field},
-                                          {QStringLiteral("minItems"), 1},
-                                          {QStringLiteral("maxItems"),
-                                           static_cast<int>(kMaxFormFields)}}}},
-                 QJsonArray{QStringLiteral("fields")})));
+      QStringLiteral(
+          "Fill text, select, checkbox, and radio fields in one call, "
+          "optionally submitting via Enter or submit_ref."),
+      toolSchema(
+          QJsonObject{
+              {QStringLiteral("fields"),
+               QJsonObject{{QStringLiteral("type"), QStringLiteral("array")},
+                           {QStringLiteral("items"), field},
+                           {QStringLiteral("minItems"), 1},
+                           {QStringLiteral("maxItems"),
+                            static_cast<int>(kMaxFormFields)}}},
+              {QStringLiteral("submit"),
+               typedProperty(QStringLiteral("boolean"),
+                             QStringLiteral("Press Enter after last field."))},
+              {QStringLiteral("submit_ref"),
+               stringProperty(QStringLiteral(
+                   "Submit button ref to click after filling."))}},
+          QJsonArray{QStringLiteral("fields")})));
 }
 
-// Register form controls, file upload, media playback, and agent-isolated
-// clipboard tool schemas for the MCP tools/list catalog.
 void appendFormControlTools(QJsonArray &tools) {
-  // Batch form filling and <select> dropdown selection.
   appendFillFormTool(tools);
   tools.append(toolEntry(
       QStringLiteral("browser_select"),
-      QStringLiteral("Select an option in a <select> dropdown with [ref] from "
-                     "the latest snapshot, "
-                     "by option value, visible label, or zero-based index "
-                     "(give exactly one). "
-                     "Fires the page's input and change events."),
+      QStringLiteral("Select option(s) in <select> [ref] by value, label, "
+                     "index, or values (give one)."),
       toolSchema(
           QJsonObject{
               {QStringLiteral("ref"),
-               stringProperty(
-                   QStringLiteral("The <select> element ref, e.g. \"e5\"."))},
+               stringProperty(QStringLiteral("<select> ref."))},
               {QStringLiteral("value"),
-               stringProperty(QStringLiteral(
-                   "Option value attribute to select (optional)."))},
+               stringProperty(QStringLiteral("Option value."))},
               {QStringLiteral("label"),
-               stringProperty(QStringLiteral(
-                   "Visible option text to select (optional)."))},
+               stringProperty(QStringLiteral("Option visible text."))},
               {QStringLiteral("index"),
-               typedProperty(
-                   QStringLiteral("integer"),
-                   QStringLiteral("Zero-based option index (optional)."))},
+               typedProperty(QStringLiteral("integer"),
+                             QStringLiteral("Zero-based option index."))},
               {QStringLiteral("values"),
-               QJsonObject{{QStringLiteral("type"), QStringLiteral("array")},
-                           {QStringLiteral("items"),
-                            QJsonObject{{QStringLiteral("type"),
-                                         QStringLiteral("string")}}},
-                           {QStringLiteral("description"),
-                            QStringLiteral("Option values or labels to select "
-                                           "in a multiple-select "
-                                           "(optional).")}}}},
+               QJsonObject{
+                   {QStringLiteral("type"), QStringLiteral("array")},
+                   {QStringLiteral("items"),
+                    QJsonObject{
+                        {QStringLiteral("type"), QStringLiteral("string")}}},
+                   {QStringLiteral("description"),
+                    QStringLiteral("Values/labels for multi-select.")}}}},
           QJsonArray{QStringLiteral("ref")})));
-  // Local file upload into file inputs, drop zones, or intercepted choosers.
   tools.append(toolEntry(
       QStringLiteral("browser_upload"),
       QStringLiteral(
-          "Give a file input local files as the user picking them would: the "
-          "page gets real File objects and its handlers run. A click on a file "
-          "input never opens a dialog -- the reply says a file chooser opened; "
-          "then call this with paths and no ref. Or pass ref: the input, or "
-          "the button or label that opens it (a hidden input shows in the "
-          "snapshot as filechooser (hidden)). Absolute paths; several need an "
-          "input marked multiple. Up to 2 GiB a file, or what "
-          "CHROME_CONTROL_MCP_UPLOAD_MAX_MB sets; no path reaches the page."),
+          "Attach local files to a file input [ref] or intercepted file "
+          "chooser (omit ref). Absolute paths; no path reaches the page."),
       toolSchema(
           QJsonObject{
               {QStringLiteral("ref"),
-               stringProperty(QStringLiteral(
-                   "Target file input ref, e.g. \"e5\" (optional; omit to fill "
-                   "the file chooser the page opened)."))},
+               stringProperty(
+                   QStringLiteral("File input/button ref (omit for open "
+                                  "chooser)."))},
               {QStringLiteral("paths"),
                QJsonObject{{QStringLiteral("type"), QStringLiteral("array")},
                            {QStringLiteral("items"),
                             QJsonObject{{QStringLiteral("type"),
                                          QStringLiteral("string")}}},
                            {QStringLiteral("description"),
-                            QStringLiteral(
-                                "Absolute paths of the files to attach.")}}}},
+                            QStringLiteral("Absolute file paths.")}}}},
           QJsonArray{QStringLiteral("paths")})));
-  // Direct value assignment for non-text controls and audio/video playback.
   tools.append(toolEntry(
       QStringLiteral("browser_set_value"),
       QStringLiteral(
-          "Set the value of a form control with [ref] from the latest snapshot "
-          "and fire "
-          "its input/change events. Works for range sliders, "
-          "date/time/color/number "
-          "inputs, and hidden or custom controls; pass checked (true/false) "
-          "for a "
-          "checkbox or radio. Use browser_type for normal text fields."),
+          "Set value/checked state on range, date, color, checkbox, radio, or "
+          "custom control [ref]. Use browser_type for text inputs."),
       toolSchema(
-          QJsonObject{
-              {QStringLiteral("ref"), stringProperty(QStringLiteral(
-                                          "Target control ref, e.g. \"e5\"."))},
-              {QStringLiteral("value"),
-               stringProperty(
-                   QStringLiteral("Value to set (e.g. \"7\", \"2026-07-29\", "
-                                  "\"#ff2d95\")."))},
-              {QStringLiteral("checked"),
-               typedProperty(
-                   QStringLiteral("boolean"),
-                   QStringLiteral("For a checkbox/radio: checked state."))}},
+          QJsonObject{{QStringLiteral("ref"),
+                       stringProperty(QStringLiteral("Control ref."))},
+                      {QStringLiteral("value"),
+                       stringProperty(QStringLiteral("Value string."))},
+                      {QStringLiteral("checked"),
+                       typedProperty(QStringLiteral("boolean"),
+                                     QStringLiteral("Checkbox/radio state."))}},
           QJsonArray{QStringLiteral("ref")})));
-  // HTMLMediaElement playback controls (play, pause, mute, seek, volume, rate).
   tools.append(toolEntry(
       QStringLiteral("browser_media"),
-      QStringLiteral("Control an <audio> or <video> element with [ref] from "
-                     "the latest snapshot. "
-                     "action is play, pause, mute, unmute, seek, volume, or "
-                     "rate; value is the "
-                     "seconds (seek), 0..1 (volume), or playback rate. Returns "
-                     "the media state."),
+      QStringLiteral(
+          "Control <audio>/<video> [ref] playback and return state."),
       toolSchema(
           QJsonObject{
               {QStringLiteral("ref"),
-               stringProperty(
-                   QStringLiteral("The media element ref, e.g. \"e5\"."))},
+               stringProperty(QStringLiteral("Media element ref."))},
               {QStringLiteral("action"),
-               stringProperty(QStringLiteral(
-                   "play | pause | mute | unmute | seek | volume | "
-                   "rate."))},
+               choiceProperty(QStringLiteral("Media command."),
+                              {QStringLiteral("play"), QStringLiteral("pause"),
+                               QStringLiteral("mute"), QStringLiteral("unmute"),
+                               QStringLiteral("seek"), QStringLiteral("volume"),
+                               QStringLiteral("rate")})},
               {QStringLiteral("value"),
-               stringProperty(QStringLiteral(
-                   "Numeric argument for seek/volume/rate (optional)."))}},
+               stringProperty(
+                   QStringLiteral("Seconds (seek), 0..1 (volume), or rate."))}},
           QJsonArray{QStringLiteral("ref"), QStringLiteral("action")})));
-  // Per-agent virtual clipboard (isolated from the OS clipboard and peers).
-  QJsonObject clipboardAction = stringProperty(QStringLiteral(
-      "write: put text, html and/or files on your clipboard (replacing what "
-      "was there). read: return it. clear: empty it. copy / cut: the "
-      "selection (or [ref]'s contents) in the tab. paste: into the focused "
-      "element (or [ref])."));
-  clipboardAction.insert(
-      QStringLiteral("enum"),
-      QJsonArray{QStringLiteral("write"), QStringLiteral("read"),
-                 QStringLiteral("clear"), QStringLiteral("copy"),
-                 QStringLiteral("cut"), QStringLiteral("paste")});
   tools.append(toolEntry(
       QStringLiteral("browser_clipboard"),
       QStringLiteral(
-          "Your own clipboard, separate from the user's and every other "
-          "agent's; nothing reaches the system clipboard. Copy, cut and paste "
-          "keys (browser_press_key, Control or Meta with C, X, V) and a page's "
-          "copy and paste buttons use it. Put text, HTML or an image on it to "
-          "paste into any editor -- the page gets a real paste, with "
-          "formatting and files -- instead of a shell clipboard command, "
-          "which everyone shares. Files: absolute paths, as for "
-          "browser_upload. Emptied when you release your last tab."),
+          "Agent-isolated clipboard (never touches OS clipboard): stage "
+          "text/HTML/files or copy/cut/paste in tab."),
       toolSchema(
           QJsonObject{
-              {QStringLiteral("action"), clipboardAction},
+              {QStringLiteral("action"),
+               choiceProperty(QStringLiteral("Clipboard operation."),
+                              {QStringLiteral("write"), QStringLiteral("read"),
+                               QStringLiteral("clear"), QStringLiteral("copy"),
+                               QStringLiteral("cut"),
+                               QStringLiteral("paste")})},
               {QStringLiteral("text"),
-               stringProperty(QStringLiteral(
-                   "write: plain text (optional; text and html together "
-                   "at most 512 KiB)."))},
+               stringProperty(QStringLiteral("write: plain text."))},
               {QStringLiteral("html"),
-               stringProperty(QStringLiteral(
-                   "write: the same content as HTML, for editors that keep "
-                   "formatting (optional)."))},
+               stringProperty(QStringLiteral("write: HTML."))},
               {QStringLiteral("paths"),
                QJsonObject{{QStringLiteral("type"), QStringLiteral("array")},
                            {QStringLiteral("items"),
                             QJsonObject{{QStringLiteral("type"),
                                          QStringLiteral("string")}}},
                            {QStringLiteral("description"),
-                            QStringLiteral("write: absolute paths of files "
-                                           "(images, documents) to put on "
-                                           "the clipboard (optional).")}}},
+                            QStringLiteral("write: absolute file paths.")}}},
               {QStringLiteral("ref"),
-               stringProperty(QStringLiteral(
-                   "copy / cut: the element whose contents to take; paste: "
-                   "the element to paste into (optional)."))},
+               stringProperty(QStringLiteral("copy/cut/paste element ref."))},
               {QStringLiteral("plain"),
                typedProperty(QStringLiteral("boolean"),
-                             QStringLiteral("paste: text only, without "
-                                            "formatting or files "
-                                            "(optional)."))}},
+                             QStringLiteral("paste: plain text only."))}},
           QJsonArray{QStringLiteral("action")})));
 }
 
-// Register tab listing, diagnostics (console/network), tab lifecycle, and
-// tab-group tool schemas for the MCP tools/list catalog.
 void appendTabTools(QJsonArray &tools) {
-  // Read-only tab listing and per-session console/network event logs.
   tools.append(toolEntry(
       QStringLiteral("browser_tabs"),
-      QStringLiteral("List the tabs in the session's window with index, title, "
-                     "and URL."),
+      QStringLiteral("List tabs with tab_id, index, profile, title, and URL."),
       toolSchema({}, {})));
-  // Buffered page console messages, uncaught errors, and browser diagnostics.
   tools.append(toolEntry(
       QStringLiteral("browser_console"),
       QStringLiteral(
-          "What the page has said since this session attached: console "
-          "messages, uncaught exceptions and unhandled rejections, and what "
-          "the browser itself reported about the page (a blocked load, a CSP "
-          "violation, a subresource that failed). Read this when an action "
-          "appeared to do nothing -- a click that changed nothing usually "
-          "threw. Newest last; total and omitted say what this reply left "
-          "out, and dropped how many the buffer discarded, so an empty list "
-          "means silence rather than lost history."),
+          "Read buffered page console logs, exceptions, and browser errors."),
       toolSchema(
           QJsonObject{
               {QStringLiteral("level"),
-               stringProperty(QStringLiteral(
-                   "Only this level: error, warning, info, log, or debug "
-                   "(optional; default all)."))},
+               choiceProperty(QStringLiteral("Filter level (default all)."),
+                              {QStringLiteral("error"),
+                               QStringLiteral("warning"),
+                               QStringLiteral("info"), QStringLiteral("log"),
+                               QStringLiteral("debug")})},
               {QStringLiteral("limit"),
-               typedProperty(
-                   QStringLiteral("integer"),
-                   QStringLiteral("How many of the most recent to return "
-                                  "(default 50)."))},
+               typedProperty(QStringLiteral("integer"),
+                             QStringLiteral("Max entries (default 50)."))},
               {QStringLiteral("clear"),
                typedProperty(QStringLiteral("boolean"),
-                             QStringLiteral("Discard the buffer after replying "
-                                            "(default false)."))}},
+                             QStringLiteral("Clear buffer after reading."))}},
           {})));
-  // Recent network requests, statuses, timings, and in-flight count.
   tools.append(toolEntry(
       QStringLiteral("browser_network"),
       QStringLiteral(
-          "The requests this page made since the session attached: method, "
-          "URL, resource type, status, MIME type, and the milliseconds until "
-          "the response arrived; a request that never got one carries the "
-          "browser's error text "
-          "instead of a status. Use it to confirm a form actually posted, or "
-          "to find the call behind a page that looks broken. in_flight "
-          "counts requests still waiting, so an empty list is not mistaken "
-          "for a page that asked for nothing."),
+          "Read buffered page requests (status, timing, errors) and in_flight "
+          "count."),
       toolSchema(
           QJsonObject{
               {QStringLiteral("failed_only"),
                typedProperty(QStringLiteral("boolean"),
-                             QStringLiteral("Only failures and status >= 400 "
-                                            "(default false)."))},
+                             QStringLiteral("Only failures / status >= 400."))},
               {QStringLiteral("limit"),
-               typedProperty(
-                   QStringLiteral("integer"),
-                   QStringLiteral("How many of the most recent to return "
-                                  "(default 50)."))},
+               typedProperty(QStringLiteral("integer"),
+                             QStringLiteral("Max entries (default 50)."))},
               {QStringLiteral("clear"),
                typedProperty(QStringLiteral("boolean"),
-                             QStringLiteral("Discard the buffer after replying "
-                                            "(default false)."))}},
+                             QStringLiteral("Clear buffer after reading."))}},
           {})));
-  // Tab targeting, background tab creation, closing, and session release.
   tools.append(toolEntry(
       QStringLiteral("browser_select_tab"),
       QStringLiteral(
-          "Make a tab the session's tab, named by tab_id or by index -- give "
-          "exactly one. The tab is NOT brought to the front and its window is "
-          "never raised: the browser goes on showing whichever tab its user "
-          "chose, and this session drives its own in the background. An index "
-          "is only meaningful against a listing, so call browser_tabs first; "
-          "the call is refused if the tabs moved since that listing so the "
-          "index cannot land on a tab you did not choose."),
+          "Bind session to an existing tab by tab_id or browser_tabs index "
+          "(give one; stays in background)."),
       toolSchema(
           QJsonObject{
               {QStringLiteral("index"),
                typedProperty(QStringLiteral("integer"),
-                             QStringLiteral("Zero-based tab index from the "
-                                            "last browser_tabs listing "
-                                            "(give this or tab_id)."))},
+                             QStringLiteral("Zero-based browser_tabs index."))},
               {QStringLiteral("tab_id"),
-               tabIdProperty(QStringLiteral(
-                   "Chrome tab id to make the session's tab (from "
-                   "browser_new_tab or browser_tabs; give this or index)."))},
+               tabIdProperty(QStringLiteral("Chrome tab id."))},
               {QStringLiteral("agent"), agentProperty()}},
           {})));
-  // Background tab creation scoped to an optional agent or Chrome profile.
   tools.append(toolEntry(
       QStringLiteral("browser_new_tab"),
       QStringLiteral(
-          "Open a new tab in the session's window, optionally navigating to a "
-          "URL. It opens in the BACKGROUND -- the browser goes on showing "
-          "whichever tab its user chose -- and becomes the session's tab, "
-          "marked in the tab strip while this session drives it. The reply "
-          "carries its tab_id: pass that to every later call, so another "
-          "agent sharing this server cannot retarget you."),
+          "Open a new background tab and return its tab_id (pass tab_id on "
+          "subsequent calls)."),
       toolSchema(
-          QJsonObject{{QStringLiteral("url"), stringProperty(QStringLiteral(
-                                                  "URL to open (optional)."))},
-                      {QStringLiteral("agent"), agentProperty()},
-                      {QStringLiteral("profile"),
-                       profileProperty(QStringLiteral("open the tab in"))}},
+          QJsonObject{
+              {QStringLiteral("url"),
+               stringProperty(QStringLiteral("URL to open."))},
+              {QStringLiteral("wait_until"),
+               choiceProperty(
+                   QStringLiteral("When to return (default \"load\")."),
+                   {QStringLiteral("load"), QStringLiteral("domcontentloaded"),
+                    QStringLiteral("commit")})},
+              {QStringLiteral("agent"), agentProperty()},
+              {QStringLiteral("profile"),
+               profileProperty(QStringLiteral("open the tab in"))}},
           {})));
-  // Tab closure by tab_id or listing-verified index.
   tools.append(toolEntry(
       QStringLiteral("browser_close_tab"),
       QStringLiteral(
-          "Close the tab named by tab_id or index, or the session's tab if "
-          "neither is given. When you pass an index, call browser_tabs first: "
-          "closing is not undoable, so the index is checked against that "
-          "listing and refused if the tabs moved."),
+          "Close tab by tab_id or browser_tabs index (or current tab if "
+          "omitted)."),
       toolSchema(
           QJsonObject{
               {QStringLiteral("index"),
-               typedProperty(
-                   QStringLiteral("integer"),
-                   QStringLiteral("Zero-based tab index from the last "
-                                  "browser_tabs listing (optional; give this "
-                                  "or tab_id, not both)."))},
+               typedProperty(QStringLiteral("integer"),
+                             QStringLiteral("Zero-based browser_tabs index."))},
               {QStringLiteral("tab_id"),
-               tabIdProperty(QStringLiteral(
-                   "Chrome tab id to close (from browser_new_tab or "
-                   "browser_tabs; optional; give this or index, not "
-                   "both)."))}},
+               tabIdProperty(QStringLiteral("Chrome tab id to close."))}},
           {})));
-  // End-of-task cleanup: close agent-opened tabs and hand back borrowed ones.
   tools.append(toolEntry(
       QStringLiteral("browser_release"),
       QStringLiteral(
-          "Call this when your task is done: tabs this session opened close, "
-          "tabs it borrowed are handed back, never closed, and the AI group "
-          "and highlight go. With other agents on this server, pass your "
-          "tab_id to release only your tabs: that tab, tabs opened from it, "
-          "and every tab under your agent name. keep_open:true hands the tabs "
-          "you opened to the user instead. The reply lists what was closed, "
-          "handed back and kept."),
+          "Call when your task is done: closes opened tabs, hands borrowed "
+          "tabs back (never closed). Pass tab_id to release only your tabs."),
       toolSchema(
-          QJsonObject{
-              {QStringLiteral("tab_id"),
-               tabIdProperty(QStringLiteral(
-                   "Release your tabs: this one, the tabs opened from it, and "
-                   "every tab of the same agent name (optional; omit to "
-                   "release every tab this session holds)."))},
-              {QStringLiteral("keep_open"),
-               typedProperty(
-                   QStringLiteral("boolean"),
-                   QStringLiteral("Leave the tabs this session opened open for "
-                                  "the user instead of closing them "
-                                  "(optional; default false)."))}},
+          QJsonObject{{QStringLiteral("tab_id"),
+                       tabIdProperty(QStringLiteral(
+                           "Release this tab/agent group (omit for "
+                           "all)."))},
+                      {QStringLiteral("keep_open"),
+                       typedProperty(
+                           QStringLiteral("boolean"),
+                           QStringLiteral("Keep opened tabs open for user."))}},
           {})));
-  // Chrome tab-group management for organizing held tabs.
   tools.append(toolEntry(
       QStringLiteral("browser_group_tabs"),
-      QStringLiteral("Group tabs into a Chrome tab group (creating one), "
-                     "optionally naming and "
-                     "coloring it. tab_indices is a comma-separated list of "
-                     "zero-based tab "
-                     "indices; the active tab is grouped if omitted."),
-      toolSchema(
-          QJsonObject{{QStringLiteral("tab_indices"),
-                       stringProperty(QStringLiteral(
-                           "Comma-separated zero-based tab indices, e.g. "
-                           "\"0,1,2\" (optional; default the active tab)."))},
-                      {QStringLiteral("title"), stringProperty(QStringLiteral(
-                                                    "Group name (optional)."))},
-                      {QStringLiteral("color"),
-                       stringProperty(QStringLiteral(
-                           "Group color: grey, blue, red, yellow, green, pink, "
-                           "purple, cyan, or orange (optional)."))}},
-          {})));
-  tools.append(toolEntry(
-      QStringLiteral("browser_ungroup_tabs"),
-      QStringLiteral("Remove tabs from their Chrome tab group. tab_indices is "
-                     "a comma-separated "
-                     "list of zero-based tab indices; the active tab is "
-                     "ungrouped if omitted."),
+      QStringLiteral("Group tabs into a named/colored Chrome tab group."),
       toolSchema(
           QJsonObject{
               {QStringLiteral("tab_indices"),
                stringProperty(QStringLiteral(
-                   "Comma-separated zero-based tab indices (optional)."))}},
+                   "Comma-separated indices (default active)."))},
+              {QStringLiteral("title"),
+               stringProperty(QStringLiteral("Group name."))},
+              {QStringLiteral("color"),
+               choiceProperty(QStringLiteral("Group color."),
+                              {QStringLiteral("grey"), QStringLiteral("blue"),
+                               QStringLiteral("red"), QStringLiteral("yellow"),
+                               QStringLiteral("green"), QStringLiteral("pink"),
+                               QStringLiteral("purple"), QStringLiteral("cyan"),
+                               QStringLiteral("orange")})}},
+          {})));
+  tools.append(toolEntry(
+      QStringLiteral("browser_ungroup_tabs"),
+      QStringLiteral("Remove tabs from their Chrome tab group."),
+      toolSchema(
+          QJsonObject{{QStringLiteral("tab_indices"),
+                       stringProperty(QStringLiteral(
+                           "Comma-separated indices (default active)."))}},
           {})));
 }
 
@@ -2579,47 +2484,28 @@ void appendWaitForTool(QJsonArray &tools) {
   tools.append(toolEntry(
       QStringLiteral("browser_wait_for"),
       QStringLiteral(
-          "Wait until a condition holds on the active tab, or timeout. Give "
-          "exactly "
-          "one of text (page text appears), url_contains (URL contains a "
-          "substring), "
-          "selector (a CSS selector matches, pierces shadow DOM), or "
-          "network_idle "
-          "(no in-flight network requests for idle_ms). Set absent to wait for "
-          "a "
-          "text/url/selector condition to go away instead. Read-only polling."),
+          "Wait until one condition holds (text, url_contains, selector "
+          "[pierces shadow DOM], or network_idle), or timeout."),
       toolSchema(
           QJsonObject{
               {QStringLiteral("text"),
-               stringProperty(
-                   QStringLiteral("Page text to wait for (optional)."))},
+               stringProperty(QStringLiteral("Page text."))},
               {QStringLiteral("url_contains"),
-               stringProperty(QStringLiteral(
-                   "Substring the tab URL must contain (optional)."))},
+               stringProperty(QStringLiteral("URL substring."))},
               {QStringLiteral("selector"),
-               stringProperty(
-                   QStringLiteral("CSS selector to wait for (optional)."))},
+               stringProperty(QStringLiteral("CSS selector."))},
               {QStringLiteral("network_idle"),
-               typedProperty(
-                   QStringLiteral("boolean"),
-                   QStringLiteral(
-                       "Wait until network activity settles (optional)."))},
+               typedProperty(QStringLiteral("boolean"),
+                             QStringLiteral("Wait for network idle."))},
               {QStringLiteral("idle_ms"),
-               typedProperty(
-                   QStringLiteral("integer"),
-                   QStringLiteral(
-                       "Quiet window for network_idle in ms (default 500)."))},
+               typedProperty(QStringLiteral("integer"),
+                             QStringLiteral("Idle window ms (default 500)."))},
               {QStringLiteral("absent"),
-               typedProperty(
-                   QStringLiteral("boolean"),
-                   QStringLiteral(
-                       "Wait for the condition to be false (optional)."))},
+               typedProperty(QStringLiteral("boolean"),
+                             QStringLiteral("Wait until condition clears."))},
               {QStringLiteral("timeout_ms"),
                typedProperty(QStringLiteral("integer"),
-                             // The cap is stated because it is enforced by
-                             // clamping: a caller asking for more than this got
-                             // less and was told nothing about it.
-                             QStringLiteral("Max wait in ms (default 8000, cap "
+                             QStringLiteral("Max wait ms (default 8000, cap "
                                             "120000)."))}},
           {})));
 }
@@ -2627,276 +2513,215 @@ void appendWaitForTool(QJsonArray &tools) {
 void appendInspectionTools(QJsonArray &tools) {
   tools.append(toolEntry(
       QStringLiteral("browser_get_value"),
-      QStringLiteral("Read the current state of a control with [ref]: value, "
-                     "checked, selected "
-                     "options, contenteditable text, and disabled. Read-only."),
+      QStringLiteral("Read control [ref] value, checked, selected, disabled."),
       toolSchema(QJsonObject{{QStringLiteral("ref"),
-                              stringProperty(QStringLiteral(
-                                  "Target control ref, e.g. \"e5\"."))}},
+                              stringProperty(QStringLiteral("Control ref."))}},
                  QJsonArray{QStringLiteral("ref")})));
   tools.append(toolEntry(
       QStringLiteral("browser_get_attribute"),
-      QStringLiteral(
-          "Read an element's attributes by [ref]: give name for one attribute "
-          "(e.g. href, src, aria-label), or omit name for all attributes. "
-          "Read-only."),
-      toolSchema(
-          QJsonObject{{QStringLiteral("ref"),
-                       stringProperty(
-                           QStringLiteral("Target element ref, e.g. \"e5\"."))},
-                      {QStringLiteral("name"),
-                       stringProperty(QStringLiteral(
-                           "Attribute name (optional; all if omitted)."))}},
-          QJsonArray{QStringLiteral("ref")})));
+      QStringLiteral("Read one or all attributes on element [ref]."),
+      toolSchema(QJsonObject{{QStringLiteral("ref"),
+                              stringProperty(QStringLiteral("Element ref."))},
+                             {QStringLiteral("name"),
+                              stringProperty(QStringLiteral(
+                                  "Attribute name (omit for all)."))}},
+                 QJsonArray{QStringLiteral("ref")})));
   tools.append(toolEntry(
       QStringLiteral("browser_box"),
       QStringLiteral(
-          "Report an element's geometry by [ref]: position/size in CSS px, "
-          "screenshot_center (the center in browser_screenshot pixels, ready "
-          "for browser_click_at at any display scale), whether it is "
-          "in "
-          "the viewport, and whether an overlay covers its center (occlusion). "
-          "Read-only."),
+          "Read element [ref] CSS box, screenshot_center, viewport visibility, "
+          "and occlusion."),
       toolSchema(QJsonObject{{QStringLiteral("ref"),
-                              stringProperty(QStringLiteral(
-                                  "Target element ref, e.g. \"e5\"."))}},
+                              stringProperty(QStringLiteral("Element ref."))}},
                  QJsonArray{QStringLiteral("ref")})));
   tools.append(toolEntry(
       QStringLiteral("browser_focus"),
-      QStringLiteral("Focus the element with [ref] (to then browser_press_key "
-                     "into it without "
-                     "clicking)."),
+      QStringLiteral("Focus element [ref] without clicking."),
       toolSchema(QJsonObject{{QStringLiteral("ref"),
-                              stringProperty(QStringLiteral(
-                                  "Target element ref, e.g. \"e5\"."))}},
+                              stringProperty(QStringLiteral("Element ref."))}},
                  QJsonArray{QStringLiteral("ref")})));
   tools.append(toolEntry(
       QStringLiteral("browser_reveal"),
-      QStringLiteral(
-          "Scroll the element with [ref] into view (before a screenshot or "
-          "browser_click_at)."),
+      QStringLiteral("Scroll element [ref] into view."),
       toolSchema(QJsonObject{{QStringLiteral("ref"),
-                              stringProperty(QStringLiteral(
-                                  "Target element ref, e.g. \"e5\"."))}},
+                              stringProperty(QStringLiteral("Element ref."))}},
                  QJsonArray{QStringLiteral("ref")})));
 }
 
 void appendWindowTools(QJsonArray &tools) {
-  tools.append(toolEntry(
-      QStringLiteral("browser_windows"),
-      QStringLiteral(
-          "List the open browser windows (window_id, focused, type, state, "
-          "tab_count) "
-          "so a model-opened popup or new window is visible. Read-only."),
-      toolSchema({}, {})));
+  tools.append(
+      toolEntry(QStringLiteral("browser_windows"),
+                QStringLiteral(
+                    "List open browser windows (window_id, state, tab_count)."),
+                toolSchema({}, {})));
   tools.append(toolEntry(
       QStringLiteral("browser_window"),
-      QStringLiteral("Manage a browser window. action is new (open a window "
-                     "without taking OS focus, optionally at a URL; it becomes "
-                     "the session's window; took_os_focus reports a compositor "
-                     "that focused it anyway, so prefer browser_new_tab), "
-                     "focus (make window_id the "
-                     "session's working window; it is not raised and the user "
-                     "keeps OS focus), or close (close window_id). Get "
-                     "window_id from browser_windows."),
+      QStringLiteral(
+          "Open, bind (focus without raising), or close a Chrome window "
+          "(prefer browser_new_tab)."),
       toolSchema(
-          QJsonObject{{QStringLiteral("action"),
-                       stringProperty(QStringLiteral("new | focus | close."))},
-                      {QStringLiteral("window_id"),
-                       typedProperty(QStringLiteral("integer"),
-                                     QStringLiteral(
-                                         "Target window id for focus/close."))},
-                      {QStringLiteral("url"),
-                       stringProperty(QStringLiteral(
-                           "URL to open for action new (optional)."))},
-                      {QStringLiteral("profile"),
-                       profileProperty(QStringLiteral(
-                           "open the window in, for action new"))}},
+          QJsonObject{
+              {QStringLiteral("action"),
+               choiceProperty(QStringLiteral("Window action."),
+                              {QStringLiteral("new"), QStringLiteral("focus"),
+                               QStringLiteral("close")})},
+              {QStringLiteral("window_id"),
+               typedProperty(QStringLiteral("integer"),
+                             QStringLiteral("Window id for focus/close."))},
+              {QStringLiteral("url"),
+               stringProperty(QStringLiteral("URL for action \"new\"."))},
+              {QStringLiteral("profile"),
+               profileProperty(QStringLiteral("open the window in"))}},
           QJsonArray{QStringLiteral("action")})));
 }
 
 void appendInfraTools(QJsonArray &tools) {
   tools.append(toolEntry(
       QStringLiteral("browser_emulate"),
-      QStringLiteral("Emulate a device on the active tab for "
-                     "responsive/mobile/UA testing: give "
-                     "width+height (CSS px, with optional device_scale_factor "
-                     "and mobile), a "
-                     "user_agent string, and/or touch. Pass reset:true to "
-                     "clear all emulation "
-                     "and restore the real device. Overrides also clear when "
-                     "you switch tabs."),
+      QStringLiteral(
+          "Emulate viewport, DPR, mobile, touch, or user_agent on tab "
+          "(reset:true restores)."),
       toolSchema(
           QJsonObject{
               {QStringLiteral("width"),
                typedProperty(QStringLiteral("integer"),
-                             QStringLiteral("Viewport width in CSS "
-                                            "px (with height)."))},
+                             QStringLiteral("CSS width (with height)."))},
               {QStringLiteral("height"),
                typedProperty(QStringLiteral("integer"),
-                             QStringLiteral("Viewport height in CSS "
-                                            "px (with width)."))},
+                             QStringLiteral("CSS height (with width)."))},
               {QStringLiteral("device_scale_factor"),
-               typedProperty(
-                   QStringLiteral("number"),
-                   QStringLiteral("Device pixel ratio, e.g. 1.25, 1.5, 2 "
-                                  "(optional, default 1)."))},
+               typedProperty(QStringLiteral("number"),
+                             QStringLiteral("DPR (default 1)."))},
               {QStringLiteral("mobile"),
-               typedProperty(
-                   QStringLiteral("boolean"),
-                   QStringLiteral(
-                       "Emulate a mobile device (meta viewport, optional)."))},
+               typedProperty(QStringLiteral("boolean"),
+                             QStringLiteral("Mobile viewport."))},
               {QStringLiteral("user_agent"),
-               stringProperty(
-                   QStringLiteral("User-Agent string to send (optional)."))},
+               stringProperty(QStringLiteral("User-Agent override."))},
               {QStringLiteral("touch"),
-               typedProperty(
-                   QStringLiteral("boolean"),
-                   QStringLiteral("Enable touch input emulation (optional)."))},
+               typedProperty(QStringLiteral("boolean"),
+                             QStringLiteral("Touch emulation."))},
               {QStringLiteral("reset"),
-               typedProperty(
-                   QStringLiteral("boolean"),
-                   QStringLiteral(
-                       "Clear all emulation and restore the real device."))}},
+               typedProperty(QStringLiteral("boolean"),
+                             QStringLiteral("Clear all emulation."))}},
           {})));
 }
 
 void appendPrintTool(QJsonArray &tools) {
   tools.append(toolEntry(
       QStringLiteral("browser_print"),
-      QStringLiteral("Print the active tab to a PDF file (no printer, no OS "
-                     "dialog) and save it "
-                     "to the user's Downloads/ChromeControlMCP folder; returns "
-                     "the saved path. Options: "
-                     "landscape, scale (0.1-2), paper_width/paper_height "
-                     "(inches), print_background "
-                     "(default true), and page_ranges like \"1-3\"."),
+      QStringLiteral(
+          "Save tab as PDF to Downloads/ChromeControlMCP and return its path."),
       toolSchema(
           QJsonObject{
               {QStringLiteral("landscape"),
-               typedProperty(
-                   QStringLiteral("boolean"),
-                   QStringLiteral("Landscape orientation (optional)."))},
+               typedProperty(QStringLiteral("boolean"),
+                             QStringLiteral("Landscape."))},
               {QStringLiteral("scale"),
                typedProperty(QStringLiteral("number"),
-                             QStringLiteral(
-                                 "Render scale 0.1-2 (optional, default 1)."))},
+                             QStringLiteral("Scale 0.1-2 (default 1)."))},
               {QStringLiteral("paper_width"),
-               typedProperty(
-                   QStringLiteral("number"),
-                   QStringLiteral("Paper width in inches (optional)."))},
+               typedProperty(QStringLiteral("number"),
+                             QStringLiteral("Width (inches)."))},
               {QStringLiteral("paper_height"),
-               typedProperty(
-                   QStringLiteral("number"),
-                   QStringLiteral("Paper height in inches (optional)."))},
+               typedProperty(QStringLiteral("number"),
+                             QStringLiteral("Height (inches)."))},
               {QStringLiteral("print_background"),
-               typedProperty(QStringLiteral("boolean"),
-                             QStringLiteral("Print CSS backgrounds (optional, "
-                                            "default true)."))},
+               typedProperty(
+                   QStringLiteral("boolean"),
+                   QStringLiteral("CSS backgrounds (default true)."))},
               {QStringLiteral("page_ranges"),
-               stringProperty(QStringLiteral(
-                   "Pages to print, e.g. \"1-3\" (optional)."))}},
+               stringProperty(QStringLiteral("e.g. \"1-3\"."))}},
           {})));
 }
 
 void appendPermissionTool(QJsonArray &tools) {
   tools.append(toolEntry(
       QStringLiteral("browser_permission"),
-      QStringLiteral(
-          "Set a site permission so automation can pre-answer prompts. name: "
-          "geolocation, notifications, camera, microphone, images, "
-          "javascript, popups or automatic_downloads; setting: allow, block "
-          "or ask (the default). allow needs an explicit origin (e.g. "
-          "\"https://site.com\"): a grant persists, so the site getting the "
-          "camera is named, not taken from whichever tab is in front. block "
-          "and ask default to the active tab."),
+      QStringLiteral("Set a site permission (setting=\"allow\" requires "
+                     "explicit origin)."),
       toolSchema(
-          QJsonObject{{QStringLiteral("name"),
-                       stringProperty(QStringLiteral(
-                           "Permission to set, e.g. geolocation or camera."))},
-                      {QStringLiteral("profile"),
-                       profileProperty(QStringLiteral("set it in"))},
-                      {QStringLiteral("setting"),
-                       stringProperty(
-                           QStringLiteral("allow, block, or ask (default)."))},
-                      {QStringLiteral("origin"),
-                       stringProperty(QStringLiteral(
-                           "Origin the setting applies to. Required for "
-                           "setting=allow; defaults to the active tab for "
-                           "block and ask."))}},
+          QJsonObject{
+              {QStringLiteral("name"),
+               choiceProperty(
+                   QStringLiteral("Permission name."),
+                   {QStringLiteral("geolocation"),
+                    QStringLiteral("notifications"), QStringLiteral("camera"),
+                    QStringLiteral("microphone"), QStringLiteral("images"),
+                    QStringLiteral("javascript"), QStringLiteral("popups"),
+                    QStringLiteral("automatic_downloads")})},
+              {QStringLiteral("profile"),
+               profileProperty(QStringLiteral("set it in"))},
+              {QStringLiteral("setting"),
+               choiceProperty(QStringLiteral("Permission policy."),
+                              {QStringLiteral("allow"), QStringLiteral("block"),
+                               QStringLiteral("ask")})},
+              {QStringLiteral("origin"),
+               stringProperty(QStringLiteral("Origin (required for allow)."))},
+          },
           QJsonArray{QStringLiteral("name"), QStringLiteral("setting")})));
 }
 
 void appendStorageTool(QJsonArray &tools) {
   tools.append(toolEntry(
       QStringLiteral("browser_storage"),
-      QStringLiteral("Read or write the active tab's web storage: action is "
-                     "get, set, remove, "
-                     "clear, or keys; area is local (default) or session. "
-                     "get/set/remove need a "
-                     "key; set needs a string value. Returns the value, the "
-                     "key list, or a count. "
-                     "Values/keys are capped to keep results bounded."),
+      QStringLiteral("Read or write tab localStorage/sessionStorage."),
       toolSchema(
           QJsonObject{
               {QStringLiteral("action"),
-               stringProperty(
-                   QStringLiteral("get, set, remove, clear, or keys."))},
+               choiceProperty(QStringLiteral("Storage operation."),
+                              {QStringLiteral("get"), QStringLiteral("set"),
+                               QStringLiteral("remove"),
+                               QStringLiteral("clear"),
+                               QStringLiteral("keys")})},
               {QStringLiteral("area"),
-               stringProperty(QStringLiteral("local (default) or session."))},
-              {QStringLiteral("key"), stringProperty(QStringLiteral(
-                                          "Storage key for get/set/remove."))},
-              {QStringLiteral("value"), stringProperty(QStringLiteral(
-                                            "String value to store for set."))},
+               choiceProperty(
+                   QStringLiteral("Storage area (default \"local\")."),
+                   {QStringLiteral("local"), QStringLiteral("session")})},
+              {QStringLiteral("key"),
+               stringProperty(QStringLiteral("Key for get/set/remove."))},
+              {QStringLiteral("value"),
+               stringProperty(QStringLiteral("Value for set."))},
               {QStringLiteral("expect_origin"),
-               stringProperty(QStringLiteral(
-                   "Origin you expect the active tab to be on, e.g. "
-                   "https://example.com (optional). The call is refused if the "
-                   "tab is somewhere else, so a tab change cannot redirect the "
-                   "read or write at another site's storage."))}},
+               stringProperty(QStringLiteral("Expected tab origin guard."))}},
           QJsonArray{QStringLiteral("action")})));
 }
 
 void appendCookiesTool(QJsonArray &tools) {
   tools.append(toolEntry(
       QStringLiteral("browser_cookies"),
-      QStringLiteral("Read, set, or remove cookies for a url (defaults to the "
-                     "active tab). "
-                     "action=get returns the cookies including their values "
-                     "(may include session "
-                     "tokens); set needs name+value (options: path, secure, "
-                     "http_only, same_site, "
-                     "expires_days -- a set is confined to the url's domain); "
-                     "remove needs name."),
+      QStringLiteral(
+          "Get, set (confined to url domain), or remove cookies for a url "
+          "(default: active tab)."),
       toolSchema(
           QJsonObject{
               {QStringLiteral("action"),
-               stringProperty(QStringLiteral("get, set, or remove."))},
+               choiceProperty(QStringLiteral("Cookie operation."),
+                              {QStringLiteral("get"), QStringLiteral("set"),
+                               QStringLiteral("remove")})},
               {QStringLiteral("profile"),
-               profileProperty(QStringLiteral("use the cookies of"))},
+               profileProperty(QStringLiteral("use cookies of"))},
               {QStringLiteral("url"),
-               stringProperty(QStringLiteral(
-                   "Cookie url (optional; defaults to the active tab)."))},
+               stringProperty(QStringLiteral("Cookie URL."))},
               {QStringLiteral("name"),
-               stringProperty(QStringLiteral("Cookie name for set/remove."))},
+               stringProperty(QStringLiteral("Cookie name (set/remove)."))},
               {QStringLiteral("value"),
-               stringProperty(QStringLiteral("Cookie value for set."))},
-              {QStringLiteral("path"), stringProperty(QStringLiteral(
-                                           "Cookie path for set (optional)."))},
+               stringProperty(QStringLiteral("Cookie value (set)."))},
+              {QStringLiteral("path"),
+               stringProperty(QStringLiteral("Cookie path (set)."))},
               {QStringLiteral("secure"),
                typedProperty(QStringLiteral("boolean"),
-                             QStringLiteral("Secure flag (optional)."))},
+                             QStringLiteral("Secure flag."))},
               {QStringLiteral("http_only"),
                typedProperty(QStringLiteral("boolean"),
-                             QStringLiteral("HttpOnly flag (optional)."))},
+                             QStringLiteral("HttpOnly flag."))},
               {QStringLiteral("same_site"),
-               stringProperty(QStringLiteral(
-                   "no_restriction, lax, or strict (optional)."))},
+               choiceProperty(QStringLiteral("SameSite policy."),
+                              {QStringLiteral("no_restriction"),
+                               QStringLiteral("lax"),
+                               QStringLiteral("strict")})},
               {QStringLiteral("expires_days"),
-               typedProperty(
-                   QStringLiteral("number"),
-                   QStringLiteral(
-                       "Lifetime in days; omit for a session cookie."))}},
+               typedProperty(QStringLiteral("number"),
+                             QStringLiteral("Days until expiry."))}},
           QJsonArray{QStringLiteral("action")})));
 }
 
@@ -2904,23 +2729,16 @@ void appendDownloadTool(QJsonArray &tools) {
   tools.append(toolEntry(
       QStringLiteral("browser_download"),
       QStringLiteral(
-          "Download a url to disk and wait for it to finish, returning the "
-          "saved path "
-          "and byte size. filename is optional and must be a relative name (no "
-          "absolute path, no \"..\"); omit it to derive the name from the url. "
-          "timeout_ms bounds the wait (default 30000)."),
+          "Download an http(s) URL to disk and return saved path and size."),
       toolSchema(
-          QJsonObject{{QStringLiteral("url"), stringProperty(QStringLiteral(
-                                                  "http(s) url to download."))},
-                      {QStringLiteral("filename"),
-                       stringProperty(QStringLiteral(
-                           "Relative save name, e.g. \"reports/a.pdf\" "
-                           "(optional)."))},
-                      {QStringLiteral("timeout_ms"),
-                       typedProperty(
-                           QStringLiteral("integer"),
-                           QStringLiteral(
-                               "Max wait in ms (optional, default 30000)."))}},
+          QJsonObject{
+              {QStringLiteral("url"),
+               stringProperty(QStringLiteral("http(s) URL."))},
+              {QStringLiteral("filename"),
+               stringProperty(QStringLiteral("Relative filename, no \"..\"."))},
+              {QStringLiteral("timeout_ms"),
+               typedProperty(QStringLiteral("integer"),
+                             QStringLiteral("Max wait ms (default 30000)."))}},
           QJsonArray{QStringLiteral("url")})));
 }
 
@@ -2928,34 +2746,21 @@ void appendRecordTools(QJsonArray &tools) {
   tools.append(toolEntry(
       QStringLiteral("browser_record_start"),
       QStringLiteral(
-          "Record the session's tab to a .webm video (no audio) until "
-          "browser_record_stop, which returns the saved path; the video never "
-          "comes back in a reply. One recording per session at a time. "
-          "Chrome shows no "
-          "separate recording indicator, only the debugging banner that is "
-          "up for the whole session."),
+          "Start recording tab to a .webm video until browser_record_stop."),
       toolSchema(
           QJsonObject{
               {QStringLiteral("filename"),
-               stringProperty(QStringLiteral(
-                   "Relative name for the .webm, e.g. \"runs/login.webm\". "
-                   "Omit to have one derived from the time."))},
+               stringProperty(QStringLiteral("Relative .webm filename."))},
               {QStringLiteral("resolution"),
                choiceProperty(
-                   QStringLiteral("\"standard\" (up to 1280x800, "
-                                  "default) or \"full\" (device "
-                                  "pixels)."),
+                   QStringLiteral("standard (<=1280x800, default) or full."),
                    {QStringLiteral("standard"), QStringLiteral("full")})}},
           {})));
   tools.append(toolEntry(
       QStringLiteral("browser_record_stop"),
       QStringLiteral(
-          "Stop the recording started by browser_record_start and return the "
-          "saved video path, its duration, and the path of a JSON timeline "
-          "written beside it. The timeline lists every command that ran while "
-          "recording -- its id, the command name in `cmd`, `offset_ms`, and "
-          "the DOM generation in `dom_epoch` -- so the video can be read "
-          "against what drove it."),
+          "Stop recording and return saved .webm path, duration, and JSON "
+          "timeline path."),
       toolSchema(QJsonObject{}, {})));
 }
 
@@ -2963,49 +2768,30 @@ void appendHttpAuthTool(QJsonArray &tools) {
   tools.append(toolEntry(
       QStringLiteral("browser_http_auth"),
       QStringLiteral(
-          "Arm HTTP Basic/Digest credentials so 401 auth challenges on the "
-          "active tab "
-          "are answered automatically (no native auth dialog). Give username + "
-          "password before navigating to a protected page; pass clear:true to "
-          "disarm. "
-          "Credentials clear on a tab switch. The password is never echoed "
-          "back."),
-      toolSchema(
-          QJsonObject{
-              {QStringLiteral("username"),
-               stringProperty(
-                   QStringLiteral("Auth username (required unless clear)."))},
-              {QStringLiteral("password"),
-               stringProperty(QStringLiteral(
-                   "Auth password (used only to answer challenges)."))},
-              {QStringLiteral("clear"),
-               typedProperty(
-                   QStringLiteral("boolean"),
-                   QStringLiteral("Disarm and stop intercepting auth."))},
-              {QStringLiteral("origin"),
-               stringProperty(
-                   QStringLiteral("Origin the credentials are for, e.g. "
-                                  "https://example.com (optional "
-                                  "but recommended). Arming is refused if the "
-                                  "active tab is somewhere "
-                                  "else, so a focus change cannot bind them to "
-                                  "another site."))}},
-          {})));
+          "Pre-arm HTTP Basic/Digest credentials for 401 challenges on tab "
+          "(clear:true disarms; password never echoed)."),
+      toolSchema(QJsonObject{{QStringLiteral("username"),
+                              stringProperty(QStringLiteral("Auth username."))},
+                             {QStringLiteral("password"),
+                              stringProperty(QStringLiteral("Auth password."))},
+                             {QStringLiteral("clear"),
+                              typedProperty(
+                                  QStringLiteral("boolean"),
+                                  QStringLiteral("Disarm auth interception."))},
+                             {QStringLiteral("origin"),
+                              stringProperty(QStringLiteral(
+                                  "Expected origin guard (recommended)."))}},
+                 {})));
 }
 
 void appendAdvancedInputTools(QJsonArray &tools) {
   tools.append(toolEntry(
       QStringLiteral("browser_js_click"),
-      QStringLiteral("Click the element with [ref] via its DOM click() method, "
-                     "as a fallback "
-                     "when a normal browser_click cannot land (target occluded "
-                     "by an overlay, "
-                     "zero-size but present, or ignoring synthetic pointer "
-                     "events). Prefer "
-                     "browser_click otherwise."),
+      QStringLiteral(
+          "Fallback DOM click() on [ref] when browser_click is occluded or "
+          "ignored."),
       toolSchema(QJsonObject{{QStringLiteral("ref"),
-                              stringProperty(QStringLiteral(
-                                  "Target element ref, e.g. \"e5\"."))}},
+                              stringProperty(QStringLiteral("Element ref."))}},
                  QJsonArray{QStringLiteral("ref")})));
 }
 
@@ -3159,9 +2945,18 @@ QVector<SnapshotLine> slimLines(const QVector<RawLine> &raw) {
   const qsizetype count = raw.size();
   const QVector<qsizetype> parent = rawParents(raw);
   QVector<bool> shown(count, true);
+  // Skip bare wrappers when checking whether a text node repeats its
+  // ancestor's accessible name (e.g. link "Send" > strong > statictext "Send").
+  const auto nearestNamedAncestor = [&parent, &raw](qsizetype i) {
+    qsizetype up = parent.at(i);
+    while (up >= 0 && isBareWrapper(raw.at(up))) {
+      up = parent.at(up);
+    }
+    return up;
+  };
   for (qsizetype i = 0; i < count; ++i) {
-    shown.replace(i, parent.at(i) < 0 ||
-                         !repeatsParentName(raw.at(i), raw.at(parent.at(i))));
+    const qsizetype anc = nearestNamedAncestor(i);
+    shown.replace(i, anc < 0 || !repeatsParentName(raw.at(i), raw.at(anc)));
   }
   const auto shownParent = [&parent, &shown](qsizetype i) {
     qsizetype up = parent.at(i);
@@ -3170,16 +2965,25 @@ QVector<SnapshotLine> slimLines(const QVector<RawLine> &raw) {
     }
     return up;
   };
+  // Bottom-up pass: count shown children and fold bare wrappers holding 0 or 1
+  // shown child (propagating their child count up when folded so nested chains
+  // and empty ghost wrappers both collapse in one O(N) pass).
   QVector<int> children(count, 0);
-  for (qsizetype i = 0; i < count; ++i) {
-    const qsizetype up = shown.at(i) ? shownParent(i) : -1;
+  for (qsizetype i = count - 1; i >= 0; --i) {
+    if (!shown.at(i)) {
+      continue;
+    }
+    if (children.at(i) <= 1 && isBareWrapper(raw.at(i))) {
+      shown.replace(i, false);
+      const qsizetype up = shownParent(i);
+      if (up >= 0 && children.at(i) == 1) {
+        children.replace(up, children.at(up) + 1);
+      }
+      continue;
+    }
+    const qsizetype up = shownParent(i);
     if (up >= 0) {
       children.replace(up, children.at(up) + 1);
-    }
-  }
-  for (qsizetype i = 0; i < count; ++i) {
-    if (children.at(i) == 1 && isBareWrapper(raw.at(i))) {
-      shown.replace(i, false);
     }
   }
   QVector<SnapshotLine> lines;
@@ -4252,13 +4056,15 @@ QString renderFind(const SnapshotView &view, const FindQuery &query) {
                  (shown < matches.size()
                       ? QStringLiteral(" (showing the best %1):\n").arg(shown)
                       : QStringLiteral(":\n"));
+  QString last_context;
   for (qsizetype k = 0; k < shown; ++k) {
     const qsizetype at = matches.at(k).line;
     text += view.lines.at(at).text + QLatin1Char('\n');
     const QString context = findContext(view, at);
-    if (!context.isEmpty()) {
+    if (!context.isEmpty() && context != last_context) {
       text += QStringLiteral("    ") + context + QLatin1Char('\n');
     }
+    last_context = context;
   }
   return text + view.notes;
 }
@@ -4432,6 +4238,14 @@ ExtensionCommand buildExtensionCommand(const QString &tool,
     if (!error.isEmpty()) {
       return fail(error);
     }
+    const QString filter_error =
+        copyArg(arguments, actionSnapshotFilterArgSpec(), command);
+    if (!filter_error.isEmpty()) {
+      return fail(filter_error);
+    }
+    // snapshot_filter is interpreted by the bridge on reply, not sent to the
+    // extension, so older extensions ignore nothing unexpected.
+    command.remove(actionSnapshotFilterArgSpec().m_key);
   }
   // Tool-specific extras (drag's second ref endpoint, array-valued
   // upload/select args).

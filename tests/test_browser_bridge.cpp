@@ -203,6 +203,7 @@ private slots:
   void timeout_marksOnlyTheNamedTabStale();
   void closeAndRelease_dropTheirTabsRefs();
   void clientName_isSanitizedOntoEveryFrame();
+  void batch5_actionSnapshotFilterScreenshotFormatAndLeanRead();
 };
 
 void BrowserBridgeTests::beginCommand_refusedWhenNotConnected() {
@@ -1598,6 +1599,91 @@ void BrowserBridgeTests::clientName_isSanitizedOntoEveryFrame() {
   const auto blank =
       session.beginCommand(QStringLiteral("browser_snapshot"), {});
   QVERIFY(!blank.frame.contains(QStringLiteral("client")));
+}
+
+void BrowserBridgeTests::
+    batch5_actionSnapshotFilterScreenshotFormatAndLeanRead() {
+  BrowserBridgeSession session;
+  session.onHostConnected();
+
+  // Seed a ref so click can target it.
+  const QString ref = refFor(
+      snapshotTab(session, snapshotPayload(10, QStringLiteral("Go")), kTab, 1),
+      QStringLiteral("Go"));
+
+  // click with snapshot:true + snapshot_filter:"interactive" filters
+  // statictext.
+  const auto click =
+      session.beginCommand(QStringLiteral("browser_click"),
+                           QJsonObject{{QStringLiteral("ref"), ref},
+                                       {QStringLiteral("snapshot"), true},
+                                       {QStringLiteral("snapshot_filter"),
+                                        QStringLiteral("interactive")}});
+  QVERIFY2(click.ok, qPrintable(click.error));
+  QVERIFY(!click.frame.contains(QStringLiteral("snapshot_filter")));
+
+  QJsonObject snap = snapshotPayload(20, QStringLiteral("Submit"));
+  QJsonArray nodes = snap.value(QStringLiteral("nodes")).toArray();
+  nodes.append(QJsonObject{
+      {QStringLiteral("backendNodeId"), 21},
+      {QStringLiteral("role"), QStringLiteral("statictext")},
+      {QStringLiteral("name"), QStringLiteral("Long boilerplate noise")},
+      {QStringLiteral("interactable"), false},
+      {QStringLiteral("visible"), true},
+      {QStringLiteral("depth"), 0}});
+  snap.insert(QStringLiteral("nodes"), nodes);
+  snap.insert(QStringLiteral("domEpoch"), 1);
+
+  const auto click_in =
+      session.onReply(tabFrame(frameId(click), QStringLiteral("click"),
+                               QJsonObject{{QStringLiteral("ok"), true},
+                                           {QStringLiteral("snapshot"), snap}},
+                               kTab, 1));
+  QVERIFY(!click_in.is_error);
+  QVERIFY2(click_in.text.contains(QStringLiteral("Submit")),
+           qPrintable(click_in.text));
+  QVERIFY2(!click_in.text.contains(QStringLiteral("Long boilerplate noise")),
+           qPrintable(click_in.text));
+
+  // WebP screenshot summary reports WebP + tab_id.
+  const auto shot = session.beginCommand(
+      QStringLiteral("browser_screenshot"),
+      QJsonObject{{QStringLiteral("format"), QStringLiteral("webp")}});
+  QVERIFY2(shot.ok, qPrintable(shot.error));
+  const auto shot_in = session.onReply(tabFrame(
+      frameId(shot), QStringLiteral("screenshot"),
+      QJsonObject{{QStringLiteral("data"), QStringLiteral("UklGRh4AAABXRUJQ")},
+                  {QStringLiteral("mimeType"), QStringLiteral("image/webp")},
+                  {QStringLiteral("url"), QStringLiteral("https://a.test/")},
+                  {QStringLiteral("title"), QStringLiteral("A")}},
+      kTab, 1));
+  QVERIFY(!shot_in.is_error);
+  QCOMPARE(shot_in.image_mime, QStringLiteral("image/webp"));
+  QVERIFY2(shot_in.text.contains(QStringLiteral("WebP")),
+           qPrintable(shot_in.text));
+  QVERIFY2(shot_in.text.contains(QStringLiteral("tab_id: 7")),
+           qPrintable(shot_in.text));
+
+  // browser_read omits empty iframe fields when iframesOmitted is false.
+  const auto read = session.beginCommand(QStringLiteral("browser_read"), {});
+  QVERIFY2(read.ok, qPrintable(read.error));
+  const auto read_in = session.onReply(
+      tabFrame(frameId(read), QStringLiteral("read"),
+               QJsonObject{{QStringLiteral("format"), QStringLiteral("text")},
+                           {QStringLiteral("content"), QStringLiteral("Hello")},
+                           {QStringLiteral("offset"), 0},
+                           {QStringLiteral("total"), 5},
+                           {QStringLiteral("truncated"), false},
+                           {QStringLiteral("iframesOmitted"), false},
+                           {QStringLiteral("omittedFrames"), QJsonArray{}},
+                           {QStringLiteral("omittedFramesTruncated"), false}},
+               kTab, 1));
+  QVERIFY(!read_in.is_error);
+  const QJsonObject read_json =
+      QJsonDocument::fromJson(read_in.text.toUtf8()).object();
+  QVERIFY(!read_json.contains(QStringLiteral("iframesOmitted")));
+  QVERIFY(!read_json.contains(QStringLiteral("omittedFrames")));
+  QVERIFY(!read_json.contains(QStringLiteral("omittedFramesTruncated")));
 }
 
 QTEST_MAIN(BrowserBridgeTests)

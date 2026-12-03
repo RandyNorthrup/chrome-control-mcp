@@ -34,10 +34,15 @@ struct McpServerPolicy {
   // does not model pass through, so this reduces exposure rather than
   // guaranteeing no credential reaches the model.
   bool redact_sensitive_output{false};
+  // CHROME_CONTROL_MCP_TOOLSET == "core": advertise and allow only the 22 core
+  // browsing tools (cutting upfront tool-schema tokens ~70% and keeping tool
+  // count below the 30-50 tool-selection degradation threshold for smaller or
+  // non-deferring clients). Unset or "full" keeps all 55 tools.
+  bool core_toolset{false};
 
-  /// Read both tokens from the process environment. An unrecognized non-empty
+  /// Read policy tokens from the process environment. An unrecognized non-empty
   /// token is an operator typo and resolves to the RESTRICTIVE state (read-only
-  /// / redacting), never to the full surface.
+  /// / redacting / core), never to the full surface.
   [[nodiscard]] static McpServerPolicy fromEnvironment();
 };
 
@@ -45,6 +50,10 @@ struct McpServerPolicy {
 /// control). The server enforces this independently so it never trusts the
 /// client.
 [[nodiscard]] bool mcpToolIsReadOnly(const QString &tool_name);
+
+/// Whether a tool belongs to the compact 22-tool core toolset enabled by
+/// CHROME_CONTROL_MCP_TOOLSET=core.
+[[nodiscard]] bool mcpToolIsCore(const QString &tool_name);
 
 /// Mask the secret assignments this scrubber models
 /// (password/pwd/secret/token/api key/access key/client secret/bearer, in

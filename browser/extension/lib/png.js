@@ -89,14 +89,20 @@ export function pngSize(bytes) {
   return { width: at(16), height: at(20) };
 }
 
-// Crop and shrink a PNG capture, and encode the result as a PNG again: the worker's own canvas,
+// Crop and shrink a PNG capture, and encode the result as PNG/JPEG/WebP: the worker's own canvas,
 // with Chrome's high-quality resampling, so nothing leaves the extension to be resized. crop is in
 // the capture's pixels (whole image when null); factor is the output size over the crop's.
-export async function reshapePng(base64, crop, factor) {
-  // Fast path: on a 1x uncropped capture, only the 24-byte PNG IHDR header
+export async function reshapePng(
+  base64,
+  crop,
+  factor,
+  outputMime = "image/png",
+  quality = 0.8,
+) {
+  // Fast path: on a 1x uncropped PNG capture, only the 24-byte PNG IHDR header
   // (32 base64 chars) is needed to validate and read width/height, avoiding
   // decoding a multi-megabyte screenshot payload.
-  if (!crop && factor >= 1) {
+  if (!crop && factor >= 1 && outputMime === "image/png") {
     const head =
       typeof base64 === "string"
         ? base64.slice(0, 48).replace(/\s+/g, "").slice(0, 32)
@@ -126,7 +132,11 @@ export async function reshapePng(base64, crop, factor) {
   try {
     const canvas = new OffscreenCanvas(width, height);
     canvas.getContext("2d").drawImage(bitmap, 0, 0);
-    const blob = await canvas.convertToBlob({ type: "image/png" });
+    const encodeOpts =
+      outputMime === "image/png"
+        ? { type: "image/png" }
+        : { type: outputMime, quality };
+    const blob = await canvas.convertToBlob(encodeOpts);
     const out = new Uint8Array(await blob.arrayBuffer());
     return { data: bytesToBase64(out), width, height };
   } finally {
@@ -139,6 +149,24 @@ export function screenshotRequest(args) {
   const purpose = args && args.purpose ? String(args.purpose) : "view";
   if (purpose !== "view" && purpose !== "presentation") {
     throw new Error('purpose must be "view" or "presentation".');
+  }
+  const format =
+    args && args.format !== undefined && args.format !== null
+      ? String(args.format).toLowerCase()
+      : "png";
+  if (format !== "png" && format !== "jpeg" && format !== "webp") {
+    throw new Error('format must be "png", "jpeg", or "webp".');
+  }
+  if (purpose === "presentation" && format !== "png") {
+    throw new Error('purpose "presentation" requires lossless format "png".');
+  }
+  let quality = 80;
+  if (args && args.quality !== undefined && args.quality !== null) {
+    const q = Number(args.quality);
+    if (!Number.isInteger(q) || q < 1 || q > 100) {
+      throw new Error("quality must be an integer between 1 and 100.");
+    }
+    quality = q;
   }
   const region = ["x", "y", "width", "height"].filter(
     (key) => args && args[key] !== undefined,
@@ -179,5 +207,5 @@ export function screenshotRequest(args) {
       );
     }
   }
-  return { purpose, fullPage, byRef, zoomRegion };
+  return { purpose, fullPage, byRef, zoomRegion, format, quality };
 }

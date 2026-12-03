@@ -57,6 +57,7 @@ private slots:
   void initializeHandsTheSanitizedClientNameToBrowserControl();
   void releaseIsAdvertisedAndNotReadOnly();
   void fullCatalogContainsEveryBrowserAndInstallerTool();
+  void coreToolsetFiltersCatalogAndCalls();
   void readOnlyCatalogFiltersMutatingTools();
   void readOnlyRefusesAPresentationScreenshot();
   void catalogStaysWithinItsBudgetAndStable();
@@ -271,6 +272,49 @@ void BrowserMcpServerTests::updateToolsAreServedNativelyNotThroughTheBridge() {
   QVERIFY(facts.contains(QStringLiteral("install_root")));
   QVERIFY(facts.contains(QStringLiteral("installed_versions")));
   QCOMPARE(facts.value(QStringLiteral("version")).toString(), serverVersion());
+}
+
+void BrowserMcpServerTests::coreToolsetFiltersCatalogAndCalls() {
+  BrowserControl browser;
+  McpServerPolicy core_policy;
+  core_policy.core_toolset = true;
+  const auto response = handleRequest(request(QStringLiteral("tools/list"), 20),
+                                      &browser, core_policy);
+  QVERIFY(response.has_value());
+  const QSet<QString> names = catalogNames(*response);
+  QCOMPARE(names.size(), 22);
+  QVERIFY(names.contains(QStringLiteral("browser_navigate")));
+  QVERIFY(names.contains(QStringLiteral("browser_find")));
+  QVERIFY(names.contains(QStringLiteral("browser_snapshot")));
+  QVERIFY(names.contains(QStringLiteral("browser_click")));
+  QVERIFY(names.contains(QStringLiteral("browser_fill_form")));
+  QVERIFY(names.contains(QStringLiteral("browser_release")));
+  QVERIFY(!names.contains(QStringLiteral("browser_cookies")));
+  QVERIFY(!names.contains(QStringLiteral("browser_emulate")));
+  QVERIFY(!names.contains(QStringLiteral("browser_record_start")));
+
+  const auto refused = handleRequest(
+      toolCall(QStringLiteral("browser_emulate")), &browser, core_policy);
+  QVERIFY(refused.has_value());
+  QCOMPARE(refused->value(QStringLiteral("error"))
+               .toObject()
+               .value(QStringLiteral("code"))
+               .toInt(),
+           -32602);
+
+  // Core + read_only intersects cleanly to the 6 core read-only tools.
+  core_policy.read_only_profile = true;
+  const auto ro_core = handleRequest(request(QStringLiteral("tools/list"), 21),
+                                     &browser, core_policy);
+  QVERIFY(ro_core.has_value());
+  const QSet<QString> ro_names = catalogNames(*ro_core);
+  QCOMPARE(ro_names.size(), 6);
+  QVERIFY(ro_names.contains(QStringLiteral("browser_find")));
+  QVERIFY(ro_names.contains(QStringLiteral("browser_snapshot")));
+  QVERIFY(ro_names.contains(QStringLiteral("browser_read")));
+  QVERIFY(ro_names.contains(QStringLiteral("browser_screenshot")));
+  QVERIFY(ro_names.contains(QStringLiteral("browser_tabs")));
+  QVERIFY(ro_names.contains(QStringLiteral("browser_wait_for")));
 }
 
 void BrowserMcpServerTests::readOnlyCatalogFiltersMutatingTools() {

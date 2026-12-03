@@ -261,7 +261,6 @@ ToolResult updateApply() {
 QJsonObject emptySchema() {
   return QJsonObject{{QStringLiteral("type"), QStringLiteral("object")},
                      {QStringLiteral("properties"), QJsonObject{}},
-                     {QStringLiteral("required"), QJsonArray{}},
                      {QStringLiteral("additionalProperties"), false}};
 }
 
@@ -278,49 +277,31 @@ QJsonArray toolCatalog() {
       toolEntry(
           QStringLiteral("browser_extension_install"),
           QStringLiteral(
-              "Register this server's native-messaging host and return the "
-              "folder of the unpacked browser extension. Loading it is a "
-              "ONE-TIME MANUAL step only the person at the keyboard can do in "
-              "chrome://extensions; no assistant should try to automate it "
-              "(Chrome ignores --load-extension, and its own windows are not "
-              "an install path). Tell the user the folder and the three "
-              "clicks: Developer mode on, Load unpacked, pick the folder.")),
-      toolEntry(QStringLiteral("browser_extension_uninstall"),
-                QStringLiteral("Remove the Chrome Control MCP native messaging "
-                               "host registration. If the unpacked "
-                               "extension is loaded, remove it manually from "
-                               "chrome://extensions.")),
-      toolEntry(QStringLiteral("browser_extension_status"),
+              "Register the native-messaging host and return the unpacked "
+              "extension folder. Tell the user to load it once manually in "
+              "chrome://extensions (Developer mode -> Load unpacked); never "
+              "try to automate loading it.")),
+      toolEntry(
+          QStringLiteral("browser_extension_uninstall"),
+          QStringLiteral("Remove native-messaging host registration (unpacked "
+                         "extension must be removed in chrome://extensions).")),
+      toolEntry(
+          QStringLiteral("browser_extension_status"),
+          QStringLiteral(
+              "Report extension availability, native-host status, load path, "
+              "extension id, and running/installed/server versions.")),
+      toolEntry(QStringLiteral("browser_update_status"),
                 QStringLiteral(
-                    "Report unpacked-extension availability, native-host "
-                    "preparation state, its load path, and pinned extension "
-                    "id; and, under `running`, the version of the extension "
-                    "Chrome is actually running beside this server's and the "
-                    "installed one, with what to do when they differ.")),
-      toolEntry(
-          QStringLiteral("browser_update_status"),
-          QStringLiteral(
-              "Report where this server is installed: its version, whether it "
-              "runs from a managed install that can update itself in place, "
-              "the install root, the version the stable link points at, and "
-              "every installed version. Touches no network.")),
-      toolEntry(
-          QStringLiteral("browser_update_check"),
-          QStringLiteral(
-              "Ask the project's GitHub releases which version is newest and "
-              "report whether it is newer than this one. Read-only: it "
-              "downloads nothing and changes nothing.")),
+                    "Report server version, managed install path/versions, and "
+                    "self-update readiness. Offline.")),
+      toolEntry(QStringLiteral("browser_update_check"),
+                QStringLiteral(
+                    "Check GitHub releases for a newer version. Read-only.")),
       toolEntry(
           QStringLiteral("browser_update_apply"),
           QStringLiteral(
-              "Install the newest release: staged in its own directory, "
-              "checked against the release's SHA-256 and swapped in behind "
-              "this install's stable link, so the running executable is never "
-              "overwritten. The command path, the extension folder and the "
-              "native-messaging registration keep working (a copy not yet in "
-              "a managed install moves into one first, the only time the "
-              "command path changes). Takes effect when the client next starts "
-              "the server.")),
+              "Download, SHA-256 verify, and stage the newest release behind "
+              "the managed install link; active on next server restart.")),
   };
   return kCatalog;
 }
