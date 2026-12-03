@@ -9,11 +9,18 @@ set(CMAKE_AUTOMOC OFF)
 
 option(ENABLE_ASAN_UBSAN "Enable AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
 option(ENABLE_TSAN "Enable ThreadSanitizer" OFF)
+option(ENABLE_PCH "Enable precompiled headers for common Qt and STL headers" ON)
+option(ENABLE_LTO "Enable interprocedural optimization (LTO) for Release builds" ON)
 if(ENABLE_ASAN_UBSAN AND ENABLE_TSAN)
     message(FATAL_ERROR "ENABLE_ASAN_UBSAN and ENABLE_TSAN cannot be combined")
 endif()
 
 include(CheckCXXCompilerFlag)
+set(CCMCP_IPO_SUPPORTED FALSE)
+if(ENABLE_LTO AND NOT ENABLE_ASAN_UBSAN AND NOT ENABLE_TSAN)
+    include(CheckIPOSupported)
+    check_ipo_supported(RESULT CCMCP_IPO_SUPPORTED OUTPUT CCMCP_IPO_ERROR LANGUAGES CXX)
+endif()
 
 function(enable_project_quality target)
     if(MSVC)
@@ -71,6 +78,9 @@ function(enable_project_quality target)
         target_link_options(${target} PRIVATE
             -fsanitize=thread -fno-sanitize-recover=all
         )
+    endif()
+    if(CCMCP_IPO_SUPPORTED)
+        set_property(TARGET ${target} PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE)
     endif()
 endfunction()
 
@@ -152,6 +162,19 @@ add_executable(chrome_control_mcp
 target_include_directories(chrome_control_mcp PRIVATE ${CCMCP_INCLUDE_DIR})
 target_link_libraries(chrome_control_mcp PRIVATE chrome_control_mcp_core Qt6::Core)
 enable_project_quality(chrome_control_mcp)
+if(ENABLE_PCH)
+    target_precompile_headers(chrome_control_mcp_core PRIVATE
+        <QByteArray>
+        <QJsonArray>
+        <QJsonDocument>
+        <QJsonObject>
+        <QJsonValue>
+        <QString>
+        <QStringList>
+        <string>
+        <vector>
+    )
+endif()
 if(WIN32)
     target_compile_definitions(chrome_control_mcp PRIVATE UNICODE _UNICODE)
 elseif(APPLE)

@@ -2,6 +2,7 @@ name: Quality
 
 on:
   push:
+    branches: ["main"]
   pull_request:
   workflow_dispatch:
 
@@ -227,7 +228,8 @@ jobs:
           CXX: clang++
         run: >-
           cmake -S . -B build-analysis -G Ninja -DCMAKE_BUILD_TYPE=Release
-          -DBUILD_TESTING=OFF -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+          -DBUILD_TESTING=OFF -DENABLE_PCH=OFF -DENABLE_LTO=OFF
+          -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
 
       - name: Build strict native target
         run: cmake --build build-analysis --parallel
@@ -302,15 +304,41 @@ jobs:
           arch: ${{ matrix.qt-arch }}
           cache: true
 
+      - name: Install ccache on Linux
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes ccache
+
+      - name: Restore ccache on Linux
+        if: runner.os == 'Linux'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: ccache-${{ runner.os }}-${{ matrix.name }}-${{ hashFiles('CMakeLists.txt', 'include/**', 'src/**') }}
+          restore-keys: ccache-${{ runner.os }}-${{ matrix.name }}-
+
       - name: Configure
         shell: bash
         env:
           CMAKE_ARGS: ${{ matrix.cmake-args }}
+          CCACHE_DIR: ${{ runner.temp }}/ccache
+          CCACHE_COMPRESS: "1"
+          CCACHE_MAXSIZE: 500M
+          CCACHE_SLOPPINESS: pch_defines,time_macros
         run: |
           read -r -a args <<< "$CMAKE_ARGS"
+          if [ "${RUNNER_OS}" = "Linux" ]; then
+            args+=(-DCMAKE_CXX_COMPILER_LAUNCHER=ccache)
+          fi
           cmake -S . -B build "${args[@]}" -DBUILD_TESTING=ON
 
       - name: Build
+        env:
+          CCACHE_DIR: ${{ runner.temp }}/ccache
+          CCACHE_COMPRESS: "1"
+          CCACHE_MAXSIZE: 500M
+          CCACHE_SLOPPINESS: pch_defines,time_macros
         run: cmake --build build --config Release --parallel
 
       - name: Test
@@ -362,15 +390,37 @@ jobs:
           arch: linux_gcc_64
           cache: true
 
+      - name: Install ccache
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes ccache
+
+      - name: Restore ccache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: ccache-${{ runner.os }}-${{ matrix.name }}-${{ hashFiles('CMakeLists.txt', 'include/**', 'src/**') }}
+          restore-keys: ccache-${{ runner.os }}-${{ matrix.name }}-
+
       - name: Configure
         shell: bash
         env:
           CMAKE_OPTION: ${{ matrix.cmake-option }}
+          CCACHE_DIR: ${{ runner.temp }}/ccache
+          CCACHE_COMPRESS: "1"
+          CCACHE_MAXSIZE: 500M
+          CCACHE_SLOPPINESS: pch_defines,time_macros
         run: >-
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug
+          -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           -DBUILD_TESTING=ON "$CMAKE_OPTION"
 
       - name: Build
+        env:
+          CCACHE_DIR: ${{ runner.temp }}/ccache
+          CCACHE_COMPRESS: "1"
+          CCACHE_MAXSIZE: 500M
+          CCACHE_SLOPPINESS: pch_defines,time_macros
         run: cmake --build build --parallel
 
       - name: Test
