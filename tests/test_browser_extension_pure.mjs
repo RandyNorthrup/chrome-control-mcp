@@ -124,6 +124,7 @@ const EXPORTED = [
   "waitForNavigation",
   "captureSnapshot",
   "releaseCdpObjects",
+  "globalThis",
   "FRAME_FORCING_SCREENCAST",
   "handleUploadChunk",
   "assembleUpload",
@@ -4125,4 +4126,24 @@ test("releaseCdpObjects skips CDP round-trip when no RemoteObjects were created"
   await worker.releaseCdpObjects(session);
   assert.equal(released.length, 1);
   assert.equal(tab.dirtyObjectGroup, false);
+});
+
+test("module service worker exposes sessions and probeForServers on globalThis for E2E inspection", () => {
+  const nativeCalls = [];
+  const worker = loadWorker({
+    "runtime.connectNative": (host) => {
+      nativeCalls.push(host);
+      return {
+        onMessage: { addListener() {} },
+        onDisconnect: { addListener() {} },
+        postMessage() {},
+        disconnect() {},
+      };
+    },
+  });
+  assert.equal(typeof worker.globalThis.sessions.size, "number");
+  assert.equal(typeof worker.globalThis.probeForServers, "function");
+  const before = nativeCalls.length;
+  worker.globalThis.probeForServers({ force: true });
+  assert.ok(nativeCalls.length > before, "forced probe opens a native port");
 });

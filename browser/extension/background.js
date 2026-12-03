@@ -11221,6 +11221,17 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   return false;
 });
 
+// Expose session state and the server probe on globalThis so DevTools and live E2E
+// inspection reach them under MV3 "type": "module" just as under classic workers.
+// Capture the original function binding first so classic-script harnesses (where
+// function declarations also live on globalThis) never recurse on themselves.
+const _probeForServers = probeForServers;
+globalThis.sessions = sessions;
+globalThis.probeForServers = (hubOrOpts, opts) =>
+  hubOrOpts && typeof hubOrOpts.hostName === "string"
+    ? _probeForServers(hubOrOpts, opts)
+    : _probeForServers(CC_HUB, hubOrOpts);
+
 connect(CC_HUB);
 // An optional host is first asked for once its stored wait has been read back, so a worker that
 // wakes every thirty seconds does not ask again each time.
