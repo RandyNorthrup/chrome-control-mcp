@@ -15,6 +15,7 @@
 #include <QRegularExpression>
 #include <QSet>
 
+#include <algorithm>
 #include <cmath>
 #include <optional>
 #include <string_view>
@@ -139,10 +140,10 @@ QString negotiateProtocolVersion(const QJsonObject &request) {
     const QByteArray utf8 = requested.toUtf8();
     const std::string_view view(utf8.constData(),
                                 static_cast<std::size_t>(utf8.size()));
-    for (const std::string_view supported : mcp::kSupportedProtocolVersions) {
-      if (view == supported) {
-        return QString::fromLatin1(supported);
-      }
+    const auto it = std::find(mcp::kSupportedProtocolVersions.begin(),
+                              mcp::kSupportedProtocolVersions.end(), view);
+    if (it != mcp::kSupportedProtocolVersions.end()) {
+      return QString::fromLatin1(*it);
     }
   }
   return QString::fromLatin1(mcp::kProtocolVersion);
