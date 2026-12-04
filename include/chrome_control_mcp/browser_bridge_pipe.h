@@ -229,9 +229,14 @@ public:
   /// The result of one command/reply exchange.
   struct Exchange {
     bool ok{false};
+    bool cancelled{false};
     QJsonObject reply;
     QString error;
   };
+
+  /// Callback invoked on the pipe connection thread whenever the extension
+  /// sends a `{type:"progress", ...}` beat during an in-flight command.
+  using ProgressCallback = std::function<void(const QJsonObject &)>;
 
   /// Why a pipe frame read stopped short (used internally across platform TUs).
   enum class ReadEnd : std::uint8_t {
@@ -239,7 +244,8 @@ public:
     Silent,
     Closed,
     Malformed,
-    Cancelled
+    Cancelled,
+    Aborted
   };
 
   /// Non-consuming idle peer probe state (used internally across platform TUs).
@@ -304,13 +310,24 @@ public:
   /// correlated reply -- with one profile, to the connection. Call from a
   /// single thread only (the MCP thread); the server serves one op at a time.
   /// Returns ok == false with a reason when no relay is connected, on a
-  /// deadline (the connection is reset), or on a framing error.
-  [[nodiscard]] Exchange sendCommandAwaitReply(const QJsonObject &frame);
+  /// deadline (the connection is reset), on caller cancellation, or on a
+  /// framing error.
+  [[nodiscard]] Exchange
+  sendCommandAwaitReply(const QJsonObject &frame,
+                        ProgressCallback on_progress = {});
 
   /// The same, to the connection @p connection_id (see connections()); a
   /// connection that has gone is reported as not connected.
-  [[nodiscard]] Exchange sendCommandAwaitReply(quint64 connection_id,
-                                               const QJsonObject &frame);
+  [[nodiscard]] Exchange
+  sendCommandAwaitReply(quint64 connection_id, const QJsonObject &frame,
+                        ProgressCallback on_progress = {});
+
+  /// Cancel any currently in-flight command exchange across live connections.
+  /// Safe to call from any thread (e.g. an MCP stdio reader thread handling
+  /// `notifications/cancelled`). Wakes the blocked pipe read immediately,
+  /// forwards `{type:"cancel"}` to the extension, and returns a cancelled
+  /// Exchange from sendCommandAwaitReply().
+  void cancelInFlight();
 
   [[nodiscard]] QString pipeName() const { return pipe_name_; }
   [[nodiscard]] QString token() const { return token_; }
@@ -333,6 +350,9 @@ private:
     NativeIpcHandle handle{kInvalidNativeIpcHandle};
 #ifdef Q_OS_WIN
     void *io_event{nullptr};
+    void *cancel_event{nullptr};
+#else
+    int cancel_pipe[2]{-1, -1};
 #endif
     std::thread thread;
     bool live{false};     ///< Admitted, and its relay not yet known gone.
@@ -343,8 +363,10 @@ private:
     bool has_request{false};
     bool in_flight{
         false}; ///< True from request submission until response return.
+    bool cancel_requested{false};
     bool has_response{false};
     QJsonObject request_frame;
+    ProgressCallback progress_callback;
     Exchange response;
   };
   using ConnectionPtr = std::shared_ptr<Connection>;
@@ -357,11 +379,15 @@ private:
   // The acceptor: waits for each relay and hands it to a thread of its own,
   // so a slow handshake never holds up the next one.
   void run();
-  // Platform primitives for connection I/O and teardown, called only on the
-  // connection's own thread (shared protocol state machine lives in
-  // browser_bridge_pipe_common.cpp).
-#ifdef Q_OS_WIN
+  // Platform primitives for connection I/O and teardown (shared protocol state
+  // machine lives in browser_bridge_pipe_common.cpp).
   static void initConnectionIo(Connection &connection);
+  // Called under mutex_ to wake / reset / tear down per-connection cancel
+  // signaling without racing closeConnectionCancel().
+  static void signalConnectionCancel(Connection &connection);
+  static void resetConnectionCancel(Connection &connection);
+  static void closeConnectionCancel(Connection &connection);
+#ifdef Q_OS_WIN
   void lingerOnRefusal(const Connection &connection) const;
 #endif
   static void closeConnectionHandle(Connection &connection);
@@ -370,7 +396,8 @@ private:
   [[nodiscard]] bool readPipeFrame(
       const Connection &connection, ReadBudget *budget, QJsonObject *out,
       ReadEnd *end = nullptr,
-      quint32 max_bytes = static_cast<quint32>(kMaxNativeMessageBytes)) const;
+      quint32 max_bytes = static_cast<quint32>(kMaxNativeMessageBytes),
+      bool honor_cancel = false) const;
   [[nodiscard]] bool writePipeFrame(const Connection &connection,
                                     const QJsonObject &message,
                                     int timeout_ms) const;
@@ -384,15 +411,15 @@ private:
   // gone or has spoken unprompted.
   void serveConnected(Connection &connection);
   // Read the reply to @p request, reading past the progress beats the extension
-  // sends while it is still working. Each beat restarts the silence budget;
-  // max_exchange_ms bounds the whole wait regardless. False with @p why set
-  // when either budget is spent, saying WHICH -- silence and a command that ran
-  // too long are different faults and want different answers from the caller.
-  // @p timed_out (when non-null) is set to true only when the wait ended by
-  // timeout/ceiling rather than peer close, malformed frame, or shutdown.
+  // sends while it is still working. Each beat restarts the silence budget and
+  // forwards to @p on_progress when set; max_exchange_ms bounds the whole wait
+  // regardless. False with @p why set when either budget is spent, the peer
+  // closed, or caller cancellation aborted the wait.
   [[nodiscard]] bool awaitReply(const Connection &connection,
                                 const QJsonObject &request, QJsonObject *reply,
-                                QString *why, bool *timed_out = nullptr) const;
+                                QString *why, bool *timed_out = nullptr,
+                                bool *aborted = nullptr,
+                                const ProgressCallback &on_progress = {}) const;
   // Verifies the peer on @p handle and, when the Chrome-ancestor check is on,
   // says which Chrome process started it.
   bool verifyPeer(NativeIpcHandle handle, quint64 *browser_pid,

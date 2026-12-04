@@ -12,8 +12,11 @@
 #include <QJsonObject>
 #include <QString>
 
+#include <atomic>
 #include <chrono>
+#include <functional>
 #include <map>
+#include <memory>
 #include <optional>
 #include <utility>
 
@@ -107,12 +110,26 @@ public:
     relay_attach_wait_ = wait;
   }
 
+  /// Cooperative progress and cancellation hooks for one invoke() call.
+  struct CallOptions {
+    std::function<void(double progress, std::optional<double> total,
+                       const QString &message)>
+        on_progress;
+    std::shared_ptr<std::atomic<bool>> cancelled;
+  };
+
   /// Execute one browser tool call end-to-end and return the MCP text result.
   /// Any refusal (not connected / busy / stale ref / bad args) or transport
   /// failure comes back as an is_error ToolResult the model can read, never a
   /// throw.
   [[nodiscard]] ToolResult invoke(const QString &name,
-                                  const QJsonObject &arguments);
+                                  const QJsonObject &arguments,
+                                  const CallOptions &call_options = {});
+
+  /// Cancel any currently in-flight browser command on the underlying bridge
+  /// pipe. Safe to call from any thread (e.g. an MCP stdio reader thread
+  /// receiving `notifications/cancelled`).
+  void cancelActiveCommand() { pipe_.cancelInFlight(); }
 
   /// The version notice of every connection not yet told, the first time it
   /// is asked for after that connection was made, and empty every other time
@@ -199,7 +216,10 @@ private:
   /// upload, which is several commands for one tool call.
   [[nodiscard]] ToolResult
   exchange(quint64 id, const browser::BrowserBridgeSession::Outgoing &outgoing,
-           QJsonObject *reply_payload = nullptr);
+           QJsonObject *reply_payload = nullptr, bool forward_beats = true);
+
+  /// True iff the active invoke() call has been cooperatively cancelled.
+  [[nodiscard]] bool isCancelled() const;
 
   /// A tool call that carries files -- browser_upload, and browser_clipboard
   /// writing files: read the named files here, send their bytes as bridge-
@@ -243,6 +263,7 @@ private:
   quint64 last_route_{0};
   /// Distinguishes one call's files from another's in the extension's buffer.
   quint64 upload_counter_{0};
+  const CallOptions *active_call_options_{nullptr};
   bool started_{false};
   /// When this server last published its rendezvous record (start()), and
   /// when a tool call last found a relay attached. The relay can drop between

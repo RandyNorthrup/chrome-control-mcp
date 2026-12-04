@@ -411,6 +411,8 @@ private slots:
   void otherBrowser_isRefusedOnlyWhileItsChromeRuns();
   void olderRelay_isServedOnlyAloneFromItsChrome();
   void waitForClientConnected_wakesPromptlyOnConnect();
+  void progressBeats_invokeCallbackInOrder();
+  void cancelInFlight_abortsForwardsCancelAndKeepsConnectionAlive();
 };
 
 void BrowserBridgePipeTests::send_beforeAnyClientReturnsNotConnected() {
@@ -1668,6 +1670,143 @@ void BrowserBridgePipeTests::waitForClientConnected_wakesPromptlyOnConnect() {
   QVERIFY2(timer.elapsed() < 1500,
            qPrintable(QStringLiteral("woke in %1 ms").arg(timer.elapsed())));
   connector.join();
+  server.stop();
+}
+
+void BrowserBridgePipeTests::progressBeats_invokeCallbackInOrder() {
+  QTemporaryDir dir;
+  BrowserBridgePipeServer server(
+      testOptions(dir.filePath(QStringLiteral("r.json")), 5'000));
+  QString error;
+  QVERIFY2(server.start(&error), qPrintable(error));
+
+  const QString name = server.pipeName();
+  const QString token = server.token();
+  JoinedThread peer;
+  peer.thread = std::thread([&] {
+    const NativeIpcHandle handle = connectAndHandshake(name, token);
+    if (handle == kInvalidNativeIpcHandle) {
+      return;
+    }
+    QJsonObject cmd;
+    if (clientRead(handle, &cmd)) {
+      const QString id = cmd.value(QStringLiteral("id")).toString();
+      for (int i = 1; i <= 3; ++i) {
+        (void)clientWrite(
+            handle,
+            QJsonObject{{QStringLiteral("type"), QStringLiteral("progress")},
+                        {QStringLiteral("id"), id},
+                        {QStringLiteral("cmd"), QStringLiteral("waitFor")},
+                        {QStringLiteral("elapsed_ms"), i * 5000}});
+      }
+      (void)clientWrite(
+          handle,
+          QJsonObject{{QStringLiteral("type"), QStringLiteral("result")},
+                      {QStringLiteral("id"), id},
+                      {QStringLiteral("payload"),
+                       QJsonObject{{QStringLiteral("ok"), true}}}});
+    }
+    sleepMilliseconds(100);
+    closeNativeIpcHandle(handle);
+  });
+
+  QVERIFY(waitUntil([&server] { return server.clientConnected(); }, 5000));
+  std::mutex beat_mutex;
+  QList<int> seen_ms;
+  const auto exchange = server.sendCommandAwaitReply(
+      QJsonObject{{QStringLiteral("type"), QStringLiteral("command")},
+                  {QStringLiteral("id"), QStringLiteral("prog-1")},
+                  {QStringLiteral("cmd"), QStringLiteral("waitFor")}},
+      [&](const QJsonObject &beat) {
+        const std::lock_guard<std::mutex> lock(beat_mutex);
+        seen_ms.append(beat.value(QStringLiteral("elapsed_ms")).toInt());
+      });
+  QVERIFY2(exchange.ok, qPrintable(exchange.error));
+  QCOMPARE(seen_ms, (QList<int>{5000, 10000, 15000}));
+  server.stop();
+}
+
+void BrowserBridgePipeTests::
+    cancelInFlight_abortsForwardsCancelAndKeepsConnectionAlive() {
+  QTemporaryDir dir;
+  BrowserBridgePipeServer server(
+      testOptions(dir.filePath(QStringLiteral("r.json")), 30'000));
+  QString error;
+  QVERIFY2(server.start(&error), qPrintable(error));
+
+  const QString name = server.pipeName();
+  const QString token = server.token();
+  std::atomic<bool> saw_first_cmd{false};
+  std::atomic<bool> saw_cancel{false};
+  JoinedThread peer;
+  peer.thread = std::thread([&] {
+    const NativeIpcHandle handle = connectAndHandshake(name, token);
+    if (handle == kInvalidNativeIpcHandle) {
+      return;
+    }
+    QJsonObject first;
+    if (!clientRead(handle, &first)) {
+      closeNativeIpcHandle(handle);
+      return;
+    }
+    saw_first_cmd.store(true);
+    // Wait for server's cancel frame, then send the cancelled command's error
+    // reply (matching Chrome extension handleCommand semantics).
+    QJsonObject cancel_frame;
+    if (clientRead(handle, &cancel_frame) &&
+        cancel_frame.value(QStringLiteral("type")).toString() ==
+            QLatin1String("cancel")) {
+      saw_cancel.store(true);
+      (void)clientWrite(
+          handle,
+          QJsonObject{{QStringLiteral("type"), QStringLiteral("error")},
+                      {QStringLiteral("id"), first.value(QStringLiteral("id"))},
+                      {QStringLiteral("error"), QStringLiteral("cancelled")}});
+    }
+    // Verify the SAME connection stays alive and serves a follow-up command.
+    QJsonObject second;
+    if (clientRead(handle, &second)) {
+      (void)clientWrite(
+          handle,
+          QJsonObject{
+              {QStringLiteral("type"), QStringLiteral("result")},
+              {QStringLiteral("id"), second.value(QStringLiteral("id"))},
+              {QStringLiteral("payload"),
+               QJsonObject{{QStringLiteral("ok"), true}}}});
+    }
+    sleepMilliseconds(100);
+    closeNativeIpcHandle(handle);
+  });
+
+  QVERIFY(waitUntil([&server] { return server.clientConnected(); }, 5000));
+  JoinedThread canceller;
+  canceller.thread = std::thread([&] {
+    if (waitUntil([&] { return saw_first_cmd.load(); }, 5000)) {
+      sleepMilliseconds(30);
+      server.cancelInFlight();
+    }
+  });
+
+  QElapsedTimer timer;
+  timer.start();
+  const auto cancelled = server.sendCommandAwaitReply(
+      QJsonObject{{QStringLiteral("type"), QStringLiteral("command")},
+                  {QStringLiteral("id"), QStringLiteral("c-1")},
+                  {QStringLiteral("cmd"), QStringLiteral("waitFor")}});
+  QVERIFY(!cancelled.ok);
+  QVERIFY(cancelled.cancelled);
+  QVERIFY2(
+      timer.elapsed() < 5000,
+      qPrintable(QStringLiteral("cancelled in %1 ms").arg(timer.elapsed())));
+  QVERIFY(saw_cancel.load());
+  QVERIFY(server.clientConnected());
+
+  // Next command succeeds immediately on the same live connection!
+  const auto followup =
+      server.sendCommandAwaitReply(commandFrame(QStringLiteral("c-2")));
+  QVERIFY2(followup.ok, qPrintable(followup.error));
+  QCOMPARE(followup.reply.value(QStringLiteral("id")).toString(),
+           QStringLiteral("c-2"));
   server.stop();
 }
 

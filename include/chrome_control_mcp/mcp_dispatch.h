@@ -6,7 +6,11 @@
 #include "chrome_control_mcp/mcp_tools.h"
 
 #include <QJsonObject>
+#include <QJsonValue>
 
+#include <atomic>
+#include <functional>
+#include <memory>
 #include <optional>
 
 /// @file mcp_dispatch.h
@@ -55,6 +59,30 @@ struct McpServerPolicy {
 /// CHROME_CONTROL_MCP_TOOLSET=core.
 [[nodiscard]] bool mcpToolIsCore(const QString &tool_name);
 
+/// Standard MCP 2025 ToolAnnotations (`title`, `readOnlyHint`,
+/// `destructiveHint`, `idempotentHint`, `openWorldHint`) for @p tool_name.
+/// `readOnlyHint` is always derived directly from mcpToolIsReadOnly so the
+/// advertised hint and server-side read-only lockdown can never diverge.
+[[nodiscard]] QJsonObject mcpToolAnnotations(const QString &tool_name);
+
+/// Build an MCP `notifications/progress` JSON-RPC 2.0 notification object.
+[[nodiscard]] QJsonObject
+makeProgressNotification(const QJsonValue &progress_token, double progress,
+                         std::optional<double> total = std::nullopt,
+                         const QString &message = {});
+
+/// Per-call cooperative progress and cancellation context for handleRequest().
+/// All fields are optional so existing single-threaded callers and unit tests
+/// can omit it with zero overhead.
+struct McpCallContext {
+  /// Thread-safe callback invoked when the server emits a JSON-RPC
+  /// notification (such as `notifications/progress`) during a tool call.
+  std::function<void(const QJsonObject &notification)> send_notification;
+  /// Shared cancellation flag flipped to true when the client sends
+  /// `notifications/cancelled` targeting this request.
+  std::shared_ptr<std::atomic<bool>> cancelled;
+};
+
 /// Mask the secret assignments this scrubber models
 /// (password/pwd/secret/token/api key/access key/client secret/bearer, in
 /// `key=value`, `key: value` and quoted-JSON shapes) in @p text. Best-effort by
@@ -97,6 +125,7 @@ mcpValidateArgsAgainstSchema(const QJsonObject &input_schema,
 /// error.
 [[nodiscard]] std::optional<QJsonObject>
 handleRequest(const QJsonObject &request, BrowserControl *browser = nullptr,
-              const McpServerPolicy &policy = {});
+              const McpServerPolicy &policy = {},
+              const McpCallContext &call_ctx = {});
 
 } // namespace chrome_control_mcp

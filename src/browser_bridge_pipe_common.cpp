@@ -270,7 +270,8 @@ void BrowserBridgePipeServer::reapFinished() {
 }
 
 BrowserBridgePipeServer::Exchange
-BrowserBridgePipeServer::sendCommandAwaitReply(const QJsonObject &frame) {
+BrowserBridgePipeServer::sendCommandAwaitReply(const QJsonObject &frame,
+                                               ProgressCallback on_progress) {
   quint64 id = 0;
   {
     const std::lock_guard<std::mutex> lock(mutex_);
@@ -279,12 +280,13 @@ BrowserBridgePipeServer::sendCommandAwaitReply(const QJsonObject &frame) {
       id = newest->id;
     }
   }
-  return sendCommandAwaitReply(id, frame);
+  return sendCommandAwaitReply(id, frame, std::move(on_progress));
 }
 
 BrowserBridgePipeServer::Exchange
 BrowserBridgePipeServer::sendCommandAwaitReply(quint64 connection_id,
-                                               const QJsonObject &frame) {
+                                               const QJsonObject &frame,
+                                               ProgressCallback on_progress) {
   std::unique_lock<std::mutex> lock(mutex_);
   const auto found =
       std::find_if(connections_.cbegin(), connections_.cend(),
@@ -295,11 +297,13 @@ BrowserBridgePipeServer::sendCommandAwaitReply(quint64 connection_id,
       found != connections_.cend() ? *found : nullptr;
   if (!connection || !running_) {
     return {.ok = false,
+            .cancelled = false,
             .reply = {},
             .error = QStringLiteral("Browser not connected.")};
   }
   if (connection->has_request || connection->in_flight) {
     return {.ok = false,
+            .cancelled = false,
             .reply = {},
             .error =
                 QStringLiteral("A browser action is already in progress.")};
@@ -310,6 +314,9 @@ BrowserBridgePipeServer::sendCommandAwaitReply(quint64 connection_id,
   // simply held to the plain silence budget, as it always was.
   connection->request_frame = frame;
   connection->request_frame.insert(QStringLiteral("progress"), true);
+  connection->progress_callback = std::move(on_progress);
+  connection->cancel_requested = false;
+  resetConnectionCancel(*connection);
   connection->has_request = true;
   connection->in_flight = true;
   connection->has_response = false;
@@ -332,6 +339,7 @@ BrowserBridgePipeServer::sendCommandAwaitReply(quint64 connection_id,
     result = std::move(connection->response);
   } else {
     result = Exchange{.ok = false,
+                      .cancelled = false,
                       .reply = {},
                       .error = QStringLiteral(
                           "Browser connection closed before it replied.")};
@@ -340,10 +348,23 @@ BrowserBridgePipeServer::sendCommandAwaitReply(quint64 connection_id,
   // connection slot does not pin 12-18 MB of JSON in RAM between commands.
   connection->response = {};
   connection->request_frame = {};
+  connection->progress_callback = {};
+  connection->cancel_requested = false;
   connection->has_request = false;
   connection->in_flight = false;
   connection->has_response = false;
   return result;
+}
+
+void BrowserBridgePipeServer::cancelInFlight() {
+  const std::lock_guard<std::mutex> lock(mutex_);
+  for (const ConnectionPtr &connection : connections_) {
+    if (connection->live && connection->in_flight) {
+      connection->cancel_requested = true;
+      signalConnectionCancel(*connection);
+    }
+  }
+  cv_.notify_all();
 }
 
 QString bridgeLabelOrEmpty(const QJsonValue &value, int max_chars) {
@@ -449,6 +470,8 @@ QString endedText(BrowserBridgePipeServer::ReadEnd end, const QString &cmd,
     return QStringLiteral(
                "the server stopped while waiting for the browser's reply to %1")
         .arg(cmd);
+  case ReadEnd::Aborted:
+    return QStringLiteral("Request cancelled.");
   case ReadEnd::Complete:
   case ReadEnd::Silent:
     break;
@@ -460,15 +483,16 @@ QString endedText(BrowserBridgePipeServer::ReadEnd end, const QString &cmd,
 } // namespace
 
 void BrowserBridgePipeServer::serveConnection(const ConnectionPtr &connection) {
-#ifdef Q_OS_WIN
   initConnectionIo(*connection);
-#endif
   if (handshake(*connection)) {
     serveConnected(*connection);
   }
   {
+    // Close per-connection cancel handles under mutex_ right as live becomes
+    // false so cancelInFlight() never signals a closed handle or fd.
     const std::lock_guard<std::mutex> lock(mutex_);
     connection->live = false;
+    closeConnectionCancel(*connection);
   }
   cv_.notify_all(); // wake a sender waiting on this connection: it has ended
   closeConnectionHandle(*connection);
@@ -576,27 +600,52 @@ void BrowserBridgePipeServer::serveConnected(Connection &connection) {
       continue;
     }
     const QJsonObject request = std::move(connection.request_frame);
+    const ProgressCallback on_progress =
+        std::move(connection.progress_callback);
+    const bool cancelled_before_send = connection.cancel_requested;
     connection.request_frame = {};
+    connection.progress_callback = {};
     connection.has_request = false;
+    if (cancelled_before_send) {
+      connection.cancel_requested = false;
+      resetConnectionCancel(connection);
+    }
     lock.unlock();
 
     QJsonObject reply;
     Exchange result;
     QString why;
     bool timed_out = false;
-    if (!writePipeFrame(connection, request, options_.io_timeout_ms)) {
+    bool aborted = false;
+    bool keep_alive = false;
+    if (cancelled_before_send) {
+      // Cancelled before writing to the pipe: keep the healthy relay open.
+      result.cancelled = true;
+      result.error = QStringLiteral("Request cancelled.");
+      keep_alive = true;
+    } else if (!writePipeFrame(connection, request, options_.io_timeout_ms)) {
       result.error = QStringLiteral(
           "browser did not accept the command (timeout or reset)");
-    } else if (!awaitReply(connection, request, &reply, &why, &timed_out)) {
+    } else if (!awaitReply(connection, request, &reply, &why, &timed_out,
+                           &aborted, on_progress)) {
       result.error = why;
-      // Send a best-effort cancel only when the peer timed out (not when it
-      // already closed or the server is stopping), then drain any already
-      // queued progress beats until the cancelled reply arrives or the short
-      // drain budget elapses.
-      if (timed_out && writePipeFrame(connection,
-                                      QJsonObject{{QStringLiteral("type"),
-                                                   QStringLiteral("cancel")}},
-                                      kCancelWriteBudgetMs)) {
+      result.cancelled = aborted;
+      if (aborted) {
+        // Clear the per-connection abort signal before forwarding cancel and
+        // draining the extension's reply so the drain itself is not aborted.
+        const std::lock_guard<std::mutex> cancel_lock(mutex_);
+        connection.cancel_requested = false;
+        resetConnectionCancel(connection);
+      }
+      // Send a best-effort cancel when the peer timed out OR the MCP caller
+      // cancelled the request, then drain queued progress beats until the
+      // extension's single reply arrives or the short drain budget elapses.
+      bool drained_reply = false;
+      if ((timed_out || aborted) &&
+          writePipeFrame(
+              connection,
+              QJsonObject{{QStringLiteral("type"), QStringLiteral("cancel")}},
+              kCancelWriteBudgetMs)) {
         const auto drain_end = std::chrono::steady_clock::now() +
                                std::chrono::milliseconds(kCancelDrainBudgetMs);
         for (int drained = 0; drained < kMaxCancelDrainFrames; ++drained) {
@@ -607,37 +656,46 @@ void BrowserBridgePipeServer::serveConnected(Connection &connection) {
           ReadBudget drain_budget{.timeout_ms = left,
                                   .absolute_end = drain_end};
           QJsonObject discarded;
-          if (!readPipeFrame(connection, &drain_budget, &discarded) ||
-              discarded.value(QStringLiteral("type")).toString() !=
-                  QLatin1String("progress")) {
+          if (!readPipeFrame(connection, &drain_budget, &discarded)) {
+            break;
+          }
+          if (discarded.value(QStringLiteral("type")).toString() !=
+              QLatin1String("progress")) {
+            drained_reply = true;
             break;
           }
         }
       }
+      // Keep the connection open when a caller-cancelled command cleanly
+      // drained the extension's reply; tear down on timeouts or unsynced pipes.
+      keep_alive = aborted && drained_reply;
     } else {
       result.ok = true;
       result.reply = std::move(reply);
+      keep_alive = true;
     }
 
     lock.lock();
     connection.response = std::move(result);
     connection.has_response = true;
-    const bool keep_alive = connection.response.ok;
     cv_.notify_all();
     lock.unlock();
 
     if (!keep_alive) {
-      return; // I/O failure: tear down this connection
+      return; // I/O failure or unsynced cancel: tear down this connection
     }
   }
 }
 
-bool BrowserBridgePipeServer::awaitReply(const Connection &connection,
-                                         const QJsonObject &request,
-                                         QJsonObject *reply, QString *why,
-                                         bool *timed_out) const {
+bool BrowserBridgePipeServer::awaitReply(
+    const Connection &connection, const QJsonObject &request,
+    QJsonObject *reply, QString *why, bool *timed_out, bool *aborted,
+    const ProgressCallback &on_progress) const {
   if (timed_out != nullptr) {
     *timed_out = false;
+  }
+  if (aborted != nullptr) {
+    *aborted = false;
   }
   const auto started = std::chrono::steady_clock::now();
   const auto absolute_end =
@@ -670,12 +728,16 @@ bool BrowserBridgePipeServer::awaitReply(const Connection &connection,
     ReadBudget budget{.timeout_ms = budget_ms,
                       .refresh_ms = options_.io_timeout_ms,
                       .absolute_end = absolute_end};
-    if (!readPipeFrame(connection, &budget, reply, &end)) {
+    if (!readPipeFrame(connection, &budget, reply, &end,
+                       static_cast<quint32>(kMaxNativeMessageBytes), true)) {
       if (budget.hit_ceiling) {
         ceiling_bounds_read = true;
       }
       if (timed_out != nullptr) {
         *timed_out = (end == ReadEnd::Silent);
+      }
+      if (aborted != nullptr) {
+        *aborted = (end == ReadEnd::Aborted);
       }
       *why = whyItEnded();
       return false;
@@ -685,6 +747,9 @@ bool BrowserBridgePipeServer::awaitReply(const Connection &connection,
       return true;
     }
     ++beats;
+    if (on_progress) {
+      on_progress(*reply);
+    }
     if (std::chrono::steady_clock::now() >= absolute_end) {
       ceiling_bounds_read = true;
       end = ReadEnd::Silent;
