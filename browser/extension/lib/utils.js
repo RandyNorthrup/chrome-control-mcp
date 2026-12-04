@@ -11,6 +11,7 @@ import {
   MAX_PROFILE_NAME_CHARS,
   MAX_READ_CHARS,
   RECORDING_SCREENCAST,
+  REDACTED_NETWORK_HEADERS,
   WINDOWS_RESERVED_SEGMENT,
 } from "./constants.js";
 
@@ -603,12 +604,126 @@ export function printNumber(value, isValid, err) {
   return n;
 }
 
+// Sanitize a CDP request/response headers object before storing or returning it:
+// caps header count (40) and value length (256), and redacts sensitive auth/cookie/token headers.
+export function sanitizeHeaders(headersObj) {
+  if (!headersObj || typeof headersObj !== "object") {
+    return {};
+  }
+  const out = {};
+  let count = 0;
+  for (const [rawKey, rawVal] of Object.entries(headersObj)) {
+    if (count >= 40) {
+      break;
+    }
+    const key = String(rawKey).slice(0, 80);
+    const lower = key.toLowerCase();
+    const sensitive =
+      REDACTED_NETWORK_HEADERS.has(lower) ||
+      lower.includes("authorization") ||
+      lower.includes("cookie") ||
+      lower.includes("token") ||
+      lower.includes("secret") ||
+      lower.includes("api-key");
+    const value = sensitive ? "[redacted]" : boundedText(rawVal, 256);
+    Object.defineProperty(out, key, {
+      value,
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
+    count += 1;
+  }
+  return out;
+}
+
+// Compile a caller-supplied url_regex for browser_wait_for with ReDoS guards:
+// rejects overlong patterns, backreferences, and nested quantifiers before creating RegExp.
+export function compileSafeUrlRegex(pattern) {
+  if (typeof pattern !== "string" || pattern.length === 0) {
+    throw new Error("url_regex must be a non-empty string.");
+  }
+  if (pattern.length > 200) {
+    throw new Error("url_regex takes at most 200 characters.");
+  }
+  const groupQuant = [];
+  let inClass = false;
+  for (let i = 0; i < pattern.length; i += 1) {
+    const ch = pattern[i];
+    if (ch === "\\") {
+      const next = pattern[i + 1] || "";
+      if (!inClass && /^[1-9gk]$/.test(next)) {
+        throw new Error("url_regex backreferences are not supported.");
+      }
+      i += 1;
+      continue;
+    }
+    if (ch === "[") {
+      inClass = true;
+      continue;
+    }
+    if (ch === "]" && inClass) {
+      inClass = false;
+      continue;
+    }
+    if (inClass) {
+      continue;
+    }
+    if (ch === "(") {
+      groupQuant.push(false);
+    } else if (ch === ")") {
+      const inner = groupQuant.length > 0 ? groupQuant.pop() : false;
+      const next = pattern[i + 1] || "";
+      const nextIsQuant = next === "+" || next === "*" || next === "{";
+      if (inner && nextIsQuant) {
+        throw new Error("url_regex cannot use nested quantifiers.");
+      }
+      if ((inner || nextIsQuant) && groupQuant.length > 0) {
+        groupQuant[groupQuant.length - 1] = true;
+      }
+    } else if (
+      (ch === "+" || ch === "*" || ch === "{") &&
+      groupQuant.length > 0
+    ) {
+      groupQuant[groupQuant.length - 1] = true;
+    }
+  }
+  try {
+    // Pattern length, backreferences, and nested quantifiers are rejected above.
+    // nosemgrep: javascript.lang.security.audit.detect-non-literal-regexp.detect-non-literal-regexp
+    return new RegExp(pattern, "i");
+  } catch (error) {
+    throw new Error(
+      "Invalid url_regex: " + (error && error.message ? error.message : error),
+      { cause: error },
+    );
+  }
+}
+
 export function printPageOptions(args) {
   const opts = { transferMode: "ReturnAsBase64" };
   if (typeof args.landscape === "boolean") {
     opts.landscape = args.landscape;
   }
   opts.printBackground = args.print_background !== false;
+  if (typeof args.display_header_footer === "boolean") {
+    opts.displayHeaderFooter = args.display_header_footer;
+  }
+  if (typeof args.prefer_css_page_size === "boolean") {
+    opts.preferCSSPageSize = args.prefer_css_page_size;
+  }
+  if (typeof args.header_template === "string") {
+    if (args.header_template.length > 4096) {
+      throw new Error("browser_print header_template exceeds 4096 characters.");
+    }
+    opts.headerTemplate = args.header_template;
+  }
+  if (typeof args.footer_template === "string") {
+    if (args.footer_template.length > 4096) {
+      throw new Error("browser_print footer_template exceeds 4096 characters.");
+    }
+    opts.footerTemplate = args.footer_template;
+  }
   if (args.scale !== undefined && args.scale !== null) {
     opts.scale = printNumber(
       args.scale,
@@ -628,6 +743,22 @@ export function printPageOptions(args) {
       args[argName],
       (n) => n > 0,
       "browser_print " + argName + " must be a positive number of inches.",
+    );
+  }
+  const margins = [
+    ["margin_top", "marginTop"],
+    ["margin_bottom", "marginBottom"],
+    ["margin_left", "marginLeft"],
+    ["margin_right", "marginRight"],
+  ];
+  for (const [argName, optName] of margins) {
+    if (args[argName] === undefined || args[argName] === null) {
+      continue;
+    }
+    opts[optName] = printNumber(
+      args[argName],
+      (n) => n >= 0 && n <= 20,
+      "browser_print " + argName + " must be between 0 and 20 inches.",
     );
   }
   return opts;

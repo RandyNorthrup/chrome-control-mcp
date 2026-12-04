@@ -155,6 +155,7 @@ private slots:
   void renderFind_rejectsReDoSVerbsAndBackreferences();
   void buildCommand_batch5CompoundOptionsAndEnums();
   void buildCommand_batch1v118DiagnosticFiltersAndCatalogDiet();
+  void buildCommand_batch4v118AutomationCompleteness();
 };
 
 void BrowserContractTests::
@@ -662,7 +663,8 @@ void BrowserContractTests::buildCommand_actionSnapshotOnEveryActionTool() {
       QStringLiteral("browser_scroll"),    QStringLiteral("browser_navigate"),
       QStringLiteral("browser_new_tab"),   QStringLiteral("browser_back"),
       QStringLiteral("browser_forward"),   QStringLiteral("browser_reload"),
-      QStringLiteral("browser_fill_form")};
+      QStringLiteral("browser_fill_form"), QStringLiteral("browser_wait_for"),
+      QStringLiteral("browser_select_tab")};
   QSet<QString> offered;
   for (const QJsonValue &tool : browserToolCatalog()) {
     const QJsonObject entry = tool.toObject();
@@ -1925,15 +1927,18 @@ void BrowserContractTests::catalog_tabIdOnExactlyTheTabScopedTools() {
     QCOMPARE(tab_id.value(QStringLiteral("minimum")).toInt(), 1);
   }
   QCOMPARE(advertised, expected);
-  // One short clause, repeated in every tab-scoped schema: why tab_id
-  // matters when agents share a server is the instructions' to say, once.
-  const QString description = properties.value(QStringLiteral("browser_click"))
-                                  .value(QStringLiteral("tab_id"))
-                                  .toObject()
-                                  .value(QStringLiteral("description"))
-                                  .toString();
-  QVERIFY(description.contains(QStringLiteral("browser_new_tab")));
-  QVERIFY(description.size() <= 100);
+  // Injected tab_id stays bare {"type":"integer","minimum":1} for token
+  // efficiency; browser_new_tab's own description documents tab_id usage once.
+  const QJsonArray catalog = browserToolCatalog();
+  QString new_tab_desc;
+  for (const QJsonValue &entry : catalog) {
+    if (entry.toObject().value(QStringLiteral("name")).toString() ==
+        QLatin1String("browser_new_tab")) {
+      new_tab_desc =
+          entry.toObject().value(QStringLiteral("description")).toString();
+    }
+  }
+  QVERIFY(new_tab_desc.contains(QStringLiteral("tab_id")));
 }
 
 void BrowserContractTests::buildCommand_tabIdIsValidatedAndCopied() {
@@ -2624,6 +2629,318 @@ void BrowserContractTests::
       QJsonDocument(browserToolCatalog()).toJson(QJsonDocument::Compact);
   QVERIFY2(json.size() < 26500,
            qPrintable(QStringLiteral("catalog size: %1").arg(json.size())));
+}
+
+void BrowserContractTests::buildCommand_batch4v118AutomationCompleteness() {
+  const QJsonObject refs{
+      {QStringLiteral("e1"),
+       QJsonObject{{QStringLiteral("backendNodeId"), 101},
+                   {QStringLiteral("role"), QStringLiteral("textbox")},
+                   {QStringLiteral("name"), QStringLiteral("Search")}}}};
+
+  // 1. Multi-query browser_find builds cleanly, rejects conflicts, and renders
+  // per-query sections sharing refs from one capture.
+  const ExtensionCommand multi_find = buildExtensionCommand(
+      QStringLiteral("browser_find"),
+      QJsonObject{{QStringLiteral("queries"),
+                   QJsonArray{QStringLiteral("Sign in button"),
+                              QStringLiteral("Search field")}}},
+      {});
+  QVERIFY2(multi_find.ok, qPrintable(multi_find.error));
+  QVERIFY(!buildExtensionCommand(
+               QStringLiteral("browser_find"),
+               QJsonObject{{QStringLiteral("query"), QStringLiteral("Sign in")},
+                           {QStringLiteral("queries"),
+                            QJsonArray{QStringLiteral("Search")}}},
+               {})
+               .ok);
+  QVERIFY(!buildExtensionCommand(
+               QStringLiteral("browser_find"),
+               QJsonObject{{QStringLiteral("queries"), QJsonArray{}}}, {})
+               .ok);
+  const SnapshotView sample_view = renderSnapshot(QJsonObject{
+      {QStringLiteral("url"), QStringLiteral("https://app.test/")},
+      {QStringLiteral("title"), QStringLiteral("App")},
+      {QStringLiteral("nodes"),
+       QJsonArray{
+           QJsonObject{{QStringLiteral("backendNodeId"), 1},
+                       {QStringLiteral("role"), QStringLiteral("button")},
+                       {QStringLiteral("name"), QStringLiteral("Sign in")},
+                       {QStringLiteral("interactable"), true},
+                       {QStringLiteral("visible"), true},
+                       {QStringLiteral("depth"), 0}},
+           QJsonObject{{QStringLiteral("backendNodeId"), 2},
+                       {QStringLiteral("role"), QStringLiteral("textbox")},
+                       {QStringLiteral("name"), QStringLiteral("Search")},
+                       {QStringLiteral("interactable"), true},
+                       {QStringLiteral("visible"), true},
+                       {QStringLiteral("depth"), 0}}}}});
+  chrome_control_mcp::browser::FindQuery multi_q;
+  QCOMPARE(chrome_control_mcp::browser::findQueryFrom(
+               QJsonObject{{QStringLiteral("queries"),
+                            QJsonArray{QStringLiteral("Sign in"),
+                                       QStringLiteral("Search")}}},
+               &multi_q),
+           QString());
+  const QString found_text =
+      chrome_control_mcp::browser::renderFind(sample_view, multi_q);
+  QVERIFY2(found_text.contains(QStringLiteral("[ref=e1]")) &&
+               found_text.contains(QStringLiteral("[ref=e2]")),
+           qPrintable(found_text));
+
+  // 2. Richer browser_wait_for: visible, response_url/status, url_regex, any,
+  // and snapshot:true + snapshot_filter.
+  const ExtensionCommand wait_vis = buildExtensionCommand(
+      QStringLiteral("browser_wait_for"),
+      QJsonObject{
+          {QStringLiteral("selector"), QStringLiteral(".modal")},
+          {QStringLiteral("visible"), true},
+          {QStringLiteral("snapshot"), true},
+          {QStringLiteral("snapshot_filter"), QStringLiteral("interactive")}},
+      {});
+  QVERIFY2(wait_vis.ok, qPrintable(wait_vis.error));
+  QCOMPARE(wait_vis.command.value(QStringLiteral("visible")).toBool(), true);
+  QCOMPARE(wait_vis.command.value(QStringLiteral("snapshot")).toBool(), true);
+  QVERIFY(!wait_vis.command.contains(QStringLiteral("snapshot_filter")));
+  QVERIFY(!buildExtensionCommand(
+               QStringLiteral("browser_wait_for"),
+               QJsonObject{{QStringLiteral("text"), QStringLiteral("hi")},
+                           {QStringLiteral("visible"), true}},
+               {})
+               .ok);
+  const ExtensionCommand wait_resp = buildExtensionCommand(
+      QStringLiteral("browser_wait_for"),
+      QJsonObject{{QStringLiteral("response_url"), QStringLiteral("/api/save")},
+                  {QStringLiteral("response_status"), 201}},
+      {});
+  QVERIFY2(wait_resp.ok, qPrintable(wait_resp.error));
+  QVERIFY(!buildExtensionCommand(QStringLiteral("browser_wait_for"),
+                                 QJsonObject{{QStringLiteral("response_url"),
+                                              QStringLiteral("/api/save")},
+                                             {QStringLiteral("absent"), true}},
+                                 {})
+               .ok);
+  QVERIFY(buildExtensionCommand(QStringLiteral("browser_wait_for"),
+                                QJsonObject{{QStringLiteral("url_regex"),
+                                             QStringLiteral("/items/[0-9]+$")}},
+                                {})
+              .ok);
+  QVERIFY(!buildExtensionCommand(QStringLiteral("browser_wait_for"),
+                                 QJsonObject{{QStringLiteral("url_regex"),
+                                              QStringLiteral("(a+)+$")}},
+                                 {})
+               .ok);
+  const ExtensionCommand wait_any = buildExtensionCommand(
+      QStringLiteral("browser_wait_for"),
+      QJsonObject{
+          {QStringLiteral("any"),
+           QJsonArray{
+               QJsonObject{{QStringLiteral("text"), QStringLiteral("Done")}},
+               QJsonObject{{QStringLiteral("response_url"),
+                            QStringLiteral("/api/done")},
+                           {QStringLiteral("response_status"), 200}}}}},
+      {});
+  QVERIFY2(wait_any.ok, qPrintable(wait_any.error));
+  QVERIFY(buildExtensionCommand(QStringLiteral("browser_select_tab"),
+                                QJsonObject{{QStringLiteral("tab_id"), 5},
+                                            {QStringLiteral("snapshot"), true}},
+                                {})
+              .ok);
+
+  // 3. Horizontal scroll + scroll-to-edge.
+  QVERIFY(buildExtensionCommand(
+              QStringLiteral("browser_scroll"),
+              QJsonObject{{QStringLiteral("direction"), QStringLiteral("left")},
+                          {QStringLiteral("amount"), 200}},
+              {})
+              .ok);
+  QVERIFY(buildExtensionCommand(
+              QStringLiteral("browser_scroll"),
+              QJsonObject{{QStringLiteral("to"), QStringLiteral("bottom")}}, {})
+              .ok);
+  QVERIFY(!buildExtensionCommand(
+               QStringLiteral("browser_scroll"),
+               QJsonObject{{QStringLiteral("to"), QStringLiteral("top")},
+                           {QStringLiteral("direction"), QStringLiteral("up")}},
+               {})
+               .ok);
+
+  // 4. browser_download actions: list / wait / download.
+  QVERIFY(buildExtensionCommand(
+              QStringLiteral("browser_download"),
+              QJsonObject{{QStringLiteral("action"), QStringLiteral("list")}},
+              {})
+              .ok);
+  QVERIFY(buildExtensionCommand(
+              QStringLiteral("browser_download"),
+              QJsonObject{{QStringLiteral("action"), QStringLiteral("wait")},
+                          {QStringLiteral("download_id"), 42}},
+              {})
+              .ok);
+  QVERIFY(!buildExtensionCommand(
+               QStringLiteral("browser_download"),
+               QJsonObject{
+                   {QStringLiteral("action"), QStringLiteral("list")},
+                   {QStringLiteral("url"), QStringLiteral("https://a.test/f")}},
+               {})
+               .ok);
+
+  // 5. Network detail, box computed_styles, emulate extensions.
+  QVERIFY(buildExtensionCommand(QStringLiteral("browser_network"),
+                                QJsonObject{{QStringLiteral("request_id"),
+                                             QStringLiteral("req-42")}},
+                                {})
+              .ok);
+  const ExtensionCommand box_styles = buildExtensionCommand(
+      QStringLiteral("browser_box"),
+      QJsonObject{{QStringLiteral("ref"), QStringLiteral("e1")},
+                  {QStringLiteral("computed_styles"),
+                   QJsonArray{QStringLiteral("Display"),
+                              QStringLiteral("pointer-events")}}},
+      refs);
+  QVERIFY2(box_styles.ok, qPrintable(box_styles.error));
+  QCOMPARE(box_styles.command.value(QStringLiteral("computed_styles"))
+               .toArray()
+               .at(0)
+               .toString(),
+           QStringLiteral("display"));
+  QVERIFY(!buildExtensionCommand(
+               QStringLiteral("browser_box"),
+               QJsonObject{{QStringLiteral("ref"), QStringLiteral("e1")},
+                           {QStringLiteral("computed_styles"),
+                            QJsonArray{QStringLiteral("--custom-secret")}}},
+               refs)
+               .ok);
+  const ExtensionCommand emu = buildExtensionCommand(
+      QStringLiteral("browser_emulate"),
+      QJsonObject{
+          {QStringLiteral("color_scheme"), QStringLiteral("dark")},
+          {QStringLiteral("reduced_motion"), QStringLiteral("reduce")},
+          {QStringLiteral("media"), QStringLiteral("print")},
+          {QStringLiteral("geolocation"),
+           QJsonObject{{QStringLiteral("latitude"), 37.77},
+                       {QStringLiteral("longitude"), -122.42}}},
+          {QStringLiteral("timezone_id"), QStringLiteral("America/New_York")},
+          {QStringLiteral("locale"), QStringLiteral("en-US")},
+          {QStringLiteral("offline"), false},
+          {QStringLiteral("network_preset"), QStringLiteral("fast_3g")},
+          {QStringLiteral("cpu_throttle"), 4}},
+      {});
+  QVERIFY2(emu.ok, qPrintable(emu.error));
+  QVERIFY(!buildExtensionCommand(
+               QStringLiteral("browser_emulate"),
+               QJsonObject{{QStringLiteral("geolocation"),
+                            QJsonObject{{QStringLiteral("latitude"), 95.0},
+                                        {QStringLiteral("longitude"), 0.0}}}},
+               {})
+               .ok);
+
+  // 6. Input, reload, print/screenshot filename, tabs, group tab_ids, window,
+  // clipboard include_image.
+  QVERIFY(buildExtensionCommand(
+              QStringLiteral("browser_type"),
+              QJsonObject{{QStringLiteral("ref"), QStringLiteral("e1")},
+                          {QStringLiteral("text"), QStringLiteral("abc")},
+                          {QStringLiteral("keystroke"), true},
+                          {QStringLiteral("delay_ms"), 25}},
+              refs)
+              .ok);
+  QVERIFY(!buildExtensionCommand(
+               QStringLiteral("browser_type"),
+               QJsonObject{{QStringLiteral("ref"), QStringLiteral("e1")},
+                           {QStringLiteral("text"), QString(200, 'a')},
+                           {QStringLiteral("delay_ms"), 200}},
+               refs)
+               .ok);
+  QVERIFY(buildExtensionCommand(
+              QStringLiteral("browser_press_key"),
+              QJsonObject{{QStringLiteral("keys"), QStringLiteral("F5")},
+                          {QStringLiteral("state"), QStringLiteral("down")}},
+              {})
+              .ok);
+  QVERIFY(
+      buildExtensionCommand(QStringLiteral("browser_reload"),
+                            QJsonObject{{QStringLiteral("ignore_cache"), true},
+                                        {QStringLiteral("wait_until"),
+                                         QStringLiteral("domcontentloaded")}},
+                            {})
+          .ok);
+  const ExtensionCommand print_cmd = buildExtensionCommand(
+      QStringLiteral("browser_print"),
+      QJsonObject{
+          {QStringLiteral("margin_top"), 0.5},
+          {QStringLiteral("display_header_footer"), true},
+          {QStringLiteral("header_template"), QStringLiteral("<b>H</b>")},
+          {QStringLiteral("prefer_css_page_size"), true},
+          {QStringLiteral("filename"), QStringLiteral("invoice.pdf")}},
+      {});
+  QVERIFY2(print_cmd.ok, qPrintable(print_cmd.error));
+  QVERIFY(!print_cmd.command.contains(QStringLiteral("filename")));
+  QVERIFY(!buildExtensionCommand(QStringLiteral("browser_print"),
+                                 QJsonObject{{QStringLiteral("filename"),
+                                              QStringLiteral("../escape.pdf")}},
+                                 {})
+               .ok);
+  const ExtensionCommand shot_named = buildExtensionCommand(
+      QStringLiteral("browser_screenshot"),
+      QJsonObject{{QStringLiteral("purpose"), QStringLiteral("presentation")},
+                  {QStringLiteral("filename"), QStringLiteral("hero.png")}},
+      {});
+  QVERIFY2(shot_named.ok, qPrintable(shot_named.error));
+  QVERIFY(!shot_named.command.contains(QStringLiteral("filename")));
+  QVERIFY(!buildExtensionCommand(
+               QStringLiteral("browser_screenshot"),
+               QJsonObject{
+                   {QStringLiteral("purpose"), QStringLiteral("view")},
+                   {QStringLiteral("filename"), QStringLiteral("hero.png")}},
+               {})
+               .ok);
+  QVERIFY(buildExtensionCommand(
+              QStringLiteral("browser_group_tabs"),
+              QJsonObject{{QStringLiteral("tab_ids"), QJsonArray{11, 12}},
+                          {QStringLiteral("title"), QStringLiteral("Work")}},
+              {})
+              .ok);
+  QVERIFY(
+      !buildExtensionCommand(
+           QStringLiteral("browser_group_tabs"),
+           QJsonObject{{QStringLiteral("tab_ids"), QJsonArray{11}},
+                       {QStringLiteral("tab_indices"), QStringLiteral("0")}},
+           {})
+           .ok);
+  QVERIFY(buildExtensionCommand(
+              QStringLiteral("browser_tabs"),
+              QJsonObject{{QStringLiteral("all_windows"), true}}, {})
+              .ok);
+  QVERIFY(buildExtensionCommand(
+              QStringLiteral("browser_window"),
+              QJsonObject{{QStringLiteral("action"), QStringLiteral("resize")},
+                          {QStringLiteral("window_id"), 1},
+                          {QStringLiteral("width"), 1280},
+                          {QStringLiteral("height"), 800}},
+              {})
+              .ok);
+  QVERIFY(
+      buildExtensionCommand(
+          QStringLiteral("browser_window"),
+          QJsonObject{{QStringLiteral("action"), QStringLiteral("state")},
+                      {QStringLiteral("window_id"), 1},
+                      {QStringLiteral("state"), QStringLiteral("maximized")}},
+          {})
+          .ok);
+  QVERIFY(buildExtensionCommand(
+              QStringLiteral("browser_clipboard"),
+              QJsonObject{{QStringLiteral("action"), QStringLiteral("read")},
+                          {QStringLiteral("include_image"), true}},
+              {})
+              .ok);
+  QVERIFY(!buildExtensionCommand(
+               QStringLiteral("browser_clipboard"),
+               QJsonObject{{QStringLiteral("action"), QStringLiteral("write")},
+                           {QStringLiteral("text"), QStringLiteral("hi")},
+                           {QStringLiteral("include_image"), true}},
+               {})
+               .ok);
 }
 
 QTEST_MAIN(BrowserContractTests)

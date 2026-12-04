@@ -8,6 +8,7 @@
 #include <QJsonObject>
 #include <QPair>
 #include <QString>
+#include <QStringList>
 #include <QVector>
 
 /// @file browser_contract.h
@@ -120,11 +121,13 @@ struct Outline {
 };
 
 /// What browser_find looks for: `text` (literal words; with `natural`, a
-/// phrase whose role words become a role filter) or a `regex`, optionally
-/// within one `role`, returning at most `max_results` lines.
+/// phrase whose role words become a role filter), `queries` (1-10 natural
+/// phrases searched against one capture), or a `regex`, optionally within one
+/// `role`, returning at most `max_results` lines per query.
 struct FindQuery {
   QString text;
   bool natural{false};
+  QStringList queries;
   QString regex;
   QString role;
   int max_results{10};

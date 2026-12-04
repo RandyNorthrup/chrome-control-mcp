@@ -53,11 +53,26 @@ constexpr double kMaxExactIntegerDouble = 9.0e15;
 constexpr int kMaxValueChars = 60;
 // Spaces of indentation rendered per outline depth level.
 constexpr int kSpacesPerIndentLevel = 2;
-// The most lines a find returns, and the longest text, pattern or role it
-// takes.
+// The most lines a find returns, the most batched queries, and the longest
+// text, pattern or role it takes.
 constexpr int kMaxFindResults = 20;
+constexpr qsizetype kMaxFindQueries = 10;
 constexpr int kMaxFindTextChars = 200;
 constexpr int kMaxFindRoleChars = 40;
+// Bounds for Batch 4 automation parameters.
+constexpr qsizetype kMaxWaitAnyConditions = 6;
+constexpr qsizetype kMaxComputedStyles = 16;
+constexpr qsizetype kMaxGroupTabIds = 50;
+constexpr int kMaxTypeDelayMs = 200;
+constexpr qsizetype kMaxKeystrokeChars = 2000;
+constexpr qint64 kMaxKeystrokeTotalDelayMs = 25'000;
+constexpr qsizetype kMaxPrintTemplateChars = 4096;
+constexpr qsizetype kMaxOutputFilenameChars = 120;
+constexpr double kMaxPrintMarginInches = 20.0;
+constexpr double kMinCpuThrottle = 1.0;
+constexpr double kMaxCpuThrottle = 20.0;
+constexpr int kMinWindowDim = 100;
+constexpr int kMaxWindowCoord = 32768;
 // How many containers a find result names as its context, and how many near
 // names a find with no match suggests.
 constexpr int kFindContextAncestors = 3;
@@ -401,16 +416,20 @@ QHash<QString, CmdSpec> interactionCommandSpecs() {
         QStringLiteral("required"),
         {{QStringLiteral("text"), QStringLiteral("string"), true},
          {QStringLiteral("clear"), QStringLiteral("bool"), false},
-         {QStringLiteral("submit"), QStringLiteral("bool"), false}}}},
+         {QStringLiteral("submit"), QStringLiteral("bool"), false},
+         {QStringLiteral("keystroke"), QStringLiteral("bool"), false},
+         {QStringLiteral("delay_ms"), QStringLiteral("int"), false}}}},
       {QStringLiteral("browser_press_key"),
        {QStringLiteral("pressKey"),
         QStringLiteral("none"),
-        {{QStringLiteral("keys"), QStringLiteral("string"), true}}}},
+        {{QStringLiteral("keys"), QStringLiteral("string"), true},
+         {QStringLiteral("state"), QStringLiteral("string"), false}}}},
       {QStringLiteral("browser_scroll"),
        {QStringLiteral("scroll"),
         QStringLiteral("optional"),
         {{QStringLiteral("direction"), QStringLiteral("string"), false},
-         {QStringLiteral("amount"), QStringLiteral("int"), false}}}},
+         {QStringLiteral("amount"), QStringLiteral("int"), false},
+         {QStringLiteral("to"), QStringLiteral("string"), false}}}},
       {QStringLiteral("browser_click_at"),
        {QStringLiteral("clickAt"),
         QStringLiteral("none"),
@@ -465,7 +484,8 @@ QHash<QString, CmdSpec> formCommandSpecs() {
         {{QStringLiteral("action"), QStringLiteral("string"), true},
          {QStringLiteral("text"), QStringLiteral("string"), false},
          {QStringLiteral("html"), QStringLiteral("string"), false},
-         {QStringLiteral("plain"), QStringLiteral("bool"), false}}}},
+         {QStringLiteral("plain"), QStringLiteral("bool"), false},
+         {QStringLiteral("include_image"), QStringLiteral("bool"), false}}}},
   };
 }
 
@@ -477,7 +497,10 @@ QHash<QString, CmdSpec> pageAndTabCommandSpecs() {
       {QStringLiteral("browser_forward"),
        {QStringLiteral("forward"), QStringLiteral("none"), {}}},
       {QStringLiteral("browser_reload"),
-       {QStringLiteral("reload"), QStringLiteral("none"), {}}},
+       {QStringLiteral("reload"),
+        QStringLiteral("none"),
+        {{QStringLiteral("ignore_cache"), QStringLiteral("bool"), false},
+         {QStringLiteral("wait_until"), QStringLiteral("string"), false}}}},
       {QStringLiteral("browser_read"),
        {QStringLiteral("read"),
         QStringLiteral("optional"),
@@ -495,12 +518,15 @@ QHash<QString, CmdSpec> pageAndTabCommandSpecs() {
          {QStringLiteral("purpose"), QStringLiteral("string"), false},
          {QStringLiteral("format"), QStringLiteral("string"), false},
          {QStringLiteral("quality"), QStringLiteral("int"), false},
+         {QStringLiteral("filename"), QStringLiteral("string"), false},
          {QStringLiteral("x"), QStringLiteral("int"), false},
          {QStringLiteral("y"), QStringLiteral("int"), false},
          {QStringLiteral("width"), QStringLiteral("int"), false},
          {QStringLiteral("height"), QStringLiteral("int"), false}}}},
       {QStringLiteral("browser_tabs"),
-       {QStringLiteral("listTabs"), QStringLiteral("none"), {}}},
+       {QStringLiteral("listTabs"),
+        QStringLiteral("none"),
+        {{QStringLiteral("all_windows"), QStringLiteral("bool"), false}}}},
       {QStringLiteral("browser_console"),
        {QStringLiteral("console"),
         QStringLiteral("none"),
@@ -516,6 +542,7 @@ QHash<QString, CmdSpec> pageAndTabCommandSpecs() {
          {QStringLiteral("url_contains"), QStringLiteral("string"), false},
          {QStringLiteral("resource_type"), QStringLiteral("string"), false},
          {QStringLiteral("method"), QStringLiteral("string"), false},
+         {QStringLiteral("request_id"), QStringLiteral("string"), false},
          {QStringLiteral("limit"), QStringLiteral("int"), false},
          {QStringLiteral("clear"), QStringLiteral("bool"), false}}}},
       // index is optional only because tab_id is the other way to name the
@@ -562,7 +589,11 @@ QHash<QString, CmdSpec> inspectionCommandSpecs() {
         QStringLiteral("none"),
         {{QStringLiteral("text"), QStringLiteral("string"), false},
          {QStringLiteral("url_contains"), QStringLiteral("string"), false},
+         {QStringLiteral("url_regex"), QStringLiteral("string"), false},
          {QStringLiteral("selector"), QStringLiteral("string"), false},
+         {QStringLiteral("visible"), QStringLiteral("bool"), false},
+         {QStringLiteral("response_url"), QStringLiteral("string"), false},
+         {QStringLiteral("response_status"), QStringLiteral("int"), false},
          {QStringLiteral("network_idle"), QStringLiteral("bool"), false},
          {QStringLiteral("idle_ms"), QStringLiteral("int"), false},
          {QStringLiteral("absent"), QStringLiteral("bool"), false},
@@ -604,6 +635,14 @@ QHash<QString, CmdSpec> renderingCommandSpecs() {
          {QStringLiteral("mobile"), QStringLiteral("bool"), false},
          {QStringLiteral("user_agent"), QStringLiteral("string"), false},
          {QStringLiteral("touch"), QStringLiteral("bool"), false},
+         {QStringLiteral("color_scheme"), QStringLiteral("string"), false},
+         {QStringLiteral("reduced_motion"), QStringLiteral("string"), false},
+         {QStringLiteral("media"), QStringLiteral("string"), false},
+         {QStringLiteral("timezone_id"), QStringLiteral("string"), false},
+         {QStringLiteral("locale"), QStringLiteral("string"), false},
+         {QStringLiteral("offline"), QStringLiteral("bool"), false},
+         {QStringLiteral("network_preset"), QStringLiteral("string"), false},
+         {QStringLiteral("cpu_throttle"), QStringLiteral("number"), false},
          {QStringLiteral("reset"), QStringLiteral("bool"), false}}}},
       {QStringLiteral("browser_print"),
        {QStringLiteral("print"),
@@ -612,8 +651,19 @@ QHash<QString, CmdSpec> renderingCommandSpecs() {
          {QStringLiteral("scale"), QStringLiteral("number"), false},
          {QStringLiteral("paper_width"), QStringLiteral("number"), false},
          {QStringLiteral("paper_height"), QStringLiteral("number"), false},
+         {QStringLiteral("margin_top"), QStringLiteral("number"), false},
+         {QStringLiteral("margin_bottom"), QStringLiteral("number"), false},
+         {QStringLiteral("margin_left"), QStringLiteral("number"), false},
+         {QStringLiteral("margin_right"), QStringLiteral("number"), false},
          {QStringLiteral("print_background"), QStringLiteral("bool"), false},
-         {QStringLiteral("page_ranges"), QStringLiteral("string"), false}}}},
+         {QStringLiteral("display_header_footer"), QStringLiteral("bool"),
+          false},
+         {QStringLiteral("header_template"), QStringLiteral("string"), false},
+         {QStringLiteral("footer_template"), QStringLiteral("string"), false},
+         {QStringLiteral("prefer_css_page_size"), QStringLiteral("bool"),
+          false},
+         {QStringLiteral("page_ranges"), QStringLiteral("string"), false},
+         {QStringLiteral("filename"), QStringLiteral("string"), false}}}},
   };
 }
 
@@ -664,8 +714,10 @@ QHash<QString, CmdSpec> infraCommandSpecs() {
       {QStringLiteral("browser_download"),
        {QStringLiteral("download"),
         QStringLiteral("none"),
-        {{QStringLiteral("url"), QStringLiteral("string"), true},
+        {{QStringLiteral("action"), QStringLiteral("string"), false},
+         {QStringLiteral("url"), QStringLiteral("string"), false},
          {QStringLiteral("filename"), QStringLiteral("string"), false},
+         {QStringLiteral("download_id"), QStringLiteral("int"), false},
          {QStringLiteral("timeout_ms"), QStringLiteral("int"), false}}}},
       {QStringLiteral("browser_record_start"),
        {QStringLiteral("recordStart"),
@@ -699,7 +751,12 @@ QHash<QString, CmdSpec> windowCommandSpecs() {
         QStringLiteral("none"),
         {{QStringLiteral("action"), QStringLiteral("string"), true},
          {QStringLiteral("window_id"), QStringLiteral("int"), false},
-         {QStringLiteral("url"), QStringLiteral("string"), false}}}},
+         {QStringLiteral("url"), QStringLiteral("string"), false},
+         {QStringLiteral("width"), QStringLiteral("int"), false},
+         {QStringLiteral("height"), QStringLiteral("int"), false},
+         {QStringLiteral("left"), QStringLiteral("int"), false},
+         {QStringLiteral("top"), QStringLiteral("int"), false},
+         {QStringLiteral("state"), QStringLiteral("string"), false}}}},
   };
 }
 
@@ -776,7 +833,8 @@ bool takesActionSnapshot(const QString &cmd) {
       QStringLiteral("scroll"),   QStringLiteral("navigate"),
       QStringLiteral("newTab"),   QStringLiteral("back"),
       QStringLiteral("forward"),  QStringLiteral("reload"),
-      QStringLiteral("fillForm")};
+      QStringLiteral("fillForm"), QStringLiteral("waitFor"),
+      QStringLiteral("selectTab")};
   return kCommands.contains(cmd);
 }
 
@@ -963,8 +1021,11 @@ QString clickCountSemanticError(const QJsonValue &value) {
 // scrollDirection is. Empty on success.
 QString directionSemanticError(const QJsonValue &value) {
   const QString direction = value.toString().trimmed().toLower();
-  if (direction != QLatin1String("up") && direction != QLatin1String("down")) {
-    return QStringLiteral("direction must be \"up\" or \"down\"");
+  if (direction != QLatin1String("up") && direction != QLatin1String("down") &&
+      direction != QLatin1String("left") &&
+      direction != QLatin1String("right")) {
+    return QStringLiteral(
+        "direction must be \"up\", \"down\", \"left\", or \"right\"");
   }
   return QString();
 }
@@ -1015,6 +1076,79 @@ QString argSemanticError(const QString &key, const QJsonValue &value) {
   }
   if (key == QLatin1String("direction")) {
     return directionSemanticError(value);
+  }
+  if (key == QLatin1String("to")) {
+    const QString edge = value.toString().trimmed().toLower();
+    return edge == QLatin1String("top") || edge == QLatin1String("bottom") ||
+                   edge == QLatin1String("left") ||
+                   edge == QLatin1String("right")
+               ? QString()
+               : QStringLiteral(
+                     "to must be \"top\", \"bottom\", \"left\", or \"right\"");
+  }
+  if (key == QLatin1String("delay_ms")) {
+    const int ms = value.toInt(-1);
+    return ms >= 0 && ms <= kMaxTypeDelayMs
+               ? QString()
+               : QStringLiteral("delay_ms must be between 0 and %1")
+                     .arg(kMaxTypeDelayMs);
+  }
+  if (key == QLatin1String("response_status")) {
+    const int status = value.toInt(0);
+    return status >= 100 && status <= 599
+               ? QString()
+               : QStringLiteral("response_status must be between 100 and 599");
+  }
+  if (key == QLatin1String("download_id")) {
+    return value.toInt(0) > 0
+               ? QString()
+               : QStringLiteral("download_id must be a positive integer");
+  }
+  if (key == QLatin1String("color_scheme")) {
+    const QString v = value.toString();
+    return v == QLatin1String("light") || v == QLatin1String("dark") ||
+                   v == QLatin1String("no-preference")
+               ? QString()
+               : QStringLiteral("color_scheme must be \"light\", \"dark\", or "
+                                "\"no-preference\"");
+  }
+  if (key == QLatin1String("reduced_motion")) {
+    const QString v = value.toString();
+    return v == QLatin1String("reduce") || v == QLatin1String("no-preference")
+               ? QString()
+               : QStringLiteral(
+                     "reduced_motion must be \"reduce\" or \"no-preference\"");
+  }
+  if (key == QLatin1String("media")) {
+    const QString v = value.toString();
+    return v.isEmpty() || v == QLatin1String("screen") ||
+                   v == QLatin1String("print")
+               ? QString()
+               : QStringLiteral("media must be \"screen\", \"print\", or \"\"");
+  }
+  if (key == QLatin1String("network_preset")) {
+    const QString v = value.toString();
+    return v == QLatin1String("none") || v == QLatin1String("offline") ||
+                   v == QLatin1String("slow_3g") ||
+                   v == QLatin1String("fast_3g") || v == QLatin1String("4g")
+               ? QString()
+               : QStringLiteral("network_preset must be \"none\", \"offline\", "
+                                "\"slow_3g\", \"fast_3g\", or \"4g\"");
+  }
+  if (key == QLatin1String("cpu_throttle")) {
+    const double rate = value.toDouble(0.0);
+    return rate >= kMinCpuThrottle && rate <= kMaxCpuThrottle
+               ? QString()
+               : QStringLiteral("cpu_throttle must be between 1 and 20");
+  }
+  if (key == QLatin1String("margin_top") ||
+      key == QLatin1String("margin_bottom") ||
+      key == QLatin1String("margin_left") ||
+      key == QLatin1String("margin_right")) {
+    const double inches = value.toDouble(-1.0);
+    return inches >= 0.0 && inches <= kMaxPrintMarginInches
+               ? QString()
+               : QStringLiteral("%1 must be between 0 and 20 inches").arg(key);
   }
   if (key == QLatin1String("resolution")) {
     const QString resolution = value.toString();
@@ -1369,15 +1503,136 @@ QString navigationUrlError(const QString &raw, const QString &tool,
   return QStringLiteral("%1 needs an http(s) url").arg(tool);
 }
 
-QString applyDownloadExtra(const QJsonObject &arguments) {
-  const QString url = arguments.value(QStringLiteral("url")).toString();
-  if (!url.startsWith(QLatin1String("http:"), Qt::CaseInsensitive) &&
-      !url.startsWith(QLatin1String("https:"), Qt::CaseInsensitive)) {
-    return QStringLiteral("browser_download needs an http(s) url");
+// Reject nested quantifiers such as `(a+)+`, `(.*)*`, `(a{1,5})+` that cause
+// catastrophic backtracking in JavaScript's RegExp engine.
+bool hasNestedQuantifier(const QString &pattern) {
+  QVector<bool> group_has_quantifier;
+  bool in_char_class = false;
+  qsizetype i = 0;
+  while (i < pattern.size()) {
+    const QChar ch = pattern.at(i);
+    if (ch == QLatin1Char('\\')) {
+      i += 2;
+      continue;
+    }
+    if (ch == QLatin1Char('[')) {
+      in_char_class = true;
+      ++i;
+      continue;
+    }
+    if (ch == QLatin1Char(']') && in_char_class) {
+      in_char_class = false;
+      ++i;
+      continue;
+    }
+    if (in_char_class) {
+      ++i;
+      continue;
+    }
+    if (ch == QLatin1Char('(')) {
+      group_has_quantifier.append(false);
+      ++i;
+      continue;
+    }
+    if (ch == QLatin1Char(')')) {
+      const bool inner_quantified =
+          !group_has_quantifier.isEmpty() && group_has_quantifier.takeLast();
+      const bool next_is_quant =
+          (i + 1 < pattern.size()) && (pattern.at(i + 1) == QLatin1Char('+') ||
+                                       pattern.at(i + 1) == QLatin1Char('*') ||
+                                       pattern.at(i + 1) == QLatin1Char('{'));
+      if (inner_quantified && next_is_quant) {
+        return true;
+      }
+      if ((inner_quantified || next_is_quant) &&
+          !group_has_quantifier.isEmpty()) {
+        group_has_quantifier.last() = true;
+      }
+      ++i;
+      continue;
+    }
+    if ((ch == QLatin1Char('+') || ch == QLatin1Char('*') ||
+         ch == QLatin1Char('{')) &&
+        !group_has_quantifier.isEmpty()) {
+      group_has_quantifier.last() = true;
+    }
+    ++i;
   }
-  const QString filename =
-      arguments.value(QStringLiteral("filename")).toString().trimmed();
-  return downloadFilenameError(filename, QStringLiteral("browser_download"));
+  return false;
+}
+
+std::optional<QRegularExpression> compileFindRegex(const QString &pattern,
+                                                   QString *error);
+
+// Validate a caller-supplied basename for server-side output files (PDF / PNG):
+// no path separators, no "..", no Windows reserved device names, and no control
+// characters. Empty on success.
+QString safeOutputFilenameError(const QString &raw, const QString &tool) {
+  const QString name = raw.trimmed();
+  if (name.isEmpty()) {
+    return QString();
+  }
+  if (name.size() > kMaxOutputFilenameChars) {
+    return QStringLiteral("%1 filename must be at most %2 characters")
+        .arg(tool)
+        .arg(kMaxOutputFilenameChars);
+  }
+  if (name.startsWith(QLatin1Char('.')) || name.contains(QLatin1Char('/')) ||
+      name.contains(QLatin1Char('\\')) || name.contains(QLatin1Char(':')) ||
+      name.contains(QStringLiteral(".."))) {
+    return QStringLiteral(
+               "%1 filename must be a plain filename without path separators")
+        .arg(tool);
+  }
+  if (std::any_of(name.cbegin(), name.cend(), [](QChar ch) {
+        return ch.unicode() < 0x20 || ch.unicode() == 0x7F ||
+               ch.category() == QChar::Other_Format;
+      })) {
+    return QStringLiteral("%1 filename must not contain control characters")
+        .arg(tool);
+  }
+  static const QRegularExpression kReserved(
+      QStringLiteral("^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\\.|$)"),
+      QRegularExpression::CaseInsensitiveOption);
+  if (kReserved.match(name).hasMatch()) {
+    return QStringLiteral("%1 filename uses a reserved device name").arg(tool);
+  }
+  return QString();
+}
+
+QString applyDownloadExtra(const QJsonObject &arguments) {
+  const QString action =
+      arguments.contains(QStringLiteral("action"))
+          ? arguments.value(QStringLiteral("action")).toString()
+          : QStringLiteral("download");
+  if (action != QLatin1String("download") && action != QLatin1String("list") &&
+      action != QLatin1String("wait")) {
+    return QStringLiteral(
+        "browser_download action must be \"download\", \"list\", or \"wait\"");
+  }
+  if (action == QLatin1String("download")) {
+    if (arguments.contains(QStringLiteral("download_id"))) {
+      return QStringLiteral("download_id is only for action \"wait\"");
+    }
+    const QString url = arguments.value(QStringLiteral("url")).toString();
+    if (!url.startsWith(QLatin1String("http:"), Qt::CaseInsensitive) &&
+        !url.startsWith(QLatin1String("https:"), Qt::CaseInsensitive)) {
+      return QStringLiteral("browser_download needs an http(s) url");
+    }
+    const QString filename =
+        arguments.value(QStringLiteral("filename")).toString().trimmed();
+    return downloadFilenameError(filename, QStringLiteral("browser_download"));
+  }
+  if (arguments.contains(QStringLiteral("url")) ||
+      arguments.contains(QStringLiteral("filename"))) {
+    return QStringLiteral(
+        "url and filename are only for browser_download action \"download\"");
+  }
+  if (action == QLatin1String("list") &&
+      arguments.contains(QStringLiteral("download_id"))) {
+    return QStringLiteral("download_id is only for action \"wait\"");
+  }
+  return QString();
 }
 
 QString applyHoverExtra(const QJsonObject &arguments) {
@@ -1397,7 +1652,8 @@ QString applyHoverExtra(const QJsonObject &arguments) {
   return QString();
 }
 
-QString applyScreenshotExtra(const QJsonObject &arguments) {
+QString applyScreenshotExtra(const QJsonObject &arguments,
+                             QJsonObject &command) {
   for (const QString &key :
        {QStringLiteral("width"), QStringLiteral("height")}) {
     if (!arguments.contains(key)) {
@@ -1410,6 +1666,7 @@ QString applyScreenshotExtra(const QJsonObject &arguments) {
           .arg(static_cast<int>(kMaxScreenshotCoordinate));
     }
   }
+  const QString purpose = arguments.value(QStringLiteral("purpose")).toString();
   const QString fmt = arguments.value(QStringLiteral("format")).toString();
   if (arguments.contains(QStringLiteral("format"))) {
     if (fmt != QLatin1String("png") && fmt != QLatin1String("jpeg") &&
@@ -1417,8 +1674,7 @@ QString applyScreenshotExtra(const QJsonObject &arguments) {
       return QStringLiteral("format must be \"png\", \"jpeg\", or \"webp\"");
     }
     if (fmt != QLatin1String("png") &&
-        arguments.value(QStringLiteral("purpose")).toString() ==
-            QLatin1String("presentation")) {
+        purpose == QLatin1String("presentation")) {
       return QStringLiteral("purpose \"presentation\" saves lossless PNG only");
     }
   }
@@ -1427,6 +1683,20 @@ QString applyScreenshotExtra(const QJsonObject &arguments) {
     if (quality < 1 || quality > 100) {
       return QStringLiteral("quality must be between 1 and 100");
     }
+  }
+  if (arguments.contains(QStringLiteral("filename"))) {
+    if (purpose != QLatin1String("presentation")) {
+      return QStringLiteral(
+          "filename is only for browser_screenshot purpose \"presentation\"");
+    }
+    if (QString name_err = safeOutputFilenameError(
+            arguments.value(QStringLiteral("filename")).toString(),
+            QStringLiteral("browser_screenshot"));
+        !name_err.isEmpty()) {
+      return name_err;
+    }
+    // Handled server-side when writing the PNG file; never forwarded to Chrome.
+    command.remove(QStringLiteral("filename"));
   }
   return QString();
 }
@@ -1488,6 +1758,10 @@ QString applyClipboardArgs(const QJsonObject &arguments) {
   if (arguments.contains(QStringLiteral("plain")) &&
       action != QLatin1String("paste")) {
     return QStringLiteral("plain is only for action paste");
+  }
+  if (arguments.contains(QStringLiteral("include_image")) &&
+      action != QLatin1String("read")) {
+    return QStringLiteral("include_image is only for action read");
   }
   if (!writes) {
     return QString();
@@ -1654,6 +1928,480 @@ QString applyFillFormFields(const QJsonObject &arguments,
   return {};
 }
 
+// Read-only CSS properties allowed on browser_box(computed_styles:[...]),
+// replacing ad-hoc getComputedStyle eval probes without exposing arbitrary JS.
+const QSet<QString> &allowedComputedStyleProperties() {
+  static const QSet<QString> kAllowed{
+      QStringLiteral("display"),
+      QStringLiteral("visibility"),
+      QStringLiteral("opacity"),
+      QStringLiteral("pointer-events"),
+      QStringLiteral("position"),
+      QStringLiteral("z-index"),
+      QStringLiteral("overflow"),
+      QStringLiteral("overflow-x"),
+      QStringLiteral("overflow-y"),
+      QStringLiteral("color"),
+      QStringLiteral("background-color"),
+      QStringLiteral("font-size"),
+      QStringLiteral("font-weight"),
+      QStringLiteral("font-family"),
+      QStringLiteral("line-height"),
+      QStringLiteral("text-align"),
+      QStringLiteral("text-decoration"),
+      QStringLiteral("cursor"),
+      QStringLiteral("width"),
+      QStringLiteral("height"),
+      QStringLiteral("min-width"),
+      QStringLiteral("max-width"),
+      QStringLiteral("min-height"),
+      QStringLiteral("max-height"),
+      QStringLiteral("margin"),
+      QStringLiteral("margin-top"),
+      QStringLiteral("margin-right"),
+      QStringLiteral("margin-bottom"),
+      QStringLiteral("margin-left"),
+      QStringLiteral("padding"),
+      QStringLiteral("padding-top"),
+      QStringLiteral("padding-right"),
+      QStringLiteral("padding-bottom"),
+      QStringLiteral("padding-left"),
+      QStringLiteral("border"),
+      QStringLiteral("border-radius"),
+      QStringLiteral("box-sizing"),
+      QStringLiteral("flex-direction"),
+      QStringLiteral("justify-content"),
+      QStringLiteral("align-items"),
+      QStringLiteral("gap"),
+      QStringLiteral("grid-template-columns"),
+      QStringLiteral("transform"),
+      QStringLiteral("transition"),
+      QStringLiteral("animation-name"),
+      QStringLiteral("content-visibility"),
+      QStringLiteral("user-select"),
+      QStringLiteral("white-space"),
+      QStringLiteral("text-overflow"),
+  };
+  return kAllowed;
+}
+
+// Validate browser_type keystroke/delay_ms bounds so a slow per-keystroke call
+// cannot exceed the bridge timeout.
+QString applyTypeExtra(const QJsonObject &arguments) {
+  const bool keystroke = arguments.value(QStringLiteral("keystroke")).toBool();
+  const int delay_ms = arguments.value(QStringLiteral("delay_ms")).toInt(0);
+  if (!keystroke && delay_ms <= 0) {
+    return QString();
+  }
+  const qsizetype len =
+      arguments.value(QStringLiteral("text")).toString().size();
+  if (len > kMaxKeystrokeChars) {
+    return QStringLiteral(
+               "browser_type with keystroke/delay_ms supports at most %1 "
+               "characters")
+        .arg(kMaxKeystrokeChars);
+  }
+  if (static_cast<qint64>(len) * delay_ms > kMaxKeystrokeTotalDelayMs) {
+    return QStringLiteral(
+               "browser_type text length * delay_ms exceeds %1 ms budget")
+        .arg(kMaxKeystrokeTotalDelayMs);
+  }
+  return QString();
+}
+
+// Validate browser_press_key state ("press" | "down" | "up").
+QString applyPressKeyExtra(const QJsonObject &arguments) {
+  if (!arguments.contains(QStringLiteral("state"))) {
+    return QString();
+  }
+  const QString state = arguments.value(QStringLiteral("state")).toString();
+  if (state != QLatin1String("press") && state != QLatin1String("down") &&
+      state != QLatin1String("up")) {
+    return QStringLiteral("state must be \"press\", \"down\", or \"up\"");
+  }
+  return QString();
+}
+
+// Validate browser_scroll edge jumping (`to` is mutually exclusive with
+// `direction` and `amount`).
+QString applyScrollExtra(const QJsonObject &arguments) {
+  if (arguments.contains(QStringLiteral("to")) &&
+      (arguments.contains(QStringLiteral("direction")) ||
+       arguments.contains(QStringLiteral("amount")))) {
+    return QStringLiteral(
+        "browser_scroll takes either to or direction/amount, not both");
+  }
+  return QString();
+}
+
+// Validate one browser_wait_for condition object (either top-level or an entry
+// inside `any`). Rejects malformed regexes, nested quantifiers, and invalid
+// modifier pairings (visible without selector, response_status without
+// response_url, absent with response_url).
+QString validateWaitCondition(const QJsonObject &cond, bool in_any) {
+  static const QSet<QString> kSubKeys{QStringLiteral("text"),
+                                      QStringLiteral("url_contains"),
+                                      QStringLiteral("url_regex"),
+                                      QStringLiteral("selector"),
+                                      QStringLiteral("visible"),
+                                      QStringLiteral("response_url"),
+                                      QStringLiteral("response_status"),
+                                      QStringLiteral("network_idle"),
+                                      QStringLiteral("idle_ms"),
+                                      QStringLiteral("absent")};
+  if (in_any) {
+    for (auto it = cond.constBegin(); it != cond.constEnd(); ++it) {
+      if (!kSubKeys.contains(it.key())) {
+        return QStringLiteral("Unknown wait condition key '%1' in any")
+            .arg(it.key());
+      }
+    }
+    // Check scalar types for sub-condition entries since copyArg only runs on
+    // top-level keys.
+    for (const QString &str_key :
+         {QStringLiteral("text"), QStringLiteral("url_contains"),
+          QStringLiteral("url_regex"), QStringLiteral("selector"),
+          QStringLiteral("response_url")}) {
+      if (cond.contains(str_key) && !cond.value(str_key).isString()) {
+        return QStringLiteral("%1 must be a string").arg(str_key);
+      }
+    }
+    for (const QString &bool_key :
+         {QStringLiteral("visible"), QStringLiteral("network_idle"),
+          QStringLiteral("absent")}) {
+      if (cond.contains(bool_key) && !cond.value(bool_key).isBool()) {
+        return QStringLiteral("%1 must be a boolean").arg(bool_key);
+      }
+    }
+    for (const QString &int_key :
+         {QStringLiteral("response_status"), QStringLiteral("idle_ms")}) {
+      if (cond.contains(int_key)) {
+        if (QString err = argTypeMismatch(int_key, QStringLiteral("int"),
+                                          cond.value(int_key));
+            !err.isEmpty()) {
+          return err;
+        }
+      }
+    }
+    if (cond.contains(QStringLiteral("response_status"))) {
+      const int status = cond.value(QStringLiteral("response_status")).toInt(0);
+      if (status < 100 || status > 599) {
+        return QStringLiteral("response_status must be between 100 and 599");
+      }
+    }
+  }
+  const bool has_text =
+      !cond.value(QStringLiteral("text")).toString().isEmpty();
+  const bool has_url_contains =
+      !cond.value(QStringLiteral("url_contains")).toString().isEmpty();
+  const QString url_regex = cond.value(QStringLiteral("url_regex")).toString();
+  const bool has_url_regex = !url_regex.isEmpty();
+  const bool has_selector =
+      !cond.value(QStringLiteral("selector")).toString().isEmpty();
+  const bool has_response =
+      !cond.value(QStringLiteral("response_url")).toString().isEmpty();
+  const bool has_idle = cond.value(QStringLiteral("network_idle")).toBool();
+  const int count =
+      static_cast<int>(has_text) + static_cast<int>(has_url_contains) +
+      static_cast<int>(has_url_regex) + static_cast<int>(has_selector) +
+      static_cast<int>(has_response) + static_cast<int>(has_idle);
+  if (count != 1) {
+    return QStringLiteral(
+        "browser_wait_for needs exactly one of text, url_contains, url_regex, "
+        "selector, response_url, or network_idle");
+  }
+  if (cond.contains(QStringLiteral("visible")) && !has_selector) {
+    return QStringLiteral("visible is only valid with selector");
+  }
+  if (cond.contains(QStringLiteral("response_status")) && !has_response) {
+    return QStringLiteral("response_status is only valid with response_url");
+  }
+  if (cond.value(QStringLiteral("absent")).toBool() && has_response) {
+    return QStringLiteral("absent cannot be combined with response_url");
+  }
+  if (has_url_regex) {
+    if (url_regex.size() > kMaxFindTextChars) {
+      return QStringLiteral("url_regex takes at most %1 characters")
+          .arg(kMaxFindTextChars);
+    }
+    if (hasNestedQuantifier(url_regex)) {
+      return QStringLiteral(
+          "url_regex cannot use nested quantifiers (ReDoS protection)");
+    }
+    QString regex_error;
+    if (!compileFindRegex(url_regex, &regex_error).has_value()) {
+      return regex_error;
+    }
+  }
+  return QString();
+}
+
+// Validate browser_wait_for top-level conditions or `any` OR-list.
+QString applyWaitForExtra(const QJsonObject &arguments, QJsonObject &command) {
+  if (arguments.contains(QStringLiteral("any"))) {
+    static const QStringList kSingleConditionKeys{
+        QStringLiteral("text"),
+        QStringLiteral("url_contains"),
+        QStringLiteral("url_regex"),
+        QStringLiteral("selector"),
+        QStringLiteral("visible"),
+        QStringLiteral("response_url"),
+        QStringLiteral("response_status"),
+        QStringLiteral("network_idle"),
+        QStringLiteral("absent")};
+    if (std::any_of(kSingleConditionKeys.cbegin(), kSingleConditionKeys.cend(),
+                    [&arguments](const QString &conflict) {
+                      return arguments.contains(conflict);
+                    })) {
+      return QStringLiteral("browser_wait_for takes either any or a single "
+                            "condition, not both");
+    }
+    const QJsonValue any_val = arguments.value(QStringLiteral("any"));
+    if (!any_val.isArray()) {
+      return QStringLiteral("any must be an array of wait conditions");
+    }
+    const QJsonArray items = any_val.toArray();
+    if (items.isEmpty() || items.size() > kMaxWaitAnyConditions) {
+      return QStringLiteral("any must hold 1 to %1 conditions")
+          .arg(kMaxWaitAnyConditions);
+    }
+    for (qsizetype i = 0; i < items.size(); ++i) {
+      if (!items.at(i).isObject()) {
+        return QStringLiteral("any[%1] must be a condition object").arg(i);
+      }
+      const QString err = validateWaitCondition(items.at(i).toObject(), true);
+      if (!err.isEmpty()) {
+        return QStringLiteral("any[%1]: %2").arg(i).arg(err);
+      }
+    }
+    command.insert(QStringLiteral("any"), items);
+    return QString();
+  }
+  return validateWaitCondition(arguments, false);
+}
+
+// Validate browser_box's optional computed_styles allowlist array.
+QString applyBoxExtra(const QJsonObject &arguments, QJsonObject &command) {
+  if (!arguments.contains(QStringLiteral("computed_styles"))) {
+    return QString();
+  }
+  const QJsonValue val = arguments.value(QStringLiteral("computed_styles"));
+  if (!val.isArray()) {
+    return QStringLiteral("computed_styles must be an array of CSS properties");
+  }
+  const QJsonArray items = val.toArray();
+  if (items.isEmpty() || items.size() > kMaxComputedStyles) {
+    return QStringLiteral("computed_styles must hold 1 to %1 properties")
+        .arg(kMaxComputedStyles);
+  }
+  QJsonArray normalized_props;
+  const QSet<QString> &allowed = allowedComputedStyleProperties();
+  for (const QJsonValue entry : items) {
+    if (!entry.isString()) {
+      return QStringLiteral("computed_styles entries must be strings");
+    }
+    const QString prop = entry.toString().trimmed().toLower();
+    if (!allowed.contains(prop)) {
+      return QStringLiteral(
+                 "computed_styles property '%1' is not in the read-only "
+                 "allowlist")
+          .arg(prop);
+    }
+    normalized_props.append(prop);
+  }
+  command.insert(QStringLiteral("computed_styles"), normalized_props);
+  return QString();
+}
+
+// Validate browser_emulate geolocation object, timezone_id, and locale syntax.
+QString applyEmulateExtra(const QJsonObject &arguments, QJsonObject &command) {
+  if (arguments.contains(QStringLiteral("timezone_id"))) {
+    const QString tz =
+        arguments.value(QStringLiteral("timezone_id")).toString().trimmed();
+    static const QRegularExpression kTz(
+        QStringLiteral("^[A-Za-z0-9_/+.-]{1,64}$"));
+    if (!kTz.match(tz).hasMatch()) {
+      return QStringLiteral("timezone_id must be a valid IANA timezone ID");
+    }
+    command.insert(QStringLiteral("timezone_id"), tz);
+  }
+  if (arguments.contains(QStringLiteral("locale"))) {
+    const QString loc =
+        arguments.value(QStringLiteral("locale")).toString().trimmed();
+    static const QRegularExpression kLoc(
+        QStringLiteral("^[A-Za-z]{2,8}(-[A-Za-z0-9]{1,8})*$"));
+    if (loc.size() > 35 || !kLoc.match(loc).hasMatch()) {
+      return QStringLiteral("locale must be a valid BCP-47 locale tag");
+    }
+    command.insert(QStringLiteral("locale"), loc);
+  }
+  if (!arguments.contains(QStringLiteral("geolocation"))) {
+    return QString();
+  }
+  const QJsonValue geo_val = arguments.value(QStringLiteral("geolocation"));
+  if (!geo_val.isObject()) {
+    return QStringLiteral(
+        "geolocation must be an object with latitude and longitude");
+  }
+  const QJsonObject geo = geo_val.toObject();
+  for (auto it = geo.constBegin(); it != geo.constEnd(); ++it) {
+    if (it.key() != QLatin1String("latitude") &&
+        it.key() != QLatin1String("longitude") &&
+        it.key() != QLatin1String("accuracy")) {
+      return QStringLiteral("Unknown geolocation key '%1'").arg(it.key());
+    }
+  }
+  if (!geo.value(QStringLiteral("latitude")).isDouble() ||
+      !geo.value(QStringLiteral("longitude")).isDouble()) {
+    return QStringLiteral(
+        "geolocation requires numeric latitude (-90..90) and longitude "
+        "(-180..180)");
+  }
+  const double lat = geo.value(QStringLiteral("latitude")).toDouble();
+  const double lon = geo.value(QStringLiteral("longitude")).toDouble();
+  if (!std::isfinite(lat) || lat < -90.0 || lat > 90.0 || !std::isfinite(lon) ||
+      lon < -180.0 || lon > 180.0) {
+    return QStringLiteral(
+        "geolocation latitude must be -90..90 and longitude -180..180");
+  }
+  double accuracy = 100.0;
+  if (geo.contains(QStringLiteral("accuracy"))) {
+    if (!geo.value(QStringLiteral("accuracy")).isDouble()) {
+      return QStringLiteral("geolocation accuracy must be a positive number");
+    }
+    accuracy = geo.value(QStringLiteral("accuracy")).toDouble();
+    if (!std::isfinite(accuracy) || accuracy <= 0.0 || accuracy > 1'000'000.0) {
+      return QStringLiteral("geolocation accuracy must be > 0 and <= 1000000");
+    }
+  }
+  command.insert(QStringLiteral("geolocation"),
+                 QJsonObject{{QStringLiteral("latitude"), lat},
+                             {QStringLiteral("longitude"), lon},
+                             {QStringLiteral("accuracy"), accuracy}});
+  return QString();
+}
+
+// Validate browser_print header/footer templates and server-side filename.
+QString applyPrintExtra(const QJsonObject &arguments, QJsonObject &command) {
+  for (const QString &tpl_key :
+       {QStringLiteral("header_template"), QStringLiteral("footer_template")}) {
+    if (arguments.contains(tpl_key) &&
+        arguments.value(tpl_key).toString().size() > kMaxPrintTemplateChars) {
+      return QStringLiteral("%1 must be at most %2 characters")
+          .arg(tpl_key)
+          .arg(kMaxPrintTemplateChars);
+    }
+  }
+  if (arguments.contains(QStringLiteral("filename"))) {
+    if (QString err = safeOutputFilenameError(
+            arguments.value(QStringLiteral("filename")).toString(),
+            QStringLiteral("browser_print"));
+        !err.isEmpty()) {
+      return err;
+    }
+    // Handled server-side when saving the PDF; never forwarded to Chrome.
+    command.remove(QStringLiteral("filename"));
+  }
+  return QString();
+}
+
+// Validate browser_group_tabs / browser_ungroup_tabs optional `tab_ids` array.
+QString applyGroupTabIds(const QJsonObject &arguments, QJsonObject &command) {
+  if (!arguments.contains(QStringLiteral("tab_ids"))) {
+    return QString();
+  }
+  if (arguments.contains(QStringLiteral("tab_indices"))) {
+    return QStringLiteral("Pass either tab_indices or tab_ids, not both");
+  }
+  const QJsonValue val = arguments.value(QStringLiteral("tab_ids"));
+  if (!val.isArray()) {
+    return QStringLiteral("tab_ids must be an array of positive integers");
+  }
+  const QJsonArray items = val.toArray();
+  if (items.isEmpty() || items.size() > kMaxGroupTabIds) {
+    return QStringLiteral("tab_ids must hold 1 to %1 tab ids")
+        .arg(kMaxGroupTabIds);
+  }
+  QJsonArray resolved;
+  for (const QJsonValue entry : items) {
+    qint64 tab_id = 0;
+    if (!tabIdFromJson(entry, &tab_id)) {
+      return QStringLiteral("tab_ids must contain positive integer tab ids");
+    }
+    resolved.append(tab_id);
+  }
+  command.insert(QStringLiteral("tab_ids"), resolved);
+  return QString();
+}
+
+// Validate browser_window actions ("new" | "focus" | "close" | "resize" |
+// "state") and their geometry/state arguments.
+QString applyWindowExtra(const QJsonObject &arguments) {
+  const QString action =
+      arguments.value(QStringLiteral("action")).toString().toLower();
+  if (action != QLatin1String("new") && action != QLatin1String("focus") &&
+      action != QLatin1String("close") && action != QLatin1String("resize") &&
+      action != QLatin1String("state")) {
+    return QStringLiteral(
+        "browser_window action must be new, focus, close, resize, or state");
+  }
+  const bool has_bounds = arguments.contains(QStringLiteral("width")) ||
+                          arguments.contains(QStringLiteral("height")) ||
+                          arguments.contains(QStringLiteral("left")) ||
+                          arguments.contains(QStringLiteral("top"));
+  if (has_bounds && action != QLatin1String("resize") &&
+      action != QLatin1String("new")) {
+    return QStringLiteral(
+        "width, height, left, and top are only for action resize or new");
+  }
+  if (action == QLatin1String("resize") && !has_bounds) {
+    return QStringLiteral(
+        "browser_window resize requires at least one of width, height, left, "
+        "or top");
+  }
+  for (const QString &dim_key :
+       {QStringLiteral("width"), QStringLiteral("height")}) {
+    if (arguments.contains(dim_key)) {
+      const int dim = arguments.value(dim_key).toInt(0);
+      if (dim < kMinWindowDim ||
+          dim > static_cast<int>(kMaxScreenshotCoordinate)) {
+        return QStringLiteral("%1 must be between %2 and %3")
+            .arg(dim_key)
+            .arg(kMinWindowDim)
+            .arg(static_cast<int>(kMaxScreenshotCoordinate));
+      }
+    }
+  }
+  for (const QString &pos_key :
+       {QStringLiteral("left"), QStringLiteral("top")}) {
+    if (arguments.contains(pos_key)) {
+      const int pos = arguments.value(pos_key).toInt(0);
+      if (pos < -kMaxWindowCoord || pos > kMaxWindowCoord) {
+        return QStringLiteral("%1 must be between -%2 and %2")
+            .arg(pos_key)
+            .arg(kMaxWindowCoord);
+      }
+    }
+  }
+  if (arguments.contains(QStringLiteral("state"))) {
+    if (action != QLatin1String("state")) {
+      return QStringLiteral("state is only for action \"state\"");
+    }
+    const QString st = arguments.value(QStringLiteral("state")).toString();
+    if (st != QLatin1String("normal") && st != QLatin1String("minimized") &&
+        st != QLatin1String("maximized") && st != QLatin1String("fullscreen")) {
+      return QStringLiteral(
+          "state must be \"normal\", \"minimized\", \"maximized\", or "
+          "\"fullscreen\"");
+    }
+  } else if (action == QLatin1String("state")) {
+    return QStringLiteral(
+        "browser_window state requires state (normal, minimized, maximized, "
+        "or fullscreen)");
+  }
+  return QString();
+}
+
 QString applyToolExtras(const QString &tool, const QJsonObject &arguments,
                         const RefIndexMap &ref_index, QJsonObject &command) {
   if (tool == QLatin1String("browser_fill_form")) {
@@ -1678,12 +2426,40 @@ QString applyToolExtras(const QString &tool, const QJsonObject &arguments,
         return url_err;
       }
     }
+    if (tool == QLatin1String("browser_window")) {
+      return applyWindowExtra(arguments);
+    }
+  }
+  if (tool == QLatin1String("browser_type")) {
+    return applyTypeExtra(arguments);
+  }
+  if (tool == QLatin1String("browser_press_key")) {
+    return applyPressKeyExtra(arguments);
+  }
+  if (tool == QLatin1String("browser_scroll")) {
+    return applyScrollExtra(arguments);
+  }
+  if (tool == QLatin1String("browser_wait_for")) {
+    return applyWaitForExtra(arguments, command);
+  }
+  if (tool == QLatin1String("browser_box")) {
+    return applyBoxExtra(arguments, command);
+  }
+  if (tool == QLatin1String("browser_emulate")) {
+    return applyEmulateExtra(arguments, command);
+  }
+  if (tool == QLatin1String("browser_print")) {
+    return applyPrintExtra(arguments, command);
+  }
+  if (tool == QLatin1String("browser_group_tabs") ||
+      tool == QLatin1String("browser_ungroup_tabs")) {
+    return applyGroupTabIds(arguments, command);
   }
   if (tool == QLatin1String("browser_hover")) {
     return applyHoverExtra(arguments);
   }
   if (tool == QLatin1String("browser_screenshot")) {
-    return applyScreenshotExtra(arguments);
+    return applyScreenshotExtra(arguments, command);
   }
   if (tool == QLatin1String("browser_record_start")) {
     const QString filename =
@@ -1783,6 +2559,22 @@ const QSet<QString> &allowedArgKeys(const QString &tool) {
       if (name == QLatin1String("browser_upload") ||
           name == QLatin1String("browser_clipboard")) {
         allowed.insert(QStringLiteral("paths"));
+      }
+      if (name == QLatin1String("browser_find")) {
+        allowed.insert(QStringLiteral("queries"));
+      }
+      if (name == QLatin1String("browser_wait_for")) {
+        allowed.insert(QStringLiteral("any"));
+      }
+      if (name == QLatin1String("browser_box")) {
+        allowed.insert(QStringLiteral("computed_styles"));
+      }
+      if (name == QLatin1String("browser_emulate")) {
+        allowed.insert(QStringLiteral("geolocation"));
+      }
+      if (name == QLatin1String("browser_group_tabs") ||
+          name == QLatin1String("browser_ungroup_tabs")) {
+        allowed.insert(QStringLiteral("tab_ids"));
       }
       if (takesAgentName(name)) {
         allowed.insert(QStringLiteral("agent"));
@@ -1895,8 +2687,9 @@ QJsonObject agentProperty() {
   return property;
 }
 
-QString tabIdDescription() {
-  return QStringLiteral("Tab id from browser_new_tab (default: current).");
+QJsonObject bareTabIdProperty() {
+  return QJsonObject{{QStringLiteral("type"), QStringLiteral("integer")},
+                     {QStringLiteral("minimum"), 1}};
 }
 
 // Add tab_id to every tab-scoped tool's schema, from the command specs rather
@@ -1916,8 +2709,7 @@ QJsonArray withTabIdArguments(const QJsonArray &tools,
       QJsonObject properties =
           schema.value(QStringLiteral("properties")).toObject();
       if (!properties.contains(QStringLiteral("tab_id"))) {
-        properties.insert(QStringLiteral("tab_id"),
-                          tabIdProperty(tabIdDescription()));
+        properties.insert(QStringLiteral("tab_id"), bareTabIdProperty());
         schema.insert(QStringLiteral("properties"), properties);
         tool.insert(QStringLiteral("inputSchema"), schema);
       }
@@ -1928,7 +2720,7 @@ QJsonArray withTabIdArguments(const QJsonArray &tools,
 }
 
 // The snapshot an action can return, offered on every tool whose command
-// takes it (takesActionSnapshot), from one description.
+// takes it (takesActionSnapshot), from one compact definition.
 QJsonArray withActionSnapshotArguments(const QJsonArray &tools,
                                        const QHash<QString, CmdSpec> &specs) {
   QJsonArray out;
@@ -1940,10 +2732,8 @@ QJsonArray withActionSnapshotArguments(const QJsonArray &tools,
       QJsonObject schema = tool.value(QStringLiteral("inputSchema")).toObject();
       QJsonObject properties =
           schema.value(QStringLiteral("properties")).toObject();
-      properties.insert(
-          actionSnapshotArgSpec().m_key,
-          typedProperty(QStringLiteral("boolean"),
-                        QStringLiteral("Return settled snapshot.")));
+      properties.insert(actionSnapshotArgSpec().m_key,
+                        bareProperty(QStringLiteral("boolean")));
       properties.insert(actionSnapshotFilterArgSpec().m_key,
                         bareChoiceProperty({QStringLiteral("all"),
                                             QStringLiteral("interactive"),
@@ -2016,18 +2806,25 @@ void appendNavTools(QJsonArray &tools) {
                    QStringLiteral("Short unchanged reply or mark new refs "
                                   "with *."))}},
           {})));
-  // Single-capture text, natural-phrase, or regex search over snapshot nodes.
+  // Single-capture text, natural-phrase, multi-query, or regex search.
   tools.append(toolEntry(
       QStringLiteral("browser_find"),
       QStringLiteral(
-          "Find elements by visible text, natural query (role words filter "
-          "role), or regex; returns matching snapshot lines with usable refs."),
+          "Find elements by text, query, queries (batch up to 10 in one "
+          "capture), or regex; returns matching lines with usable refs."),
       toolSchema(
           QJsonObject{
               {QStringLiteral("text"), bareProperty(QStringLiteral("string"))},
               {QStringLiteral("query"),
                stringProperty(QStringLiteral(
                    "Natural phrase, e.g. \"Send message button\"."))},
+              {QStringLiteral("queries"),
+               QJsonObject{{QStringLiteral("type"), QStringLiteral("array")},
+                           {QStringLiteral("items"),
+                            bareProperty(QStringLiteral("string"))},
+                           {QStringLiteral("minItems"), 1},
+                           {QStringLiteral("maxItems"),
+                            static_cast<int>(kMaxFindQueries)}}},
               {QStringLiteral("regex"), bareProperty(QStringLiteral("string"))},
               {QStringLiteral("role"),
                stringProperty(QStringLiteral("ARIA role filter."))},
@@ -2041,8 +2838,16 @@ void appendNavTools(QJsonArray &tools) {
   tools.append(toolEntry(QStringLiteral("browser_forward"),
                          QStringLiteral("Go forward one entry in tab history."),
                          toolSchema({}, {})));
-  tools.append(toolEntry(QStringLiteral("browser_reload"),
-                         QStringLiteral("Reload tab."), toolSchema({}, {})));
+  tools.append(toolEntry(
+      QStringLiteral("browser_reload"), QStringLiteral("Reload tab."),
+      toolSchema(
+          QJsonObject{{QStringLiteral("ignore_cache"),
+                       bareProperty(QStringLiteral("boolean"))},
+                      {QStringLiteral("wait_until"),
+                       bareChoiceProperty({QStringLiteral("load"),
+                                           QStringLiteral("domcontentloaded"),
+                                           QStringLiteral("commit")})}},
+          {})));
   // Paged text/HTML extraction scoped to page, main region, selector, or ref.
   tools.append(toolEntry(
       QStringLiteral("browser_read"),
@@ -2088,6 +2893,8 @@ void appendNavTools(QJsonArray &tools) {
                                    QStringLiteral("jpeg"),
                                    QStringLiteral("webp")})},
               {QStringLiteral("quality"), bareBoundedInteger(1, 100)},
+              {QStringLiteral("filename"),
+               bareProperty(QStringLiteral("string"))},
               {QStringLiteral("x"), bareProperty(QStringLiteral("integer"))},
               {QStringLiteral("y"), bareProperty(QStringLiteral("integer"))},
               {QStringLiteral("width"),
@@ -2116,7 +2923,7 @@ void appendActionTools(QJsonArray &tools) {
               {QStringLiteral("modifiers"),
                stringProperty(QStringLiteral("e.g. \"Control+Shift\"."))}},
           QJsonArray{QStringLiteral("ref")})));
-  // Text input with optional pre-clear and Enter submission.
+  // Text input with optional pre-clear, per-keystroke cadence, and Enter.
   tools.append(toolEntry(
       QStringLiteral("browser_type"),
       QStringLiteral("Type text into element [ref]."),
@@ -2129,32 +2936,46 @@ void appendActionTools(QJsonArray &tools) {
                              QStringLiteral("Clear existing text first."))},
               {QStringLiteral("submit"),
                typedProperty(QStringLiteral("boolean"),
-                             QStringLiteral("Press Enter after typing."))}},
+                             QStringLiteral("Press Enter after typing."))},
+              {QStringLiteral("keystroke"),
+               bareProperty(QStringLiteral("boolean"))},
+              {QStringLiteral("delay_ms"),
+               bareBoundedInteger(0, kMaxTypeDelayMs)}},
           QJsonArray{QStringLiteral("text"), QStringLiteral("ref")})));
-  // Named keys and platform chords (Control+A, Shift+Tab, Enter, etc.).
+  // Named keys, F1-F12, key down/up holds, and platform chords.
   tools.append(toolEntry(
       QStringLiteral("browser_press_key"),
       QStringLiteral(
-          "Press a key or platform chord, e.g. \"Enter\", \"Escape\", "
-          "\"Shift+Tab\", \"Control+A\"/\"Meta+A\"."),
+          "Press (or hold down/up) a key or chord, e.g. \"Enter\", \"F5\", "
+          "\"Shift+Tab\", \"Control+A\"."),
       toolSchema(QJsonObject{{QStringLiteral("keys"),
-                              bareProperty(QStringLiteral("string"))}},
+                              bareProperty(QStringLiteral("string"))},
+                             {QStringLiteral("state"),
+                              bareChoiceProperty({QStringLiteral("press"),
+                                                  QStringLiteral("down"),
+                                                  QStringLiteral("up")})}},
                  QJsonArray{QStringLiteral("keys")})));
-  // Smooth page or container scrolling with delta and remaining-room feedback.
+  // Smooth page/container scrolling (vertical/horizontal) or jump to edge.
   tools.append(toolEntry(
       QStringLiteral("browser_scroll"),
       QStringLiteral(
-          "Scroll page or element [ref]; reports scrolled px, hit target, and "
-          "remaining room."),
-      toolSchema(QJsonObject{{QStringLiteral("ref"),
-                              bareProperty(QStringLiteral("string"))},
-                             {QStringLiteral("direction"),
-                              bareChoiceProperty({QStringLiteral("up"),
-                                                  QStringLiteral("down")})},
-                             {QStringLiteral("amount"),
-                              typedProperty(QStringLiteral("integer"),
-                                            QStringLiteral("Pixels."))}},
-                 {})));
+          "Scroll page or element [ref] in direction or jump to edge; reports "
+          "scrolled px, hit target, and room."),
+      toolSchema(
+          QJsonObject{
+              {QStringLiteral("ref"), bareProperty(QStringLiteral("string"))},
+              {QStringLiteral("direction"),
+               bareChoiceProperty({QStringLiteral("up"), QStringLiteral("down"),
+                                   QStringLiteral("left"),
+                                   QStringLiteral("right")})},
+              {QStringLiteral("amount"),
+               typedProperty(QStringLiteral("integer"),
+                             QStringLiteral("Pixels."))},
+              {QStringLiteral("to"),
+               bareChoiceProperty(
+                   {QStringLiteral("top"), QStringLiteral("bottom"),
+                    QStringLiteral("left"), QStringLiteral("right")})}},
+          {})));
   // One-shot dialog arming for the next JS confirm()/prompt() on the tab.
   tools.append(toolEntry(
       QStringLiteral("browser_dialog"),
@@ -2352,7 +3173,9 @@ void appendFormControlTools(QJsonArray &tools) {
               {QStringLiteral("ref"), bareProperty(QStringLiteral("string"))},
               {QStringLiteral("plain"),
                typedProperty(QStringLiteral("boolean"),
-                             QStringLiteral("paste: plain text only."))}},
+                             QStringLiteral("paste: plain text only."))},
+              {QStringLiteral("include_image"),
+               bareProperty(QStringLiteral("boolean"))}},
           QJsonArray{QStringLiteral("action")})));
 }
 
@@ -2362,7 +3185,9 @@ void appendTabTools(QJsonArray &tools) {
   tools.append(toolEntry(
       QStringLiteral("browser_tabs"),
       QStringLiteral("List tabs with tab_id, index, profile, title, and URL."),
-      toolSchema({}, {})));
+      toolSchema(QJsonObject{{QStringLiteral("all_windows"),
+                              bareProperty(QStringLiteral("boolean"))}},
+                 {})));
   tools.append(toolEntry(
       QStringLiteral("browser_console"),
       QStringLiteral(
@@ -2401,6 +3226,8 @@ void appendTabTools(QJsonArray &tools) {
                stringProperty(
                    QStringLiteral("e.g. fetch, xhr, document, script."))},
               {QStringLiteral("method"),
+               bareProperty(QStringLiteral("string"))},
+              {QStringLiteral("request_id"),
                bareProperty(QStringLiteral("string"))},
               {QStringLiteral("limit"),
                typedProperty(QStringLiteral("integer"),
@@ -2464,6 +3291,11 @@ void appendTabTools(QJsonArray &tools) {
                            QStringLiteral("Keep opened tabs open for user."))}},
           {})));
   // Tab-group organization helpers for user-visible tab grouping.
+  const QJsonObject tab_ids_prop{
+      {QStringLiteral("type"), QStringLiteral("array")},
+      {QStringLiteral("items"), bareTabIdProperty()},
+      {QStringLiteral("minItems"), 1},
+      {QStringLiteral("maxItems"), static_cast<int>(kMaxGroupTabIds)}};
   tools.append(toolEntry(
       QStringLiteral("browser_group_tabs"),
       QStringLiteral("Group tabs into a named/colored Chrome tab group."),
@@ -2472,6 +3304,7 @@ void appendTabTools(QJsonArray &tools) {
               {QStringLiteral("tab_indices"),
                stringProperty(QStringLiteral(
                    "Comma-separated indices (default active)."))},
+              {QStringLiteral("tab_ids"), tab_ids_prop},
               {QStringLiteral("title"), bareProperty(QStringLiteral("string"))},
               {QStringLiteral("color"),
                bareChoiceProperty(
@@ -2487,35 +3320,40 @@ void appendTabTools(QJsonArray &tools) {
       toolSchema(
           QJsonObject{{QStringLiteral("tab_indices"),
                        stringProperty(QStringLiteral(
-                           "Comma-separated indices (default active)."))}},
+                           "Comma-separated indices (default active)."))},
+                      {QStringLiteral("tab_ids"), tab_ids_prop}},
           {})));
 }
 
 void appendWaitForTool(QJsonArray &tools) {
+  const QJsonObject cond_props{
+      {QStringLiteral("text"), bareProperty(QStringLiteral("string"))},
+      {QStringLiteral("url_contains"), bareProperty(QStringLiteral("string"))},
+      {QStringLiteral("url_regex"), bareProperty(QStringLiteral("string"))},
+      {QStringLiteral("selector"), bareProperty(QStringLiteral("string"))},
+      {QStringLiteral("visible"), bareProperty(QStringLiteral("boolean"))},
+      {QStringLiteral("response_url"), bareProperty(QStringLiteral("string"))},
+      {QStringLiteral("response_status"), bareBoundedInteger(100, 599)},
+      {QStringLiteral("network_idle"), bareProperty(QStringLiteral("boolean"))},
+      {QStringLiteral("idle_ms"), bareProperty(QStringLiteral("integer"))},
+      {QStringLiteral("absent"), bareProperty(QStringLiteral("boolean"))}};
+  QJsonObject props = cond_props;
+  props.insert(
+      QStringLiteral("any"),
+      QJsonObject{{QStringLiteral("type"), QStringLiteral("array")},
+                  {QStringLiteral("items"), toolSchema(cond_props, {})},
+                  {QStringLiteral("minItems"), 1},
+                  {QStringLiteral("maxItems"),
+                   static_cast<int>(kMaxWaitAnyConditions)}});
+  props.insert(QStringLiteral("timeout_ms"),
+               typedProperty(QStringLiteral("integer"),
+                             QStringLiteral("Default 8000, max 120000.")));
   tools.append(toolEntry(
       QStringLiteral("browser_wait_for"),
       QStringLiteral(
-          "Wait until one condition holds (text, url_contains, selector "
-          "[pierces shadow DOM], or network_idle), or timeout."),
-      toolSchema(
-          QJsonObject{
-              {QStringLiteral("text"), bareProperty(QStringLiteral("string"))},
-              {QStringLiteral("url_contains"),
-               bareProperty(QStringLiteral("string"))},
-              {QStringLiteral("selector"),
-               bareProperty(QStringLiteral("string"))},
-              {QStringLiteral("network_idle"),
-               bareProperty(QStringLiteral("boolean"))},
-              {QStringLiteral("idle_ms"),
-               typedProperty(QStringLiteral("integer"),
-                             QStringLiteral("Default 500."))},
-              {QStringLiteral("absent"),
-               typedProperty(QStringLiteral("boolean"),
-                             QStringLiteral("Wait until condition clears."))},
-              {QStringLiteral("timeout_ms"),
-               typedProperty(QStringLiteral("integer"),
-                             QStringLiteral("Default 8000, max 120000."))}},
-          {})));
+          "Wait for text, url_contains, url_regex, selector (+visible), "
+          "response_url (+response_status), network_idle, or any([...])."),
+      toolSchema(props, {})));
 }
 
 void appendInspectionTools(QJsonArray &tools) {
@@ -2527,7 +3365,9 @@ void appendInspectionTools(QJsonArray &tools) {
                  QJsonArray{QStringLiteral("ref")})));
   tools.append(toolEntry(
       QStringLiteral("browser_get_attribute"),
-      QStringLiteral("Read one or all attributes on element [ref]."),
+      QStringLiteral(
+          "Read one or all attributes (plus validationMessage, validity, "
+          "visibility, pointer-events) on [ref]."),
       toolSchema(
           QJsonObject{
               {QStringLiteral("ref"), bareProperty(QStringLiteral("string"))},
@@ -2537,11 +3377,19 @@ void appendInspectionTools(QJsonArray &tools) {
   tools.append(toolEntry(
       QStringLiteral("browser_box"),
       QStringLiteral(
-          "Read element [ref] CSS box, screenshot_center, viewport visibility, "
-          "and occlusion."),
-      toolSchema(QJsonObject{{QStringLiteral("ref"),
-                              bareProperty(QStringLiteral("string"))}},
-                 QJsonArray{QStringLiteral("ref")})));
+          "Read [ref] CSS box, screenshot_center, visibility, occlusion, and "
+          "optional computed_styles."),
+      toolSchema(
+          QJsonObject{
+              {QStringLiteral("ref"), bareProperty(QStringLiteral("string"))},
+              {QStringLiteral("computed_styles"),
+               QJsonObject{{QStringLiteral("type"), QStringLiteral("array")},
+                           {QStringLiteral("items"),
+                            bareProperty(QStringLiteral("string"))},
+                           {QStringLiteral("minItems"), 1},
+                           {QStringLiteral("maxItems"),
+                            static_cast<int>(kMaxComputedStyles)}}}},
+          QJsonArray{QStringLiteral("ref")})));
   tools.append(toolEntry(
       QStringLiteral("browser_focus"),
       QStringLiteral("Focus element [ref] without clicking."),
@@ -2565,43 +3413,87 @@ void appendWindowTools(QJsonArray &tools) {
   tools.append(toolEntry(
       QStringLiteral("browser_window"),
       QStringLiteral(
-          "Open, bind (focus without raising), or close a Chrome window "
+          "Open, bind (focus), resize, set state, or close a Chrome window "
           "(prefer browser_new_tab)."),
       toolSchema(
           QJsonObject{
               {QStringLiteral("action"),
-               bareChoiceProperty({QStringLiteral("new"),
-                                   QStringLiteral("focus"),
-                                   QStringLiteral("close")})},
+               bareChoiceProperty(
+                   {QStringLiteral("new"), QStringLiteral("focus"),
+                    QStringLiteral("close"), QStringLiteral("resize"),
+                    QStringLiteral("state")})},
               {QStringLiteral("window_id"),
                bareProperty(QStringLiteral("integer"))},
               {QStringLiteral("url"), bareProperty(QStringLiteral("string"))},
+              {QStringLiteral("width"),
+               bareProperty(QStringLiteral("integer"))},
+              {QStringLiteral("height"),
+               bareProperty(QStringLiteral("integer"))},
+              {QStringLiteral("left"), bareProperty(QStringLiteral("integer"))},
+              {QStringLiteral("top"), bareProperty(QStringLiteral("integer"))},
+              {QStringLiteral("state"),
+               bareChoiceProperty({QStringLiteral("normal"),
+                                   QStringLiteral("minimized"),
+                                   QStringLiteral("maximized"),
+                                   QStringLiteral("fullscreen")})},
               {QStringLiteral("profile"),
                profileProperty(QStringLiteral("open the window in"))}},
           QJsonArray{QStringLiteral("action")})));
 }
 
 void appendInfraTools(QJsonArray &tools) {
+  const QJsonObject geo_schema = toolSchema(
+      QJsonObject{
+          {QStringLiteral("latitude"), bareProperty(QStringLiteral("number"))},
+          {QStringLiteral("longitude"), bareProperty(QStringLiteral("number"))},
+          {QStringLiteral("accuracy"), bareProperty(QStringLiteral("number"))}},
+      QJsonArray{QStringLiteral("latitude"), QStringLiteral("longitude")});
   tools.append(toolEntry(
       QStringLiteral("browser_emulate"),
       QStringLiteral(
-          "Emulate viewport, DPR, mobile, touch, or user_agent on tab "
-          "(reset:true restores)."),
-      toolSchema(QJsonObject{{QStringLiteral("width"),
-                              bareProperty(QStringLiteral("integer"))},
-                             {QStringLiteral("height"),
-                              bareProperty(QStringLiteral("integer"))},
-                             {QStringLiteral("device_scale_factor"),
-                              bareProperty(QStringLiteral("number"))},
-                             {QStringLiteral("mobile"),
-                              bareProperty(QStringLiteral("boolean"))},
-                             {QStringLiteral("user_agent"),
-                              bareProperty(QStringLiteral("string"))},
-                             {QStringLiteral("touch"),
-                              bareProperty(QStringLiteral("boolean"))},
-                             {QStringLiteral("reset"),
-                              bareProperty(QStringLiteral("boolean"))}},
-                 {})));
+          "Emulate viewport, DPR, mobile, touch, UA, media/scheme, geo, "
+          "tz/locale, network, or CPU on tab (reset:true restores)."),
+      toolSchema(
+          QJsonObject{{QStringLiteral("width"),
+                       bareProperty(QStringLiteral("integer"))},
+                      {QStringLiteral("height"),
+                       bareProperty(QStringLiteral("integer"))},
+                      {QStringLiteral("device_scale_factor"),
+                       bareProperty(QStringLiteral("number"))},
+                      {QStringLiteral("mobile"),
+                       bareProperty(QStringLiteral("boolean"))},
+                      {QStringLiteral("user_agent"),
+                       bareProperty(QStringLiteral("string"))},
+                      {QStringLiteral("touch"),
+                       bareProperty(QStringLiteral("boolean"))},
+                      {QStringLiteral("color_scheme"),
+                       bareChoiceProperty({QStringLiteral("light"),
+                                           QStringLiteral("dark"),
+                                           QStringLiteral("no-preference")})},
+                      {QStringLiteral("reduced_motion"),
+                       bareChoiceProperty({QStringLiteral("reduce"),
+                                           QStringLiteral("no-preference")})},
+                      {QStringLiteral("media"),
+                       bareChoiceProperty({QStringLiteral("screen"),
+                                           QStringLiteral("print"),
+                                           QStringLiteral("")})},
+                      {QStringLiteral("geolocation"), geo_schema},
+                      {QStringLiteral("timezone_id"),
+                       bareProperty(QStringLiteral("string"))},
+                      {QStringLiteral("locale"),
+                       bareProperty(QStringLiteral("string"))},
+                      {QStringLiteral("offline"),
+                       bareProperty(QStringLiteral("boolean"))},
+                      {QStringLiteral("network_preset"),
+                       bareChoiceProperty(
+                           {QStringLiteral("none"), QStringLiteral("offline"),
+                            QStringLiteral("slow_3g"),
+                            QStringLiteral("fast_3g"), QStringLiteral("4g")})},
+                      {QStringLiteral("cpu_throttle"),
+                       bareProperty(QStringLiteral("number"))},
+                      {QStringLiteral("reset"),
+                       bareProperty(QStringLiteral("boolean"))}},
+          {})));
 }
 
 void appendPrintTool(QJsonArray &tools) {
@@ -2609,24 +3501,37 @@ void appendPrintTool(QJsonArray &tools) {
       QStringLiteral("browser_print"),
       QStringLiteral(
           "Save tab as PDF to Downloads/ChromeControlMCP and return its path."),
-      toolSchema(
-          QJsonObject{{QStringLiteral("landscape"),
-                       bareProperty(QStringLiteral("boolean"))},
-                      {QStringLiteral("scale"),
-                       typedProperty(QStringLiteral("number"),
-                                     QStringLiteral("0.1-2 (default 1)."))},
-                      {QStringLiteral("paper_width"),
-                       typedProperty(QStringLiteral("number"),
-                                     QStringLiteral("Inches."))},
-                      {QStringLiteral("paper_height"),
-                       typedProperty(QStringLiteral("number"),
-                                     QStringLiteral("Inches."))},
-                      {QStringLiteral("print_background"),
-                       typedProperty(QStringLiteral("boolean"),
-                                     QStringLiteral("Default true."))},
-                      {QStringLiteral("page_ranges"),
-                       stringProperty(QStringLiteral("e.g. \"1-3\"."))}},
-          {})));
+      toolSchema(QJsonObject{{QStringLiteral("landscape"),
+                              bareProperty(QStringLiteral("boolean"))},
+                             {QStringLiteral("scale"),
+                              bareProperty(QStringLiteral("number"))},
+                             {QStringLiteral("paper_width"),
+                              bareProperty(QStringLiteral("number"))},
+                             {QStringLiteral("paper_height"),
+                              bareProperty(QStringLiteral("number"))},
+                             {QStringLiteral("margin_top"),
+                              bareProperty(QStringLiteral("number"))},
+                             {QStringLiteral("margin_bottom"),
+                              bareProperty(QStringLiteral("number"))},
+                             {QStringLiteral("margin_left"),
+                              bareProperty(QStringLiteral("number"))},
+                             {QStringLiteral("margin_right"),
+                              bareProperty(QStringLiteral("number"))},
+                             {QStringLiteral("print_background"),
+                              bareProperty(QStringLiteral("boolean"))},
+                             {QStringLiteral("display_header_footer"),
+                              bareProperty(QStringLiteral("boolean"))},
+                             {QStringLiteral("header_template"),
+                              bareProperty(QStringLiteral("string"))},
+                             {QStringLiteral("footer_template"),
+                              bareProperty(QStringLiteral("string"))},
+                             {QStringLiteral("prefer_css_page_size"),
+                              bareProperty(QStringLiteral("boolean"))},
+                             {QStringLiteral("page_ranges"),
+                              bareProperty(QStringLiteral("string"))},
+                             {QStringLiteral("filename"),
+                              bareProperty(QStringLiteral("string"))}},
+                 {})));
 }
 
 void appendPermissionTool(QJsonArray &tools) {
@@ -2714,16 +3619,22 @@ void appendDownloadTool(QJsonArray &tools) {
   tools.append(toolEntry(
       QStringLiteral("browser_download"),
       QStringLiteral(
-          "Download an http(s) URL to disk and return saved path and size."),
+          "Download an http(s) URL (default), or list/wait on session-"
+          "triggered downloads."),
       toolSchema(
           QJsonObject{
+              {QStringLiteral("action"),
+               bareChoiceProperty({QStringLiteral("download"),
+                                   QStringLiteral("list"),
+                                   QStringLiteral("wait")})},
               {QStringLiteral("url"), bareProperty(QStringLiteral("string"))},
               {QStringLiteral("filename"),
                stringProperty(QStringLiteral("Relative filename, no \"..\"."))},
+              {QStringLiteral("download_id"), bareTabIdProperty()},
               {QStringLiteral("timeout_ms"),
                typedProperty(QStringLiteral("integer"),
                              QStringLiteral("Default 30000."))}},
-          QJsonArray{QStringLiteral("url")})));
+          {})));
 }
 
 void appendRecordTools(QJsonArray &tools) {
@@ -3973,33 +4884,63 @@ QString findQueryFrom(const QJsonObject &arguments, FindQuery *out) {
   const QString phrase =
       arguments.value(QStringLiteral("query")).toString().trimmed();
   const QString pattern = arguments.value(QStringLiteral("regex")).toString();
-  const int given = static_cast<int>(!text.isEmpty()) +
-                    static_cast<int>(!phrase.isEmpty()) +
-                    static_cast<int>(!pattern.isEmpty());
+  const bool has_queries = arguments.contains(QStringLiteral("queries"));
+  const int given =
+      static_cast<int>(!text.isEmpty()) + static_cast<int>(!phrase.isEmpty()) +
+      static_cast<int>(!pattern.isEmpty()) + static_cast<int>(has_queries);
   if (given == 0) {
     return QStringLiteral(
         "browser_find needs one of text (the words to look for), query (the "
         "same as a phrase, where a role word such as \"button\" or \"link\" "
-        "filters by role) or regex (a pattern).");
+        "filters by role), queries (1-10 phrases in one capture) or regex (a "
+        "pattern).");
   }
   if (given > 1) {
     return QStringLiteral(
-        "Give browser_find one of text, query or regex, not several.");
+        "Give browser_find one of text, query, queries or regex, not several.");
   }
-  query.text = text.isEmpty() ? phrase : text;
-  query.natural = !phrase.isEmpty();
-  query.regex = pattern;
-  if (query.text.size() > kMaxFindTextChars ||
-      query.regex.size() > kMaxFindTextChars) {
-    return QStringLiteral(
-               "browser_find takes at most %1 characters; look for a shorter "
-               "part of the name.")
-        .arg(kMaxFindTextChars);
-  }
-  if (!query.regex.isEmpty()) {
-    QString regex_error;
-    if (!compileFindRegex(query.regex, &regex_error).has_value()) {
-      return regex_error;
+  if (has_queries) {
+    const QJsonValue qval = arguments.value(QStringLiteral("queries"));
+    if (!qval.isArray()) {
+      return QStringLiteral("queries must be an array of non-empty strings.");
+    }
+    const QJsonArray arr = qval.toArray();
+    if (arr.isEmpty() || arr.size() > kMaxFindQueries) {
+      return QStringLiteral("queries must hold 1 to %1 phrases.")
+          .arg(kMaxFindQueries);
+    }
+    for (const QJsonValue entry : arr) {
+      if (!entry.isString()) {
+        return QStringLiteral("queries must be an array of non-empty strings.");
+      }
+      const QString item = entry.toString().trimmed();
+      if (item.isEmpty()) {
+        return QStringLiteral("queries must be an array of non-empty strings.");
+      }
+      if (item.size() > kMaxFindTextChars) {
+        return QStringLiteral(
+                   "browser_find takes at most %1 characters; look for a "
+                   "shorter part of the name.")
+            .arg(kMaxFindTextChars);
+      }
+      query.queries.append(item);
+    }
+  } else {
+    query.text = text.isEmpty() ? phrase : text;
+    query.natural = !phrase.isEmpty();
+    query.regex = pattern;
+    if (query.text.size() > kMaxFindTextChars ||
+        query.regex.size() > kMaxFindTextChars) {
+      return QStringLiteral(
+                 "browser_find takes at most %1 characters; look for a shorter "
+                 "part of the name.")
+          .arg(kMaxFindTextChars);
+    }
+    if (!query.regex.isEmpty()) {
+      QString regex_error;
+      if (!compileFindRegex(query.regex, &regex_error).has_value()) {
+        return regex_error;
+      }
     }
   }
   query.role =
@@ -4021,7 +4962,10 @@ QString findQueryFrom(const QJsonObject &arguments, FindQuery *out) {
   return {};
 }
 
-QString renderFind(const SnapshotView &view, const FindQuery &query) {
+namespace {
+
+QString renderSingleFind(const SnapshotView &view, const FindQuery &query,
+                         bool include_notes) {
   QSet<QString> roles =
       query.role.isEmpty() ? QSet<QString>{} : rolesFor(query.role);
   QString needle = normalized(query.text);
@@ -4054,6 +4998,7 @@ QString renderFind(const SnapshotView &view, const FindQuery &query) {
     matches = matchLines(view, normalized(query.text), true, nullptr, {});
   }
   const QString what = describeFind(query);
+  const QString tail = include_notes ? view.notes : QString();
   if (matches.isEmpty()) {
     const QString near_needle =
         needle.isEmpty() ? normalized(query.text) : needle;
@@ -4061,7 +5006,7 @@ QString renderFind(const SnapshotView &view, const FindQuery &query) {
            closestNames(view, near_needle) +
            QStringLiteral("Try fewer words, or browser_snapshot with filter "
                           "\"interactive\".\n") +
-           view.notes;
+           tail;
   }
   const qsizetype shown =
       std::min<qsizetype>(matches.size(), query.max_results);
@@ -4083,7 +5028,26 @@ QString renderFind(const SnapshotView &view, const FindQuery &query) {
     }
     last_context = context;
   }
-  return text + view.notes;
+  return text + tail;
+}
+
+} // namespace
+
+QString renderFind(const SnapshotView &view, const FindQuery &query) {
+  if (!query.queries.isEmpty()) {
+    QStringList sections;
+    sections.reserve(query.queries.size());
+    for (const QString &phrase : query.queries) {
+      FindQuery sub;
+      sub.text = phrase;
+      sub.natural = true;
+      sub.role = query.role;
+      sub.max_results = query.max_results;
+      sections.append(renderSingleFind(view, sub, /*include_notes=*/false));
+    }
+    return sections.join(QLatin1Char('\n')) + view.notes;
+  }
+  return renderSingleFind(view, query, /*include_notes=*/true);
 }
 
 QString readRequestFrom(const QJsonObject &arguments, ReadRequest *out) {

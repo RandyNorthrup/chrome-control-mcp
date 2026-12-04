@@ -305,8 +305,61 @@ export function scrollDirection(raw) {
     return "down";
   }
   const dir = String(raw).trim().toLowerCase();
-  if (dir !== "up" && dir !== "down") {
-    throw new Error('browser_scroll direction must be "up" or "down".');
+  if (dir !== "up" && dir !== "down" && dir !== "left" && dir !== "right") {
+    throw new Error(
+      'browser_scroll direction must be "up", "down", "left", or "right".',
+    );
   }
   return dir;
+}
+
+export function scrollEdge(raw) {
+  const edge = String(raw || "")
+    .trim()
+    .toLowerCase();
+  if (
+    edge !== "top" &&
+    edge !== "bottom" &&
+    edge !== "left" &&
+    edge !== "right"
+  ) {
+    throw new Error(
+      'browser_scroll to must be "top", "bottom", "left", or "right".',
+    );
+  }
+  return edge;
+}
+
+// Resolve a single character for keystroke-by-keystroke typing (browser_type keystroke:true).
+// Returns { def, modifiers } for ASCII/US keyboard keys or null for Unicode characters that
+// should be dispatched as Input.dispatchKeyEvent({ type: "char", text }).
+export function keystrokeDefinition(ch) {
+  if (ch === "\n" || ch === "\r") {
+    return { def: KEY_DEFS.enter, modifiers: 0 };
+  }
+  if (ch === "\t") {
+    return { def: KEY_DEFS.tab, modifiers: 0 };
+  }
+  if (ch === " ") {
+    return { def: KEY_DEFS.space, modifiers: 0 };
+  }
+  if (/^[a-z]$/.test(ch)) {
+    return { def: keyDefinition(ch, 0), modifiers: 0 };
+  }
+  if (/^[A-Z]$/.test(ch)) {
+    return {
+      def: keyDefinition(ch, MODIFIER_BITS.shift),
+      modifiers: MODIFIER_BITS.shift,
+    };
+  }
+  if (/^[0-9]$/.test(ch)) {
+    return { def: keyDefinition(ch, 0), modifiers: 0 };
+  }
+  const shiftedValues = Object.values(SHIFTED_KEYS);
+  const needsShift = shiftedValues.includes(ch);
+  if (OEM_KEYS[ch]) {
+    const mods = needsShift ? MODIFIER_BITS.shift : 0;
+    return { def: keyDefinition(ch, mods), modifiers: mods };
+  }
+  return null;
 }

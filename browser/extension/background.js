@@ -1,5 +1,6 @@
 import {
   AGENT_CURSOR_ID,
+  ALLOWED_COMPUTED_STYLES,
   CLICK_SAMPLES,
   CLIPBOARD_BINDING,
   CLIPBOARD_STATE_KEY,
@@ -16,11 +17,13 @@ import {
   MAX_FILE_INPUT_NODES,
   MAX_LIST_TABS,
   MAX_MEDIA_NODES,
+  MAX_NETWORK_BODY_CHARS,
   MAX_NETWORK_ENTRIES,
   MAX_PDF_BASE64,
   MAX_PENDING_REQUESTS,
   MAX_SHOT_BASE64,
   MAX_SHOT_EDGE_PX,
+  MAX_STAGED_UPLOADS_IN_FLIGHT,
   MAX_STAGED_UPLOAD_BYTES,
   MAX_STAGE_PIECE_BASE64,
   MAX_STORAGE_KEYS,
@@ -29,6 +32,7 @@ import {
   MAX_TAB_TITLE_CHARS,
   MAX_TAB_URL_CHARS,
   MAX_TIMELINE_ENTRIES,
+  MAX_TRACKED_DOWNLOADS,
   MAX_UNTIMED_POLLS,
   MAX_UPLOADS_IN_FLIGHT,
   MAX_UPLOAD_BASE64,
@@ -36,6 +40,7 @@ import {
   MODIFIER_BITS,
   MOUSE_BUTTONS,
   NAV_TIMEOUT_MS,
+  NETWORK_PRESETS,
   NEW_WINDOW_FOCUS_SETTLE_MS,
   ON_SCREEN_CAPTURE_DEADLINE_MS,
   PAGE_DELAY_GRACE_MS,
@@ -94,6 +99,7 @@ import {
   scrollOffsetsAndContextFn,
   scrollOffsetsFn,
   scrollRoom,
+  scrollToEdgeFn,
   selectCallArgs,
   selectOptionFn,
   stageAppendFn,
@@ -107,6 +113,7 @@ import {
   documentHitPoint,
   keyDownEvent,
   keyEventBase,
+  keystrokeDefinition,
   mouseButton,
   parseChord,
   parseModifiers,
@@ -115,6 +122,7 @@ import {
   quadRect,
   scrollAmountPx,
   scrollDirection,
+  scrollEdge,
 } from "./lib/input_keys.js";
 import {
   base64ToBytes,
@@ -148,6 +156,7 @@ import {
   capField,
   cleanProfileName,
   compareVersions,
+  compileSafeUrlRegex,
   consoleArgText,
   cookieDetails,
   cookieReachesAny,
@@ -174,6 +183,7 @@ import {
   recordingResolution,
   relatedHosts,
   relativeName,
+  sanitizeHeaders,
   shotMatchesRender,
   storageIdFor,
   storedPairs,
@@ -262,12 +272,18 @@ function recordConsole(tab, entry) {
   );
 }
 
-function recordNetwork(tab, entry) {
-  tab.networkDropped += pushBounded(
-    tab.networkEntries,
-    entry,
-    MAX_NETWORK_ENTRIES,
-  );
+function recordNetwork(tab, entry, detail = null) {
+  const dropped = pushBounded(tab.networkEntries, entry, MAX_NETWORK_ENTRIES);
+  tab.networkDropped += dropped;
+  if (detail && entry.request_id) {
+    tab.networkDetails.set(entry.request_id, detail);
+    if (tab.networkDetails.size > MAX_NETWORK_ENTRIES) {
+      const oldest = tab.networkDetails.keys().next();
+      if (!oldest.done) {
+        tab.networkDetails.delete(oldest.value);
+      }
+    }
+  }
 }
 
 // Everything one assistant session owns that is not about one particular page.
@@ -363,10 +379,12 @@ function makeSession(hub = CC_HUB) {
     // The tab the command in flight acted on, for its reply's tabId and domEpoch.
     actedTabId: null,
 
-    // What the command in flight caused: tabs its page opened, and a file chooser its page asked
-    // for. Both are reported on that command's reply, because they are results of what it did.
+    // What the command in flight caused: tabs its page opened, a file chooser its page asked
+    // for, and page-triggered downloads started during an opener command.
     openedDuringCommand: [],
     chooserDuringCommand: null,
+    downloadsDuringCommand: [],
+    trackedDownloads: new Map(),
 
     // Windows this session's pages asked to open (Page.windowOpen) in the last few seconds, waiting
     // to be matched to the tab Chrome creates for each: {url, at, opener}.
@@ -533,7 +551,26 @@ function makeTabState(tabId, origin) {
     // request completes so a long-lived page does not accumulate one entry per subresource.
     networkPending: new Map(),
     networkEntries: [],
+    networkDetails: new Map(),
     networkDropped: 0,
+
+    // Timestamp when the last action command started on this tab, letting
+    // browser_wait_for(response_url) match responses triggered by the preceding action
+    // without matching stale requests from earlier turns.
+    lastActionStartedMs: 0,
+
+    // Keys currently held down via browser_press_key(state:"down"), auto-released on nav/detach.
+    heldKeys: new Map(),
+
+    // Which optional emulation overrides are currently active so reset clears all of them cleanly.
+    emulationFlags: {
+      media: false,
+      geolocation: false,
+      timezone: false,
+      locale: false,
+      network: false,
+      cpu: false,
+    },
 
     // The tab's real User-Agent, captured before any browser_emulate override so reset can restore
     // it. Null until first captured; cleared on detach.
@@ -1987,6 +2024,83 @@ async function handleRecordStop(session) {
   };
 }
 
+// Download IDs created internally by saveRecordingFile so chrome.downloads.onCreated does not
+// misattribute recording saves as page-triggered downloads.
+const internalDownloadIds = new Set();
+
+function recordTrackedDownload(session, item, announce = false) {
+  if (!session || !item || typeof item.id !== "number") {
+    return;
+  }
+  const summary = {
+    id: item.id,
+    url: boundedText(item.finalUrl || item.url || "", MAX_ENTRY_URL_CHARS),
+    filename: boundedText(item.filename || "", 256),
+    mime: boundedText(item.mime || "", 64),
+    state: item.state || "in_progress",
+    startedAt: Date.now(),
+  };
+  if (
+    !session.trackedDownloads.has(item.id) &&
+    session.trackedDownloads.size >= MAX_TRACKED_DOWNLOADS
+  ) {
+    const oldest = session.trackedDownloads.keys().next();
+    if (!oldest.done) {
+      session.trackedDownloads.delete(oldest.value);
+    }
+  }
+  session.trackedDownloads.set(item.id, summary);
+  if (announce) {
+    session.downloadsDuringCommand.push({
+      id: summary.id,
+      url: summary.url,
+      filename: summary.filename,
+      mime: summary.mime,
+      state: summary.state,
+    });
+  }
+}
+
+function handleDownloadCreated(item) {
+  if (!item || typeof item.id !== "number") {
+    return;
+  }
+  if (internalDownloadIds.has(item.id)) {
+    return;
+  }
+  for (const s of sessions) {
+    if (s.trackedDownloads && s.trackedDownloads.has(item.id)) {
+      return;
+    }
+  }
+  const now = Date.now();
+  const active = [...sessions].filter(
+    (s) => !s.ended && s.openerUntil > now && s.tabs.size > 0,
+  );
+  if (active.length === 0) {
+    return;
+  }
+  let matched = null;
+  if (typeof item.tabId === "number" && item.tabId >= 0) {
+    matched = active.find((s) => s.tabs.has(item.tabId)) || null;
+  }
+  if (!matched && active.length === 1) {
+    matched = active[0];
+  }
+  if (matched) {
+    recordTrackedDownload(matched, item, true);
+  }
+}
+
+if (
+  typeof chrome !== "undefined" &&
+  chrome.downloads &&
+  chrome.downloads.onCreated &&
+  typeof chrome.downloads.onCreated.addListener === "function"
+) {
+  chrome.downloads.onCreated.addListener(handleDownloadCreated);
+}
+
 // Land a data: url on disk and report where it went. The video never comes back
 // through a tool reply: the bridge is one command, one reply, with hard caps on
 // the reply, so a path is the only thing a video can be reported as.
@@ -2000,21 +2114,26 @@ async function saveRecordingFile(url, filename) {
   if (typeof id !== "number") {
     throw new Error("The recording could not be saved.");
   }
-  for (let attempt = 0; attempt < 100; attempt += 1) {
-    const [item] = await chrome.downloads.search({ id });
-    if (item && item.state === "complete") {
-      return item.filename;
+  internalDownloadIds.add(id);
+  try {
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+      const [item] = await chrome.downloads.search({ id });
+      if (item && item.state === "complete") {
+        return item.filename;
+      }
+      if (item && item.state === "interrupted") {
+        throw new Error(
+          "Saving the recording was interrupted: " + (item.error || "unknown"),
+        );
+      }
+      await new Promise((resolve) => {
+        setTimeout(resolve, 50);
+      });
     }
-    if (item && item.state === "interrupted") {
-      throw new Error(
-        "Saving the recording was interrupted: " + (item.error || "unknown"),
-      );
-    }
-    await new Promise((resolve) => {
-      setTimeout(resolve, 50);
-    });
+    throw new Error("Saving the recording did not finish in time.");
+  } finally {
+    internalDownloadIds.delete(id);
   }
-  throw new Error("Saving the recording did not finish in time.");
 }
 
 // -- Frame dispatch ----------------------------------------------------------
@@ -2515,6 +2634,10 @@ function reportSideEffects(session, payload) {
     payload.page_clipboard = session.clipboardDuringCommand;
     session.clipboardDuringCommand = null;
   }
+  if (session.downloadsDuringCommand.length > 0) {
+    payload.downloads = session.downloadsDuringCommand;
+    session.downloadsDuringCommand = [];
+  }
   return payload;
 }
 
@@ -2584,8 +2707,8 @@ const COMMAND_TABLE = new Map([
       args: false,
     },
   ],
-  ["reload", { fn: handleReload, tab: true, args: false }],
-  ["listTabs", { fn: handleListTabs, tab: false, args: false }],
+  ["reload", { fn: handleReload, tab: true, args: true }],
+  ["listTabs", { fn: handleListTabs, tab: false, args: true }],
   // The server's own questions, never a tool: which profile this is, and whether it has a tab.
   ["profileState", { fn: handleProfileState, tab: false, args: false }],
   ["findTab", { fn: handleFindTab, tab: false, args: true }],
@@ -2707,6 +2830,9 @@ async function dispatchCommand(session, cmd, args) {
   const opensClipboard = Boolean(tab) && CLIPBOARD_COMMANDS.has(cmd);
   if (opensClipboard) {
     tab.inputUntil = Infinity;
+  }
+  if (tab && (OPENER_COMMANDS.has(cmd) || CHANGE_COMMANDS.has(cmd))) {
+    tab.lastActionStartedMs = Date.now();
   }
   // Read-only commands that cannot mutate DOM state preserve the verified snapshot cache;
   // every other tab-scoped command invalidates it immediately.
@@ -3196,6 +3322,10 @@ async function dropTab(session, tabId, { closed = false } = {}) {
 async function detachTab(session, state, { closed = false } = {}) {
   const wasAttached = state.attached;
   const hadFetch = state.fetchEnabled;
+  const heldToRelease =
+    state.heldKeys && state.heldKeys.size > 0
+      ? [...state.heldKeys.values()]
+      : [];
   // Cleared BEFORE the detach, so the onDetach listener this detach fires does not find the tab
   // still attached and release it a second time.
   state.attached = false;
@@ -3209,6 +3339,16 @@ async function detachTab(session, state, { closed = false } = {}) {
   await restorePageClipboard(state.id, { attached: wasAttached });
   if (wasAttached) {
     await Promise.all([
+      ...heldToRelease.map((held) =>
+        sendCdp(
+          state.id,
+          "Input.dispatchKeyEvent",
+          Object.assign(
+            { type: "keyUp" },
+            keyEventBase(held.def, held.modifiers),
+          ),
+        ).catch(() => {}),
+      ),
       sendCdp(state.id, "Runtime.evaluate", {
         expression: filePickerRestoreScript(),
       }).catch(() => {}),
@@ -4721,11 +4861,31 @@ async function handleClipboard(session, tabId, args) {
   }
   if (action === "read") {
     const clip = clipboardOf(session, agent);
-    return Object.assign(
+    const out = Object.assign(
       { ok: true, action },
       clipboardSummary(clip),
       clip ? { text: clip.text, html: clip.html } : {},
     );
+    if (args.include_image === true && clip && Array.isArray(clip.files)) {
+      const img = clip.files.find(
+        (f) =>
+          f &&
+          (f.type === "image/png" ||
+            f.type === "image/jpeg" ||
+            f.type === "image/webp") &&
+          typeof f.data === "string" &&
+          f.data.length > 0 &&
+          f.data.length <= MAX_SHOT_BASE64,
+      );
+      if (img) {
+        out.image_data = img.data;
+        out.image_mime = img.type;
+        out.image_name = img.name;
+      } else {
+        out.has_image = false;
+      }
+    }
+    return out;
   }
   if (action === "clear") {
     const had = session.clipboards.delete(agent);
@@ -5114,8 +5274,18 @@ function releaseTabState(session, state) {
   state.consoleEntries = []; // what a page we no longer drive said is not this session's record
   state.consoleDropped = 0;
   state.networkEntries = [];
+  state.networkDetails.clear();
   state.networkDropped = 0;
   state.networkPending.clear();
+  state.heldKeys.clear();
+  state.emulationFlags = {
+    media: false,
+    geolocation: false,
+    timezone: false,
+    locale: false,
+    network: false,
+    cpu: false,
+  };
   state.networkInstrumented = false; // nor does the Network domain: the next attach enables its own
   state.originalUserAgent = null; // emulation overrides end with the attachment; recapture next time
   state.httpAuthCreds = null; // armed HTTP-auth credentials do not carry across attachments
@@ -5322,12 +5492,16 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
         }
       }
       tab.networkPending.set(params.requestId, {
+        requestId: boundedText(params.requestId, 64),
         method: boundedText(params.request ? params.request.method : "", 16),
         url: boundedText(
           params.request ? params.request.url : "",
           MAX_ENTRY_URL_CHARS,
         ),
         type: boundedText(params.type, 32),
+        requestHeaders: sanitizeHeaders(
+          params.request && params.request.headers,
+        ),
         startedMs: Date.now(),
       });
     }
@@ -5356,6 +5530,7 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
       tab.networkPending.delete(params.requestId);
       const mime = boundedText(params.response.mimeType, 64);
       const entry = {
+        request_id: pending.requestId || boundedText(params.requestId, 64),
         method: pending.method,
         url: pending.url,
         type: pending.type,
@@ -5366,7 +5541,12 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
       if (mime) {
         entry.mime_type = mime;
       }
-      recordNetwork(tab, entry);
+      recordNetwork(tab, entry, {
+        request_headers: pending.requestHeaders || {},
+        response_headers: sanitizeHeaders(params.response.headers),
+        status_text: boundedText(params.response.statusText || "", 128),
+        protocol: boundedText(params.response.protocol || "", 32),
+      });
     }
     return;
   }
@@ -5383,19 +5563,28 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
       if (pending) {
         tab.networkPending.delete(params.requestId);
         if (method === "Network.loadingFailed") {
-          recordNetwork(tab, {
-            method: pending.method,
-            url: pending.url,
-            type: pending.type,
-            // A request that never got a response has no status; saying 0 would read as a server
-            // answering 0. The error text is the answer in that case.
-            status: null,
-            failed: true,
-            error:
-              boundedText(params.errorText, MAX_ENTRY_TEXT_CHARS) || "failed",
-            ms: Math.max(0, Date.now() - pending.startedMs),
-            timestamp_ms: Date.now(),
-          });
+          recordNetwork(
+            tab,
+            {
+              request_id:
+                pending.requestId || boundedText(params.requestId, 64),
+              method: pending.method,
+              url: pending.url,
+              type: pending.type,
+              // A request that never got a response has no status; saying 0 would read as a server
+              // answering 0. The error text is the answer in that case.
+              status: null,
+              failed: true,
+              error:
+                boundedText(params.errorText, MAX_ENTRY_TEXT_CHARS) || "failed",
+              ms: Math.max(0, Date.now() - pending.startedMs),
+              timestamp_ms: Date.now(),
+            },
+            {
+              request_headers: pending.requestHeaders || {},
+              response_headers: {},
+            },
+          );
         }
       }
     }
@@ -5566,6 +5755,20 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
       if (tab.fetchEnabled) {
         tab.fetchEnabled = false;
         void sendCdp(source.tabId, "Fetch.disable").catch(() => {});
+      }
+      // Release any keys held via browser_press_key(state:"down") before navigation clears them.
+      if (tab.heldKeys && tab.heldKeys.size > 0) {
+        for (const heldKey of tab.heldKeys.values()) {
+          void sendCdp(
+            source.tabId,
+            "Input.dispatchKeyEvent",
+            Object.assign(
+              { type: "keyUp" },
+              keyEventBase(heldKey.def, heldKey.modifiers),
+            ),
+          ).catch(() => {});
+        }
+        tab.heldKeys.clear();
       }
       // A file input the old document asked to fill is gone with it.
       tab.fileChooser = null;
@@ -7956,7 +8159,40 @@ async function handleType(session, tabId, args) {
     args.clear === true &&
     (checked === true || (checked && checked.selected === true));
   const shouldSubmit = args.submit === true;
-  const isMac = shouldDelete || shouldSubmit ? await isMacPlatform() : false;
+  const delayMs =
+    typeof args.delay_ms === "number" && Number.isFinite(args.delay_ms)
+      ? Math.max(0, Math.min(200, Math.round(args.delay_ms)))
+      : 0;
+  const useKeystroke = args.keystroke === true || delayMs > 0;
+  const isMac =
+    shouldDelete || shouldSubmit || useKeystroke
+      ? await isMacPlatform()
+      : false;
+  if (useKeystroke) {
+    if (shouldDelete) {
+      await dispatchKey(tabId, KEY_DEFS.backspace, 0);
+    }
+    const chars = Array.from(text);
+    for (let i = 0; i < chars.length; i += 1) {
+      const ch = chars[i];
+      const mapped = keystrokeDefinition(ch);
+      if (mapped) {
+        await dispatchKey(tabId, mapped.def, mapped.modifiers);
+      } else {
+        await sendCdp(tabId, "Input.dispatchKeyEvent", {
+          type: "char",
+          text: ch,
+        });
+      }
+      if (delayMs > 0 && i + 1 < chars.length) {
+        await pageDelay(tabId, delayMs);
+      }
+    }
+    if (shouldSubmit) {
+      await dispatchKey(tabId, KEY_DEFS.enter, 0);
+    }
+    return { ok: true, typed: text.length, keystroke: true };
+  }
   const inputWave = [];
   if (shouldDelete) {
     inputWave.push(
@@ -8409,16 +8645,26 @@ async function pageDelay(tabId, ms) {
 // Does `selector` currently match an element in the tab? Injection-safe: the selector rides as
 // a CDP DOM.querySelector PARAMETER, never interpolated into evaluated code. Throws on an
 // invalid selector so a mistyped condition fails fast instead of polling until timeout.
-async function selectorPresent(tabId, selector) {
+async function selectorPresent(tabId, selector, visibleOnly = false) {
   // Deep match that PIERCES open shadow DOM (plain DOM.querySelector stops at a shadow
-  // Single CDP round-trip with returnByValue (no retained RemoteObject handles) and a TreeWalker
-  // instead of querySelectorAll("*"). The selector is serialized via JSON.stringify, never
-  // interpolated raw. An invalid selector throws inside querySelector and surfaces immediately.
+  // boundary). Single CDP round-trip with returnByValue (no retained RemoteObject handles) and a
+  // TreeWalker instead of querySelectorAll("*"). The selector is serialized via JSON.stringify,
+  // never interpolated raw. An invalid selector throws inside querySelector and surfaces fast.
   const expression =
-    "((sel) => {" +
+    "((sel, visOnly) => {" +
     "  if (typeof document === 'undefined' || !document) return { transient: true };" +
+    "  function isVisible(el) {" +
+    "    if (!el || typeof el.getBoundingClientRect !== 'function') return false;" +
+    "    const r = el.getBoundingClientRect();" +
+    "    if (!(r.width > 0 && r.height > 0)) return false;" +
+    "    const s = getComputedStyle(el);" +
+    "    if (!s || s.display === 'none' || s.visibility === 'hidden' || s.visibility === 'collapse') return false;" +
+    "    if (parseFloat(s.opacity) <= 0) return false;" +
+    "    return true;" +
+    "  }" +
     "  function walk(root) {" +
-    "    if (root.querySelector(sel)) return true;" +
+    "    if (!visOnly) { if (root.querySelector(sel)) return true; }" +
+    "    else { const list = root.querySelectorAll(sel); for (let i = 0; i < list.length; i += 1) { if (isVisible(list[i])) return true; } }" +
     "    const tw = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);" +
     "    for (let el = tw.nextNode(); el; el = tw.nextNode()) {" +
     "      if (el.shadowRoot && walk(el.shadowRoot)) return true;" +
@@ -8428,6 +8674,8 @@ async function selectorPresent(tabId, selector) {
     "  return { matched: walk(document) };" +
     "})(" +
     JSON.stringify(selector) +
+    "," +
+    (visibleOnly ? "true" : "false") +
     ")";
   const call = await sendCdp(tabId, "Runtime.evaluate", {
     expression,
@@ -8475,87 +8723,151 @@ async function bodyContainsText(tabId, needle) {
 
 const WAIT_POLL_BACKOFF_MS = [50, 100, 150, 200];
 
-// Poll until a page condition holds or the timeout elapses. Read-only: it reads text/URL or
-// checks element presence, never mutating the page. Exactly one of text / url_contains /
-// selector; `absent` inverts the wait (gone instead of present). Text/selector conditions run
-// injection-safely (text compared here, selector passed as a CDP param).
+function parseWaitCondition(spec) {
+  const absent = spec.absent === true;
+  const text =
+    typeof spec.text === "string" && spec.text.length > 0 ? spec.text : null;
+  const urlSub =
+    typeof spec.url_contains === "string" && spec.url_contains.length > 0
+      ? spec.url_contains
+      : null;
+  const urlRegex =
+    typeof spec.url_regex === "string" && spec.url_regex.length > 0
+      ? compileSafeUrlRegex(spec.url_regex)
+      : null;
+  const selector =
+    typeof spec.selector === "string" && spec.selector.length > 0
+      ? spec.selector
+      : null;
+  const visible = spec.visible === true;
+  const responseUrl =
+    typeof spec.response_url === "string" && spec.response_url.length > 0
+      ? spec.response_url
+      : null;
+  const responseStatus =
+    Number.isInteger(spec.response_status) &&
+    spec.response_status >= 100 &&
+    spec.response_status <= 599
+      ? spec.response_status
+      : null;
+  const netIdle = spec.network_idle === true;
+  const count =
+    (text ? 1 : 0) +
+    (urlSub ? 1 : 0) +
+    (urlRegex ? 1 : 0) +
+    (selector ? 1 : 0) +
+    (responseUrl ? 1 : 0) +
+    (netIdle ? 1 : 0);
+  if (count !== 1) {
+    throw new Error(
+      "browser_wait_for needs exactly one of text, url_contains, url_regex, selector, response_url, or network_idle.",
+    );
+  }
+  const idleMs = waitDurationMs(spec.idle_ms, "idle_ms", 500, 30000);
+  return {
+    absent,
+    text,
+    urlSub,
+    urlRegex,
+    selector,
+    visible,
+    responseUrl,
+    responseStatus,
+    netIdle,
+    idleMs,
+  };
+}
+
+async function evaluateWaitCondition(tab, tabId, cond, sinceMs) {
+  if (cond.netIdle) {
+    if (!tab.networkInstrumented) {
+      throw new Error(
+        "network_idle is unavailable: the Network domain is not instrumenting this tab.",
+      );
+    }
+    return (
+      tab.inflightRequests.size === 0 &&
+      Date.now() - tab.lastNetworkActivityMs >= cond.idleMs
+    );
+  }
+  if (cond.responseUrl) {
+    if (!tab.networkInstrumented) {
+      throw new Error(
+        "response_url is unavailable: the Network domain is not instrumenting this tab.",
+      );
+    }
+    for (let i = tab.networkEntries.length - 1; i >= 0; i -= 1) {
+      const entry = tab.networkEntries[i];
+      if (!entry || (entry.timestamp_ms || 0) < sinceMs) {
+        continue;
+      }
+      if (!String(entry.url || "").includes(cond.responseUrl)) {
+        continue;
+      }
+      if (
+        cond.responseStatus !== null &&
+        entry.status !== cond.responseStatus
+      ) {
+        continue;
+      }
+      return true;
+    }
+    return false;
+  }
+  let hit;
+  try {
+    if (cond.text) {
+      hit = await bodyContainsText(tabId, cond.text);
+    } else if (cond.urlSub) {
+      hit = (await tabInfo(tabId)).url.includes(cond.urlSub);
+    } else if (cond.urlRegex) {
+      hit = cond.urlRegex.test((await tabInfo(tabId)).url);
+    } else {
+      hit = await selectorPresent(tabId, cond.selector, cond.visible);
+    }
+  } catch (e) {
+    // A page that could not be read this poll establishes NOTHING, so the condition does not
+    // hold -- in either polarity. Returning false rather than !hit prevents `absent` from
+    // succeeding on a failed read. Caller errors (invalid selector) still fail immediately.
+    if (e && e.transient === true) {
+      return false;
+    }
+    throw e;
+  }
+  return cond.absent ? !hit : hit;
+}
+
+// Poll until one condition (or any condition in `any`) holds or the timeout elapses. Read-only:
+// never mutates the page. Supports optional `snapshot: true` to return a settled snapshot in the
+// same round-trip.
 async function handleWaitFor(session, tabId, args) {
   const tab = tabStateOf(session, tabId);
   await ensureAttached(session, tabId);
-  // The generation this wait belongs to. Re-checked every poll so a superseded wait stops
-  // driving the page instead of finishing into a connection that is already gone.
   const gen = session.commandGeneration;
-  // This used to be capped at 25 s to stay inside the bridge's 30 s deadline: a wait that
-  // outlasted it left the caller reading a transport reset while this loop kept polling and
-  // finally posted its reply into a relay that was already gone. That deadline is a SILENCE
-  // budget now -- the progress beat this command sends every few seconds restarts it -- so the
-  // cap is the same 120 s ceiling browser_download uses, comfortably inside the 180 s ceiling on
-  // a whole exchange. The timeout a caller sees is still this handler's own "not satisfied".
   const timeout = waitDurationMs(args.timeout_ms, "timeout_ms", 8000, 120000);
-  const absent = args.absent === true;
-  const text =
-    typeof args.text === "string" && args.text.length > 0 ? args.text : null;
-  const urlSub =
-    typeof args.url_contains === "string" && args.url_contains.length > 0
-      ? args.url_contains
-      : null;
-  const selector =
-    typeof args.selector === "string" && args.selector.length > 0
-      ? args.selector
-      : null;
-  const netIdle = args.network_idle === true;
-  if (
-    (text ? 1 : 0) +
-      (urlSub ? 1 : 0) +
-      (selector ? 1 : 0) +
-      (netIdle ? 1 : 0) !==
-    1
-  ) {
-    throw new Error(
-      "browser_wait_for needs exactly one of text, url_contains, selector, or network_idle.",
-    );
+  const isAny = Array.isArray(args.any);
+  const conditions = isAny
+    ? args.any.map((sub) => parseWaitCondition(sub || {}))
+    : [parseWaitCondition(args)];
+  if (isAny && (conditions.length === 0 || conditions.length > 6)) {
+    throw new Error("browser_wait_for any must hold 1 to 6 conditions.");
   }
-  // network_idle: no in-flight requests for a quiet window (idle_ms). Not subject to `absent`.
-  const idleMs = waitDurationMs(args.idle_ms, "idle_ms", 500, 30000);
-  const holds = async () => {
-    if (netIdle) {
-      // The predicate is read entirely off the Network domain's events. Without the domain
-      // enabled no event ever fires, so the set stays empty and the timestamp stays at attach
-      // time: the first poll would report a quiet page on the strength of no observation at all.
-      if (!tab.networkInstrumented) {
-        throw new Error(
-          "network_idle is unavailable: the Network domain is not instrumenting this tab.",
+  const started = Date.now();
+  // Match responses from the preceding action (if any) onward so a fast API response arriving
+  // between an agent's click turn and wait turn is not missed, while stale prior turns are ignored.
+  const sinceMs = tab.lastActionStartedMs || 0;
+  const attachSnap = async (result) => {
+    if (args && args.snapshot === true && session.tabs.has(tabId)) {
+      try {
+        result.snapshot = await settledSnapshot(session, tabId);
+      } catch (error) {
+        result.snapshot_error = String(
+          error && error.message ? error.message : error,
         );
       }
-      return (
-        tab.inflightRequests.size === 0 &&
-        Date.now() - tab.lastNetworkActivityMs >= idleMs
-      );
     }
-    let hit;
-    try {
-      if (text) {
-        hit = await bodyContainsText(tabId, text);
-      } else if (urlSub) {
-        hit = (await tabInfo(tabId)).url.includes(urlSub);
-      } else {
-        hit = await selectorPresent(tabId, selector);
-      }
-    } catch (e) {
-      // A page that could not be read this poll establishes NOTHING, so the condition does not
-      // hold -- in either polarity. Returning false rather than !hit is the point: under
-      // `absent`, treating an unreadable page as "the element is gone" would satisfy the wait on
-      // the strength of a failed observation. The loop simply tries again, and if the page never
-      // becomes readable the wait ends as an honest timed-out/not-satisfied. A caller error --
-      // an invalid selector -- is not transient and still fails immediately.
-      if (e && e.transient === true) {
-        return false;
-      }
-      throw e;
-    }
-    return absent ? !hit : hit;
+    return result;
   };
-  const started = Date.now();
   let untimed = 0;
   let pollAttempt = 0;
   for (;;) {
@@ -8564,21 +8876,28 @@ async function handleWaitFor(session, tabId, args) {
         "The wait was superseded by a newer command (or the tab session ended).",
       );
     }
-    if (await holds()) {
-      return { ok: true, satisfied: true, waited_ms: Date.now() - started };
+    for (let idx = 0; idx < conditions.length; idx += 1) {
+      if (await evaluateWaitCondition(tab, tabId, conditions[idx], sinceMs)) {
+        const res = {
+          ok: true,
+          satisfied: true,
+          waited_ms: Date.now() - started,
+        };
+        if (isAny) {
+          res.matched_index = idx;
+        }
+        return await attachSnap(res);
+      }
     }
     const elapsed = Date.now() - started;
     if (elapsed >= timeout) {
-      return {
+      return await attachSnap({
         ok: true,
         satisfied: false,
         timed_out: true,
         waited_ms: elapsed,
-      };
+      });
     }
-    // A navigation destroys the context this delay is timed in, and the next check runs at once.
-    // A page that cannot time anything would turn this into a spin, so only a few in a row are
-    // tolerated -- past that the wait fails with the page's own error.
     const step =
       WAIT_POLL_BACKOFF_MS[
         Math.min(pollAttempt, WAIT_POLL_BACKOFF_MS.length - 1)
@@ -8674,8 +8993,51 @@ async function handleGetAttribute(session, tabId, args) {
       return String(v).length > 2048;
     };
     if (attributeName) {
+      const lower = attributeName.toLowerCase();
+      if (lower === "validationmessage") {
+        const msg =
+          "validationMessage" in el ? String(el.validationMessage || "") : null;
+        return {
+          ok: true,
+          name: attributeName,
+          value: msg === null ? null : cap(msg),
+        };
+      }
+      if (lower === "validity") {
+        const v = el.validity;
+        if (!v) {
+          return { ok: true, name: attributeName, value: null };
+        }
+        const summary = { valid: Boolean(v.valid) };
+        const keys = [
+          "valueMissing",
+          "typeMismatch",
+          "patternMismatch",
+          "tooLong",
+          "tooShort",
+          "rangeUnderflow",
+          "rangeOverflow",
+          "stepMismatch",
+          "badInput",
+          "customError",
+        ];
+        for (let k = 0; k < keys.length; k += 1) {
+          if (v[keys[k]]) {
+            summary[keys[k]] = true;
+          }
+        }
+        return { ok: true, name: attributeName, value: summary };
+      }
       const one = el.getAttribute(attributeName);
       if (one === null) {
+        if (lower === "visibility" || lower === "pointer-events") {
+          const cs = getComputedStyle(el);
+          return {
+            ok: true,
+            name: attributeName,
+            value: cs ? cap(cs.getPropertyValue(lower)) : null,
+          };
+        }
         return { ok: true, name: attributeName, value: null };
       }
       const out = { ok: true, name: attributeName, value: cap(one) };
@@ -8742,9 +9104,33 @@ async function boxModelQuad(tabId, backendNodeId) {
   return quad && quad.length >= 8 ? quad : null;
 }
 
+async function readComputedStyles(tabId, backendNodeId, props) {
+  const objectId = await resolveNodeObjectId(tabId, backendNodeId);
+  const styleFn = function (names) {
+    const el = this;
+    if (!el || typeof getComputedStyle !== "function") {
+      return {};
+    }
+    const cs = getComputedStyle(el);
+    const out = {};
+    for (let i = 0; i < names.length; i += 1) {
+      const prop = names[i];
+      Object.defineProperty(out, prop, {
+        value: String(cs.getPropertyValue(prop) || "").slice(0, 256),
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
+    }
+    return out;
+  };
+  return (await callOnNode(tabId, objectId, styleFn, [props])) || {};
+}
+
 // Report a ref's geometry, whether it is inside the viewport, and whether an overlay covers its
 // center (occlusion). Read-only; scrolls-into-view are not performed here so the box reflects
-// where the element actually sits right now.
+// where the element actually sits right now. Optional `computed_styles` reads allowlisted CSS
+// properties even when the element is unlaid-out (e.g. display:none).
 async function handleBox(session, tabId, args) {
   await ensureAttached(session, tabId);
   requireSnapshotTab(session, tabId);
@@ -8753,13 +9139,39 @@ async function handleBox(session, tabId, args) {
       "This action needs a valid element ref from the latest snapshot.",
     );
   }
-  const [quad, vp, metrics] = await Promise.all([
+  let requestedStyles = null;
+  if (Array.isArray(args.computed_styles) && args.computed_styles.length > 0) {
+    if (args.computed_styles.length > 16) {
+      throw new Error("computed_styles takes at most 16 properties.");
+    }
+    requestedStyles = args.computed_styles.map((p) => {
+      const prop = String(p || "")
+        .trim()
+        .toLowerCase();
+      if (!ALLOWED_COMPUTED_STYLES.has(prop)) {
+        throw new Error(
+          "computed_styles property '" +
+            prop +
+            "' is not in the read-only allowlist.",
+        );
+      }
+      return prop;
+    });
+  }
+  const [quad, vp, metrics, styles] = await Promise.all([
     boxModelQuad(tabId, args.backendNodeId),
     viewportState(tabId),
     sendCdp(tabId, "Page.getLayoutMetrics", {}).catch(() => null),
+    requestedStyles
+      ? readComputedStyles(tabId, args.backendNodeId, requestedStyles)
+      : Promise.resolve(null),
   ]);
   if (!quad) {
-    return { ok: true, laid_out: false };
+    const unlaid = { ok: true, laid_out: false };
+    if (styles) {
+      unlaid.computed_styles = styles;
+    }
+    return unlaid;
   }
   const xs = [quad[0], quad[2], quad[4], quad[6]];
   const ys = [quad[1], quad[3], quad[5], quad[7]];
@@ -8819,6 +9231,9 @@ async function handleBox(session, tabId, args) {
   }
   if (occ.occluded) {
     out.occluded_by = occ.by;
+  }
+  if (styles) {
+    out.computed_styles = styles;
   }
   return out;
 }
@@ -9095,7 +9510,7 @@ async function handleUploadStage(session, tabId, args) {
   evictStaleUploads(session);
   let entry = session.uploadChunks.get(id);
   if (!entry && seq === 0) {
-    if (session.uploadChunks.size >= MAX_UPLOADS_IN_FLIGHT) {
+    if (session.uploadChunks.size >= MAX_STAGED_UPLOADS_IN_FLIGHT) {
       throw new Error("Too many uploads are in flight.");
     }
     entry = await beginStagedUpload(session, tabId, args, total, size);
@@ -9197,10 +9612,6 @@ async function handleUpload(session, tabId, args) {
         ". Click the page's upload control first (no dialog will appear), or pass the ref of the " +
         "file input or drop zone.",
     );
-  } else if (chooser.directory) {
-    throw new Error(
-      "The page asked for a folder. Folder uploads are not supported yet; nothing was assigned.",
-    );
   }
   const files = Array.isArray(args.files) ? args.files : [];
   if (!files.length) {
@@ -9213,6 +9624,10 @@ async function handleUpload(session, tabId, args) {
   for (const file of files) {
     const name = typeof file.name === "string" ? file.name : "file";
     const mime = typeof file.mime === "string" ? file.mime : "";
+    const relPath =
+      typeof file.rel_path === "string" && file.rel_path.length > 0
+        ? file.rel_path
+        : "";
     const entry = session.uploadChunks.get(file.upload_id);
     if (entry && entry.staged) {
       if (
@@ -9228,7 +9643,11 @@ async function handleUpload(session, tabId, args) {
             : "The file did not arrive whole; nothing was assigned. Send the upload again.",
         );
       }
-      payload.push({ stage: stages.length, name, mime, size: entry.size });
+      const item = { stage: stages.length, name, mime, size: entry.size };
+      if (relPath) {
+        item.rel_path = relPath;
+      }
+      payload.push(item);
       stages.push(entry.objectId);
       continue;
     }
@@ -9239,7 +9658,11 @@ async function handleUpload(session, tabId, args) {
         "The file did not arrive whole; nothing was assigned. Send the upload again.",
       );
     }
-    payload.push({ data, name, mime });
+    const item = { data, name, mime };
+    if (relPath) {
+      item.rel_path = relPath;
+    }
+    payload.push(item);
   }
   const backendNodeId = chooser ? chooser.backendNodeId : args.backendNodeId;
   if (chooser && chooser.kind === "picker") {
@@ -9250,7 +9673,7 @@ async function handleUpload(session, tabId, args) {
       forgetUploads(session, files);
     }
   }
-  if (chooser && files.length > 1 && !chooser.multiple) {
+  if (chooser && files.length > 1 && !chooser.multiple && !chooser.directory) {
     forgetUploads(session, files);
     throw new Error(
       "The page's file picker takes one file; it was given " +
@@ -9284,13 +9707,18 @@ async function handleUpload(session, tabId, args) {
             content[i] = binary.charCodeAt(i);
           }
         }
-        transfer.items.add(
-          new File(
-            [content],
-            item.name,
-            item.mime ? { type: item.mime } : undefined,
-          ),
+        const constructed = new File(
+          [content],
+          item.name,
+          item.mime ? { type: item.mime } : undefined,
         );
+        if (typeof item.rel_path === "string" && item.rel_path.length > 0) {
+          Object.defineProperty(constructed, "webkitRelativePath", {
+            value: item.rel_path,
+            enumerable: true,
+          });
+        }
+        transfer.items.add(constructed);
       }
       const found = resolveFileInputFrom(this);
       if (found.error && !found.none) {
@@ -9321,12 +9749,16 @@ async function handleUpload(session, tabId, args) {
         this.dispatchEvent(drag("drop"));
         const dropped = [];
         for (const file of transfer.files) {
-          dropped.push({ name: file.name, size: file.size, type: file.type });
+          const entry = { name: file.name, size: file.size, type: file.type };
+          if (file.webkitRelativePath) {
+            entry.relative_path = file.webkitRelativePath;
+          }
+          dropped.push(entry);
         }
         return { ok: true, files: dropped, delivered_by: "drop" };
       }
       const el = found.input;
-      if (delivered.length > 1 && !el.multiple) {
+      if (delivered.length > 1 && !el.multiple && !el.webkitdirectory) {
         return {
           ok: false,
           error: "that file input takes one file; it is not marked multiple",
@@ -9341,7 +9773,11 @@ async function handleUpload(session, tabId, args) {
       // reported a successful upload as no files at all.
       const assigned = [];
       for (const file of el.files) {
-        assigned.push({ name: file.name, size: file.size, type: file.type });
+        const entry = { name: file.name, size: file.size, type: file.type };
+        if (file.webkitRelativePath) {
+          entry.relative_path = file.webkitRelativePath;
+        }
+        assigned.push(entry);
       }
       // A page learns about a user's choice through these two events; a site listening for only one
       // of them would otherwise never see the file.
@@ -9595,11 +10031,42 @@ async function focusedElementInfo(tabId) {
 
 async function handlePressKey(session, tabId, args) {
   await ensureAttached(session, tabId);
+  const tab = tabStateOf(session, tabId);
   const { modifiers, def } = parseChord(args.keys);
+  const state =
+    args && typeof args.state === "string" && args.state.length > 0
+      ? args.state.toLowerCase()
+      : "press";
+  if (state !== "press" && state !== "down" && state !== "up") {
+    throw new Error(
+      'browser_press_key state must be "press", "down", or "up".',
+    );
+  }
   // The key goes to whatever the page has focused -- which the page itself can move between a
   // browser_click/browser_focus and this call. Read the target first so the reply says WHERE the
   // key went, not only what was sent.
   const focus = await focusedElementInfo(tabId);
+  if (state === "down") {
+    const isMac = await isMacPlatform();
+    await sendCdp(
+      tabId,
+      "Input.dispatchKeyEvent",
+      keyDownEvent(def, modifiers, isMac),
+    );
+    if (tab.heldKeys.size < 16) {
+      tab.heldKeys.set(def.code, { def, modifiers });
+    }
+    return { ok: true, keys: String(args.keys), state: "down", focus };
+  }
+  if (state === "up") {
+    await sendCdp(
+      tabId,
+      "Input.dispatchKeyEvent",
+      Object.assign({ type: "keyUp" }, keyEventBase(def, modifiers)),
+    );
+    tab.heldKeys.delete(def.code);
+    return { ok: true, keys: String(args.keys), state: "up", focus };
+  }
   // Copy, cut and paste are the agent's own clipboard's, never the system's: answered here and
   // not sent to Chrome as keys, which is what would read or write the clipboard every agent and
   // the user share (see "Agent clipboards").
@@ -9729,8 +10196,14 @@ async function scrollOffsets(tabId, x, y) {
 
 async function handleScroll(session, tabId, args) {
   await ensureAttached(session, tabId);
-  const amount = scrollAmountPx(args.amount);
-  const deltaY = scrollDirection(args.direction) === "up" ? -amount : amount;
+  const toEdge =
+    args && typeof args.to === "string" && args.to.trim().length > 0
+      ? scrollEdge(args.to)
+      : null;
+  const amount = toEdge ? 0 : scrollAmountPx(args.amount);
+  const dir = toEdge ? null : scrollDirection(args.direction);
+  const deltaX = dir === "left" ? -amount : dir === "right" ? amount : 0;
+  const deltaY = dir === "up" ? -amount : dir === "down" ? amount : 0;
   let point;
   if (typeof args.backendNodeId === "number") {
     requireSnapshotTab(session, tabId);
@@ -9790,15 +10263,32 @@ async function handleScroll(session, tabId, args) {
     }
     point = { x: vp.clientWidth / 2, y: vp.clientHeight / 2 };
   }
-  // Read offsets and room before the wheel in one DOM walk: afterwards the room has already been
-  // spent and cannot say what the wheel had to work with. Also tells us upfront whether an edge
-  // is already reached so we do not burn 2,000 ms waiting for a scrollend event that can never fire.
+  // Read offsets and room before scrolling in one DOM walk.
   const { before, context } = await scrollOffsetsAndContext(
     tabId,
     point.x,
     point.y,
   );
-  const room = scrollRoom(context, deltaY);
+  if (toEdge) {
+    await moveAgentCursor(tabId, point.x, point.y);
+    const jumped = await sendCdp(tabId, "Runtime.evaluate", {
+      expression: `(${scrollToEdgeFn.toString()})(${Number(point.x)}, ${Number(point.y)}, ${JSON.stringify(toEdge)})`,
+      returnByValue: true,
+    });
+    const jumpVal = jumped && jumped.result && jumped.result.value;
+    const after = await scrollOffsets(tabId, point.x, point.y);
+    return {
+      ok: true,
+      to: toEdge,
+      scrolled: scrollDistance(before, after),
+      at_edge: Boolean(jumpVal && jumpVal.at_edge),
+      settled: true,
+      point: { x: Math.round(point.x), y: Math.round(point.y) },
+      hit: context.hit,
+      room: jumpVal && typeof jumpVal.room === "number" ? jumpVal.room : 0,
+    };
+  }
+  const room = scrollRoom(context, deltaY, deltaX);
   const waitTimeoutMs =
     room > 0 ? SCROLL_END_TIMEOUT_MS : SCROLL_EDGE_TIMEOUT_MS;
   // Ordered on the CDP channel: move cursor, arm in-page scrollend + timeout listener, then
@@ -9808,7 +10298,7 @@ async function handleScroll(session, tabId, args) {
   const ended = armScrollEnd(tabId, point.x, point.y, before, waitTimeoutMs);
   ended.catch(() => {});
   await dispatchMouse(tabId, "mouseWheel", point.x, point.y, {
-    deltaX: 0,
+    deltaX,
     deltaY,
   });
   await cursorMove;
@@ -9851,7 +10341,7 @@ async function handleScroll(session, tabId, args) {
     // `room` together say so.
     settled = !moved;
   }
-  return {
+  const reply = {
     ok: true,
     deltaY,
     scrolled: scrollDistance(before, after),
@@ -9863,6 +10353,10 @@ async function handleScroll(session, tabId, args) {
     hit: context.hit,
     room,
   };
+  if (deltaX !== 0) {
+    reply.deltaX = deltaX;
+  }
+  return reply;
 }
 
 // -- what the page said, and what it fetched -----------------------------------
@@ -9958,6 +10452,60 @@ async function handleConsole(session, tabId, args) {
 async function handleNetwork(session, tabId, args) {
   const tab = tabStateOf(session, tabId);
   await ensureAttached(session, tabId);
+  if (
+    args &&
+    typeof args.request_id === "string" &&
+    args.request_id.trim().length > 0
+  ) {
+    const reqId = args.request_id.trim();
+    const entry =
+      [...tab.networkEntries]
+        .reverse()
+        .find((item) => item && item.request_id === reqId) || null;
+    if (!entry) {
+      throw new Error(
+        "No buffered network request with request_id " +
+          JSON.stringify(reqId) +
+          " on this tab; call browser_network to list current request_ids.",
+      );
+    }
+    const detail = tab.networkDetails.get(reqId) || {};
+    const out = {
+      ok: true,
+      request: entry,
+      request_headers: detail.request_headers || {},
+      response_headers: detail.response_headers || {},
+    };
+    if (detail.status_text) {
+      out.status_text = detail.status_text;
+    }
+    if (detail.protocol) {
+      out.protocol = detail.protocol;
+    }
+    try {
+      const bodyRes = await sendCdp(tabId, "Network.getResponseBody", {
+        requestId: reqId,
+      });
+      const raw =
+        bodyRes && typeof bodyRes.body === "string" ? bodyRes.body : "";
+      if (bodyRes && bodyRes.base64Encoded) {
+        out.base64_encoded = true;
+        out.body_bytes = Math.floor((raw.length * 3) / 4);
+        out.body_omitted = true;
+      } else {
+        out.body = raw.slice(0, MAX_NETWORK_BODY_CHARS);
+        if (raw.length > MAX_NETWORK_BODY_CHARS) {
+          out.body_truncated = true;
+          out.body_total_chars = raw.length;
+        }
+      }
+    } catch (error) {
+      out.body_unavailable = String(
+        error && error.message ? error.message : error,
+      ).slice(0, 200);
+    }
+    return out;
+  }
   const limit = boundedCount(
     args && args.limit,
     50,
@@ -10029,6 +10577,7 @@ async function handleNetwork(session, tabId, args) {
   };
   if (args && args.clear === true) {
     tab.networkEntries = [];
+    tab.networkDetails.clear();
     tab.networkDropped = 0;
     reply.cleared = true;
   }
@@ -10281,12 +10830,18 @@ async function handleHistory(session, tabId, direction) {
   return { ok: true, url: info.url, title: info.title, load_complete: loaded };
 }
 
-async function handleReload(_session, tabId) {
+async function handleReload(_session, tabId, args) {
   const tab = await chrome.tabs.get(tabId);
-  await chrome.tabs.reload(tab.id);
+  const waitUntil = navigationWaitUntil(args);
+  const bypassCache = Boolean(args && args.ignore_cache === true);
+  if (bypassCache) {
+    await chrome.tabs.reload(tab.id, { bypassCache: true });
+  } else {
+    await chrome.tabs.reload(tab.id);
+  }
   // A reload lands on the same url it started from, so the pre-navigation url never stops
   // matching and the wait rests entirely on the completion event -- which a reload always fires.
-  const loaded = await waitForComplete(tab.id, tab.url);
+  const loaded = await waitForNavigation(tab.id, tab.url, waitUntil);
   const info = await tabInfo(tab.id);
   return { ok: true, url: info.url, title: info.title, load_complete: loaded };
 }
@@ -10307,15 +10862,24 @@ async function shownIndex(session, tab) {
   return tabs.findIndex((t) => t.id === tab.id);
 }
 
-async function handleListTabs(session) {
+async function handleListTabs(session, args) {
   // Groups a just-held tab is still being put in would list it ungrouped or under no name.
   await groupsSettled();
-  const windowId = await sessionWindow(session);
+  const allWindows = Boolean(args && args.all_windows === true);
+  const windowId = allWindows ? null : await sessionWindow(session);
   const groupTitles = new Map();
   const [visible, windowGroups] = await Promise.all([
-    visibleTabs(session, windowId),
+    allWindows
+      ? chrome.tabs
+          .query({})
+          .then((all) =>
+            all
+              .filter((t) => !heldByOtherHost(session, t.id))
+              .sort((a, b) => a.windowId - b.windowId || a.index - b.index),
+          )
+      : visibleTabs(session, windowId),
     chrome.tabGroups && typeof chrome.tabGroups.query === "function"
-      ? chrome.tabGroups.query({ windowId }).catch(() => [])
+      ? chrome.tabGroups.query(allWindows ? {} : { windowId }).catch(() => [])
       : Promise.resolve([]),
   ]);
   for (const g of windowGroups || []) {
@@ -10335,6 +10899,9 @@ async function handleListTabs(session) {
       tab_id: t.id, // the name every tab-scoped tool's tab_id takes; `id` is kept for older callers
       active: Boolean(t.active),
     };
+    if (allWindows) {
+      entry.window_id = t.windowId;
+    }
     // Say which tabs are this session's, and which another session is driving rather than hiding
     // them. The operator can see the whole window either way; what changes is that acting on one
     // held elsewhere is refused, and a listing that showed no reason for that would read as a bug.
@@ -10367,13 +10934,15 @@ async function handleListTabs(session) {
     }
     list.push(entry);
   }
-  // Remember which tab each index named, so an index-addressed action can prove it still names
-  // that same tab, in that same window, before it acts. Only the LISTED tabs are remembered: an
-  // index past the cap was never shown to the model, so it names nothing it could have confirmed.
-  session.lastTabListing = {
-    windowId,
-    entries: list.map((e) => ({ index: e.index, id: e.id })),
-  };
+  // Remember which tab each index named in single-window mode, so an index-addressed action can
+  // prove it still names that same tab. In all_windows mode indices span windows, so callers use
+  // tab_id and we leave any existing single-window listing untouched.
+  if (!allWindows) {
+    session.lastTabListing = {
+      windowId,
+      entries: list.map((e) => ({ index: e.index, id: e.id })),
+    };
+  }
   // Every tab the session holds, wherever it is: an agent working in two windows still sees its
   // own tabs from either one, by the tab_id it acts on them with. Reuse tabs already fetched in
   // `visible` and resolve any cross-window held tabs concurrently.
@@ -10492,9 +11061,38 @@ async function tabIdsFromIndices(session, spec) {
   return ids;
 }
 
+async function tabIdsFromIds(session, rawIds) {
+  if (!Array.isArray(rawIds) || rawIds.length === 0) {
+    throw new Error("tab_ids must be a non-empty array of positive integers.");
+  }
+  const ids = [];
+  const seen = new Set();
+  for (const raw of rawIds) {
+    if (!Number.isInteger(raw) || raw <= 0) {
+      throw new Error("tab_ids must contain positive integer tab ids.");
+    }
+    if (seen.has(raw)) {
+      continue;
+    }
+    const tab = heldByOtherHost(session, raw)
+      ? null
+      : await chrome.tabs.get(raw).catch(() => null);
+    if (!tab) {
+      throw new Error("There is no tab " + raw + ".");
+    }
+    requireUnleasedTab(session, tab);
+    seen.add(raw);
+    ids.push(tab.id);
+  }
+  return ids;
+}
+
 async function handleGroupTabs(session, args) {
   const update = groupUpdateFrom(args);
-  const tabIds = await tabIdsFromIndices(session, args && args.tab_indices);
+  const tabIds =
+    args && Array.isArray(args.tab_ids)
+      ? await tabIdsFromIds(session, args.tab_ids)
+      : await tabIdsFromIndices(session, args && args.tab_indices);
   expectGroupChange(tabIds); // the agent arranging tabs is not the user taking one back
   const groupId = await chrome.tabs.group({ tabIds });
   session.lastTabListing = null; // grouping moves tabs together: every index after this is unproven
@@ -10515,7 +11113,10 @@ async function handleGroupTabs(session, args) {
 }
 
 async function handleUngroupTabs(session, args) {
-  const tabIds = await tabIdsFromIndices(session, args && args.tab_indices);
+  const tabIds =
+    args && Array.isArray(args.tab_ids)
+      ? await tabIdsFromIds(session, args.tab_ids)
+      : await tabIdsFromIndices(session, args && args.tab_indices);
   expectGroupChange(tabIds); // the agent arranging tabs is not the user taking one back
   await chrome.tabs.ungroup(tabIds);
   session.lastTabListing = null; // ungrouping moves tabs out of the group: the indices are unproven
@@ -10554,13 +11155,24 @@ async function handleSelectTab(session, args) {
   setCurrentTab(session, tab, agentArg(args));
   session.actedTabId = tab.id;
   const info = await tabInfo(tab.id);
-  return {
+  const reply = {
     ok: true,
     index: await shownIndex(session, tab),
     tab_id: tab.id,
     url: info.url,
     title: info.title,
   };
+  if (args && args.snapshot === true && session.tabs.has(tab.id)) {
+    try {
+      await ensureAttached(session, tab.id);
+      reply.snapshot = await settledSnapshot(session, tab.id);
+    } catch (error) {
+      reply.snapshot_error = String(
+        error && error.message ? error.message : error,
+      );
+    }
+  }
+  return reply;
 }
 
 async function handleNewTab(session, args) {
@@ -10812,11 +11424,19 @@ function requireClosableWindow(session, windowId, tabs) {
 
 async function handleWindow(session, args) {
   const action = String((args && args.action) || "").toLowerCase();
-  if (action !== "new" && action !== "focus" && action !== "close") {
-    throw new Error("browser_window action must be new, focus, or close.");
+  if (
+    action !== "new" &&
+    action !== "focus" &&
+    action !== "close" &&
+    action !== "resize" &&
+    action !== "state"
+  ) {
+    throw new Error(
+      "browser_window action must be new, focus, close, resize, or state.",
+    );
   }
-  if (action !== "close") {
-    // new and focus both retarget the session; close does not.
+  if (action === "new" || action === "focus") {
+    // new and focus both retarget the session; close/resize/state do not.
     requireNotRecording(session, "browser_window " + action);
   }
   if (action === "new") {
@@ -10833,10 +11453,16 @@ async function handleWindow(session, args) {
     const osFocusBefore = await osFocusedWindowId();
     // about:blank rather than the new-tab page when no url is given, for the reason handleNewTab
     // gives: the debugger may not attach to the new-tab page.
-    const win = await chrome.windows.create({
+    const createOpts = {
       focused: false,
       url: url || "about:blank",
-    });
+    };
+    for (const key of ["width", "height", "left", "top"]) {
+      if (args && Number.isInteger(args[key])) {
+        createOpts[key] = args[key];
+      }
+    }
+    const win = await chrome.windows.create(createOpts);
     const firstTab = (win.tabs && win.tabs[0]) || null;
     // The window and its tab are the session's own: held as opened, so they close when the session
     // is done with them, and made current.
@@ -10878,10 +11504,54 @@ async function handleWindow(session, args) {
   const windowId = suppliedNumber(args && args.window_id);
   if (!Number.isInteger(windowId)) {
     throw new Error(
-      "browser_window needs window_id for focus/close (see browser_windows).",
+      "browser_window needs window_id for " +
+        action +
+        " (see browser_windows).",
     );
   }
   requireListedWindow(session, windowId);
+  if (action === "resize") {
+    const update = {};
+    for (const key of ["width", "height", "left", "top"]) {
+      if (args && Number.isInteger(args[key])) {
+        update[key] = args[key];
+      }
+    }
+    if (Object.keys(update).length === 0) {
+      throw new Error(
+        "browser_window resize requires at least one of width, height, left, or top.",
+      );
+    }
+    const updated = await chrome.windows.update(windowId, update);
+    return {
+      ok: true,
+      window_id: windowId,
+      width: updated && updated.width,
+      height: updated && updated.height,
+      left: updated && updated.left,
+      top: updated && updated.top,
+      state: updated && updated.state,
+    };
+  }
+  if (action === "state") {
+    const st = String((args && args.state) || "").toLowerCase();
+    if (
+      st !== "normal" &&
+      st !== "minimized" &&
+      st !== "maximized" &&
+      st !== "fullscreen"
+    ) {
+      throw new Error(
+        "browser_window state must be normal, minimized, maximized, or fullscreen.",
+      );
+    }
+    const updated = await chrome.windows.update(windowId, { state: st });
+    return {
+      ok: true,
+      window_id: windowId,
+      state: (updated && updated.state) || st,
+    };
+  }
   const { facts, tabs } = await windowFacts(session, windowId);
   if (action === "focus") {
     // Make this window the session's working window: its active tab becomes the target of every
@@ -10939,6 +11609,40 @@ async function resetEmulation(session, tabId) {
       userAgent: tab.originalUserAgent,
     });
   }
+  const flags = tab.emulationFlags || {};
+  if (flags.media) {
+    await sendCdp(tabId, "Emulation.setEmulatedMedia", {
+      media: "",
+      features: [],
+    });
+  }
+  if (flags.geolocation) {
+    await sendCdp(tabId, "Emulation.clearGeolocationOverride");
+  }
+  if (flags.timezone) {
+    await sendCdp(tabId, "Emulation.setTimezoneOverride", { timezoneId: "" });
+  }
+  if (flags.locale) {
+    await sendCdp(tabId, "Emulation.setLocaleOverride", { locale: "" });
+  }
+  if (flags.network) {
+    await sendCdp(
+      tabId,
+      "Network.emulateNetworkConditions",
+      NETWORK_PRESETS.none,
+    );
+  }
+  if (flags.cpu) {
+    await sendCdp(tabId, "Emulation.setCPUThrottlingRate", { rate: 1 });
+  }
+  tab.emulationFlags = {
+    media: false,
+    geolocation: false,
+    timezone: false,
+    locale: false,
+    network: false,
+    cpu: false,
+  };
   tab.lastShot = null; // clearing the metrics relays the page out from under any screenshot
   // False only when no real UA was ever captured -- in which case no override could have been
   // installed either (see applyUserAgentOverride), so there is nothing left spoofed.
@@ -10992,6 +11696,100 @@ async function applyUserAgentOverride(session, tabId, args, applied) {
   }
 }
 
+async function applyExtendedEmulation(tab, tabId, args, applied) {
+  const hasMedia =
+    typeof args.media === "string" ||
+    typeof args.color_scheme === "string" ||
+    typeof args.reduced_motion === "string";
+  if (hasMedia) {
+    const features = [];
+    if (typeof args.color_scheme === "string") {
+      features.push({
+        name: "prefers-color-scheme",
+        value: args.color_scheme,
+      });
+      applied.color_scheme = args.color_scheme;
+    }
+    if (typeof args.reduced_motion === "string") {
+      features.push({
+        name: "prefers-reduced-motion",
+        value: args.reduced_motion,
+      });
+      applied.reduced_motion = args.reduced_motion;
+    }
+    const params = { features };
+    if (typeof args.media === "string") {
+      params.media = args.media;
+      applied.media = args.media;
+    }
+    await sendCdp(tabId, "Emulation.setEmulatedMedia", params);
+    tab.emulationFlags.media = true;
+  }
+  if (args.geolocation && typeof args.geolocation === "object") {
+    const geo = {
+      latitude: Number(args.geolocation.latitude),
+      longitude: Number(args.geolocation.longitude),
+      accuracy:
+        typeof args.geolocation.accuracy === "number"
+          ? args.geolocation.accuracy
+          : 100,
+    };
+    await sendCdp(tabId, "Emulation.setGeolocationOverride", geo);
+    tab.emulationFlags.geolocation = true;
+    applied.geolocation = geo;
+  }
+  if (typeof args.timezone_id === "string" && args.timezone_id.length > 0) {
+    await sendCdp(tabId, "Emulation.setTimezoneOverride", {
+      timezoneId: args.timezone_id,
+    });
+    tab.emulationFlags.timezone = true;
+    applied.timezone_id = args.timezone_id;
+  }
+  if (typeof args.locale === "string" && args.locale.length > 0) {
+    await sendCdp(tabId, "Emulation.setLocaleOverride", {
+      locale: args.locale,
+    });
+    tab.emulationFlags.locale = true;
+    applied.locale = args.locale;
+  }
+  if (
+    typeof args.network_preset === "string" ||
+    typeof args.offline === "boolean"
+  ) {
+    const base =
+      typeof args.network_preset === "string"
+        ? NETWORK_PRESETS[args.network_preset]
+        : NETWORK_PRESETS.none;
+    if (!base) {
+      throw new Error("Unknown network_preset: " + args.network_preset);
+    }
+    const net = Object.assign({}, base);
+    if (typeof args.offline === "boolean") {
+      net.offline = args.offline;
+      if (args.offline) {
+        net.downloadThroughput = 0;
+        net.uploadThroughput = 0;
+      }
+      applied.offline = args.offline;
+    }
+    if (typeof args.network_preset === "string") {
+      applied.network_preset = args.network_preset;
+    }
+    await sendCdp(tabId, "Network.emulateNetworkConditions", net);
+    tab.emulationFlags.network = true;
+  }
+  if (
+    typeof args.cpu_throttle === "number" &&
+    Number.isFinite(args.cpu_throttle)
+  ) {
+    await sendCdp(tabId, "Emulation.setCPUThrottlingRate", {
+      rate: args.cpu_throttle,
+    });
+    tab.emulationFlags.cpu = true;
+    applied.cpu_throttle = args.cpu_throttle;
+  }
+}
+
 async function handleEmulate(session, tabId, args) {
   const tab = tabStateOf(session, tabId);
   await ensureAttached(session, tabId);
@@ -11000,7 +11798,9 @@ async function handleEmulate(session, tabId, args) {
     // read in the page world is a value a hostile page can redefine, and reset would then install
     // that attacker-chosen string as a genuine override for the rest of the session.
     const ua =
-      navigator && typeof navigator.userAgent === "string"
+      typeof navigator !== "undefined" &&
+      navigator &&
+      typeof navigator.userAgent === "string"
         ? navigator.userAgent
         : "";
     if (ua.length > 0) {
@@ -11014,9 +11814,19 @@ async function handleEmulate(session, tabId, args) {
   const wantsUa =
     typeof args.user_agent === "string" && args.user_agent.length > 0;
   const wantsTouch = typeof args.touch === "boolean";
-  if (!metrics && !wantsUa && !wantsTouch) {
+  const wantsExtended =
+    typeof args.color_scheme === "string" ||
+    typeof args.reduced_motion === "string" ||
+    typeof args.media === "string" ||
+    Boolean(args.geolocation && typeof args.geolocation === "object") ||
+    (typeof args.timezone_id === "string" && args.timezone_id.length > 0) ||
+    (typeof args.locale === "string" && args.locale.length > 0) ||
+    typeof args.offline === "boolean" ||
+    typeof args.network_preset === "string" ||
+    typeof args.cpu_throttle === "number";
+  if (!metrics && !wantsUa && !wantsTouch && !wantsExtended) {
     throw new Error(
-      "browser_emulate needs width+height, user_agent, touch, or reset.",
+      "browser_emulate needs width+height, user_agent, touch, media/scheme, geolocation, timezone_id, locale, network/offline, cpu_throttle, or reset.",
     );
   }
   if (wantsUa && !tab.originalUserAgent) {
@@ -11037,6 +11847,9 @@ async function handleEmulate(session, tabId, args) {
         maxTouchPoints: args.touch ? 5 : 0,
       });
       applied.touch = args.touch;
+    }
+    if (wantsExtended) {
+      await applyExtendedEmulation(tab, tabId, args, applied);
     }
   } finally {
     // Emulation relays the page out (a new viewport, a UA-gated variant): even if a later
@@ -11683,31 +12496,95 @@ async function pollDownload(session, tabId, id, timeoutMs, gen) {
   return item;
 }
 
+function downloadBytesOf(item) {
+  if (item && typeof item.fileSize === "number" && item.fileSize >= 0) {
+    return item.fileSize;
+  }
+  if (item && typeof item.totalBytes === "number" && item.totalBytes >= 0) {
+    return item.totalBytes;
+  }
+  return 0;
+}
+
 async function handleDownload(session, tabId, args) {
+  const action =
+    args && typeof args.action === "string" && args.action.length > 0
+      ? args.action
+      : "download";
+  if (action !== "download" && action !== "list" && action !== "wait") {
+    throw new Error(
+      'browser_download action must be "download", "list", or "wait".',
+    );
+  }
+  if (action === "list") {
+    const downloads = [];
+    for (const tracked of session.trackedDownloads.values()) {
+      const found = await chrome.downloads
+        .search({ id: tracked.id })
+        .catch(() => []);
+      const item = found && found[0];
+      downloads.push({
+        id: tracked.id,
+        state: (item && item.state) || tracked.state,
+        path: (item && item.filename) || tracked.filename || null,
+        bytes: item ? downloadBytesOf(item) : 0,
+        url: (item && (item.finalUrl || item.url)) || tracked.url,
+        mime: (item && item.mime) || tracked.mime || "",
+      });
+    }
+    return { ok: true, downloads };
+  }
   // Attached because the poll below is timed by this tab's page, as every wait here is.
   await ensureAttached(session, tabId);
   // The generation this download wait belongs to, captured before anything can supersede it.
   const gen = session.commandGeneration;
-  const url = args && args.url ? String(args.url) : "";
-  if (!/^https?:/i.test(url)) {
-    throw new Error("browser_download needs a valid http(s) url.");
-  }
-  await requireSiteNotOtherHosts(session, url, "browser_download");
-  const opts = { url, conflictAction: "uniquify", saveAs: false };
-  if (typeof args.filename === "string" && args.filename.trim().length > 0) {
-    opts.filename = validateRelativeDownloadFilename(
-      args.filename.trim(),
-      "browser_download",
-    );
-  }
   let timeoutMs = suppliedNumber(args && args.timeout_ms);
   if (!Number.isFinite(timeoutMs)) {
     timeoutMs = 30000;
   }
   timeoutMs = Math.min(120000, Math.max(1000, timeoutMs));
-  const id = await chrome.downloads.download(opts);
-  if (typeof id !== "number") {
-    throw new Error("browser_download failed to start.");
+  let id;
+  let url;
+  if (action === "wait") {
+    const requested = suppliedNumber(args && args.download_id);
+    if (Number.isInteger(requested) && requested > 0) {
+      if (!session.trackedDownloads.has(requested)) {
+        throw new Error(
+          "Download " +
+            requested +
+            ' is not a download tracked by this session; call browser_download with action:"list".',
+        );
+      }
+      id = requested;
+    } else {
+      const ids = [...session.trackedDownloads.keys()];
+      if (ids.length === 0) {
+        throw new Error(
+          "No session-triggered downloads to wait on; trigger a download first or pass a url.",
+        );
+      }
+      id = ids[ids.length - 1];
+    }
+    const tracked = session.trackedDownloads.get(id);
+    url = (tracked && tracked.url) || "";
+  } else {
+    url = args && args.url ? String(args.url) : "";
+    if (!/^https?:/i.test(url)) {
+      throw new Error("browser_download needs a valid http(s) url.");
+    }
+    await requireSiteNotOtherHosts(session, url, "browser_download");
+    const opts = { url, conflictAction: "uniquify", saveAs: false };
+    if (typeof args.filename === "string" && args.filename.trim().length > 0) {
+      opts.filename = validateRelativeDownloadFilename(
+        args.filename.trim(),
+        "browser_download",
+      );
+    }
+    id = await chrome.downloads.download(opts);
+    if (typeof id !== "number") {
+      throw new Error("browser_download failed to start.");
+    }
+    recordTrackedDownload(session, { id, url, state: "in_progress" }, false);
   }
   const item = await pollDownload(session, tabId, id, timeoutMs, gen);
   if (!item) {
@@ -11726,19 +12603,13 @@ async function handleDownload(session, tabId, args) {
       path: item.filename || null,
     };
   }
-  const bytes =
-    typeof item.fileSize === "number" && item.fileSize >= 0
-      ? item.fileSize
-      : typeof item.totalBytes === "number" && item.totalBytes >= 0
-        ? item.totalBytes
-        : 0;
   return {
     ok: true,
     id,
     state: item.state,
     path: item.filename || null,
-    bytes,
-    url,
+    bytes: downloadBytesOf(item),
+    url: item.finalUrl || item.url || url,
   };
 }
 

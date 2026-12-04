@@ -121,16 +121,40 @@ QString outputDirectory() {
   return QDir::cleanPath(dir);
 }
 
+// Derive a safe base filename inside outputDirectory() from an optional caller
+// request, falling back to `<prefix><timestamp>` when omitted or invalid.
+QString normalizedOutputStem(const QString &requested_filename,
+                             const QString &prefix, const QString &extension) {
+  const QString trimmed = requested_filename.trimmed();
+  if (!trimmed.isEmpty() && !trimmed.contains(QLatin1Char('/')) &&
+      !trimmed.contains(QLatin1Char('\\')) &&
+      !trimmed.contains(QLatin1Char(':')) &&
+      !trimmed.contains(QStringLiteral("..")) &&
+      !trimmed.startsWith(QLatin1Char('.'))) {
+    QString base = trimmed;
+    if (base.endsWith(extension, Qt::CaseInsensitive)) {
+      base.chop(extension.size());
+    }
+    if (!base.isEmpty()) {
+      return base;
+    }
+  }
+  const QString stamp = QDateTime::currentDateTime().toString(
+      QStringLiteral("yyyyMMdd-hhmmss-zzz"));
+  return prefix + stamp;
+}
+
 bool writeUniqueOutputFile(const QString &prefix, const QString &extension,
                            const QByteArray &bytes, const QString &what,
-                           QString *path_out, QString *error_out) {
+                           QString *path_out, QString *error_out,
+                           const QString &requested_filename = {}) {
   const QString dir = outputDirectory();
   if (!QDir().mkpath(dir)) {
     *error_out = QStringLiteral("Cannot create the output folder %1.").arg(dir);
     return false;
   }
-  const QString stamp = QDateTime::currentDateTime().toString(
-      QStringLiteral("yyyyMMdd-hhmmss-zzz"));
+  const QString stem =
+      normalizedOutputStem(requested_filename, prefix, extension);
   constexpr int kMaxCollisionAttempts = 100;
   QString chosen;
   QFile file;
@@ -138,7 +162,7 @@ bool writeUniqueOutputFile(const QString &prefix, const QString &extension,
   for (int attempt = 0; attempt < kMaxCollisionAttempts; ++attempt) {
     const QString suffix =
         attempt == 0 ? QString() : QStringLiteral("-%1").arg(attempt);
-    chosen = QDir(dir).filePath(prefix + stamp + suffix + extension);
+    chosen = QDir(dir).filePath(stem + suffix + extension);
     file.setFileName(chosen);
     if (file.open(QIODevice::WriteOnly | QIODevice::NewOnly)) {
       opened = true;
@@ -637,11 +661,14 @@ BrowserBridgeSession::beginCommand(const QString &tool,
   // untrusted reply frame's own claim about what it was.
   outstanding_cmd_ = command.command.value(QStringLiteral("cmd")).toString();
   // The tools whose reply is shaped by what was asked: a find, snapshot or
-  // read by their options, a screenshot by its purpose.
+  // read by their options, a screenshot or print by its purpose/filename, or
+  // a clipboard read opting into image blocks.
   const bool shaped = tool == QLatin1String("browser_find") ||
                       tool == QLatin1String("browser_snapshot") ||
                       tool == QLatin1String("browser_read") ||
                       tool == QLatin1String("browser_screenshot") ||
+                      tool == QLatin1String("browser_print") ||
+                      tool == QLatin1String("browser_clipboard") ||
                       arguments.value(QStringLiteral("snapshot")).toBool();
   outstanding_tool_ = shaped ? tool : QString();
   outstanding_args_ = shaped ? arguments : QJsonObject{};
@@ -712,7 +739,14 @@ qint64 BrowserBridgeSession::fillResult(const QString &sent_cmd,
     return 0;
   }
   if (sent_cmd == QLatin1String("print")) {
-    fillPrintResult(payload, incoming);
+    fillPrintResult(payload, sent_args, incoming);
+    return 0;
+  }
+  if (sent_cmd == QLatin1String("clipboard") &&
+      sent_args.value(QStringLiteral("action")).toString() ==
+          QLatin1String("read") &&
+      sent_args.value(QStringLiteral("include_image")).toBool()) {
+    fillClipboardResult(frame, incoming);
     return 0;
   }
   applyCommandEffect(sent_cmd, sent_tab, frame);
@@ -1204,7 +1238,9 @@ void BrowserBridgeSession::fillScreenshotResult(const QJsonObject &payload,
           "The browser returned a malformed screenshot payload.");
       return;
     }
-    saveScreenshot(*decoded, payload, incoming);
+    saveScreenshot(*decoded, payload,
+                   sent_args.value(QStringLiteral("filename")).toString(),
+                   incoming);
     return;
   }
   incoming.image_base64 = data;
@@ -1245,6 +1281,7 @@ void BrowserBridgeSession::fillScreenshotResult(const QJsonObject &payload,
 // model's context.
 void BrowserBridgeSession::saveScreenshot(const QByteArray &png,
                                           const QJsonObject &payload,
+                                          const QString &requested_filename,
                                           Incoming &incoming) {
   int width = 0;
   int height = 0;
@@ -1256,9 +1293,10 @@ void BrowserBridgeSession::saveScreenshot(const QByteArray &png,
   }
   QString path;
   QString write_error;
-  if (!writeUniqueOutputFile(
-          QStringLiteral("screenshot-"), QStringLiteral(".png"), png,
-          QStringLiteral("screenshot"), &path, &write_error)) {
+  if (!writeUniqueOutputFile(QStringLiteral("screenshot-"),
+                             QStringLiteral(".png"), png,
+                             QStringLiteral("screenshot"), &path, &write_error,
+                             requested_filename)) {
     incoming.is_error = true;
     incoming.error = std::move(write_error);
     return;
@@ -1281,6 +1319,7 @@ void BrowserBridgeSession::saveScreenshot(const QByteArray &png,
 // empty, oversized, or not a "%PDF-" document is refused with an honest error
 // rather than written out.
 void BrowserBridgeSession::fillPrintResult(const QJsonObject &payload,
+                                           const QJsonObject &sent_args,
                                            Incoming &incoming) {
   const QString data = payload.value(QStringLiteral("data")).toString();
   if (data.isEmpty()) {
@@ -1305,9 +1344,10 @@ void BrowserBridgeSession::fillPrintResult(const QJsonObject &payload,
   }
   QString path;
   QString write_error;
-  if (!writeUniqueOutputFile(QStringLiteral("page-"), QStringLiteral(".pdf"),
-                             decoded.decoded, QStringLiteral("PDF"), &path,
-                             &write_error)) {
+  if (!writeUniqueOutputFile(
+          QStringLiteral("page-"), QStringLiteral(".pdf"), decoded.decoded,
+          QStringLiteral("PDF"), &path, &write_error,
+          sent_args.value(QStringLiteral("filename")).toString())) {
     incoming.is_error = true;
     incoming.error = std::move(write_error);
     return;
@@ -1316,6 +1356,28 @@ void BrowserBridgeSession::fillPrintResult(const QJsonObject &payload,
       {QStringLiteral("ok"), true},
       {QStringLiteral("saved"), QDir::toNativeSeparators(path)},
       {QStringLiteral("bytes"), static_cast<int>(decoded.decoded.size())}});
+}
+
+// Return an MCP image content block alongside clipboard metadata when
+// browser_clipboard(action:"read", include_image:true) finds a staged image.
+void BrowserBridgeSession::fillClipboardResult(const QJsonObject &frame,
+                                               Incoming &incoming) {
+  QJsonObject payload = frame.value(QStringLiteral("payload")).toObject();
+  const QString data = payload.take(QStringLiteral("image_data")).toString();
+  const QString mime = payload.take(QStringLiteral("image_mime")).toString();
+  if (!data.isEmpty()) {
+    if (data.size() > kMaxScreenshotBase64 || !isValidBase64(data)) {
+      incoming.is_error = true;
+      incoming.error = QStringLiteral(
+          "The clipboard image payload is too large or malformed.");
+      return;
+    }
+    incoming.image_base64 = data;
+    incoming.image_mime = sanitizedImageMime(mime);
+  }
+  QJsonObject stripped = frame;
+  stripped.insert(QStringLiteral("payload"), payload);
+  fillGenericResult(stripped, incoming);
 }
 
 BrowserBridgeSession::Incoming

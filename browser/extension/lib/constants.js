@@ -185,6 +185,20 @@ export const KEY_DEFS = Object.assign(Object.create(null), {
   end: { key: "End", code: "End", keyCode: 35 },
   pageup: { key: "PageUp", code: "PageUp", keyCode: 33 },
   pagedown: { key: "PageDown", code: "PageDown", keyCode: 34 },
+  f1: { key: "F1", code: "F1", keyCode: 112 },
+  f2: { key: "F2", code: "F2", keyCode: 113 },
+  f3: { key: "F3", code: "F3", keyCode: 114 },
+  f4: { key: "F4", code: "F4", keyCode: 115 },
+  f5: { key: "F5", code: "F5", keyCode: 116 },
+  f6: { key: "F6", code: "F6", keyCode: 117 },
+  f7: { key: "F7", code: "F7", keyCode: 118 },
+  f8: { key: "F8", code: "F8", keyCode: 119 },
+  f9: { key: "F9", code: "F9", keyCode: 120 },
+  f10: { key: "F10", code: "F10", keyCode: 121 },
+  f11: { key: "F11", code: "F11", keyCode: 122 },
+  f12: { key: "F12", code: "F12", keyCode: 123 },
+  capslock: { key: "CapsLock", code: "CapsLock", keyCode: 20 },
+  contextmenu: { key: "ContextMenu", code: "ContextMenu", keyCode: 93 },
 });
 
 // OEM punctuation -> [DOM code, Windows virtual key code]. ASCII charCodeAt is NOT the
@@ -591,6 +605,118 @@ export const MAX_UPLOAD_BASE64 = 24 * 1024 * 1024;
 export const MAX_UPLOAD_CHUNKS = 64;
 
 export const MAX_UPLOADS_IN_FLIGHT = 8;
+
+// Page-staged uploads hold bytes inside the page (not the service worker), so folder uploads
+// (webkitdirectory) can stage up to 200 files without increasing service worker RAM.
+export const MAX_STAGED_UPLOADS_IN_FLIGHT = 200;
+
+// Maximum session-tracked page-triggered downloads retained per session.
+export const MAX_TRACKED_DOWNLOADS = 50;
+
+// Maximum response body characters returned by browser_network(request_id).
+export const MAX_NETWORK_BODY_CHARS = 32768;
+
+// Header names whose values are always redacted before leaving Chrome.
+export const REDACTED_NETWORK_HEADERS = new Set([
+  "authorization",
+  "proxy-authorization",
+  "cookie",
+  "set-cookie",
+  "x-api-key",
+  "x-auth-token",
+  "x-csrf-token",
+  "x-xsrf-token",
+  "x-session-token",
+  "api-key",
+  "apikey",
+]);
+
+// Read-only CSS properties allowed on browser_box(computed_styles).
+export const ALLOWED_COMPUTED_STYLES = new Set([
+  "display",
+  "visibility",
+  "opacity",
+  "pointer-events",
+  "position",
+  "z-index",
+  "overflow",
+  "overflow-x",
+  "overflow-y",
+  "color",
+  "background-color",
+  "font-size",
+  "font-weight",
+  "font-family",
+  "line-height",
+  "text-align",
+  "text-decoration",
+  "cursor",
+  "width",
+  "height",
+  "min-width",
+  "max-width",
+  "min-height",
+  "max-height",
+  "margin",
+  "margin-top",
+  "margin-right",
+  "margin-bottom",
+  "margin-left",
+  "padding",
+  "padding-top",
+  "padding-right",
+  "padding-bottom",
+  "padding-left",
+  "border",
+  "border-radius",
+  "box-sizing",
+  "flex-direction",
+  "justify-content",
+  "align-items",
+  "gap",
+  "grid-template-columns",
+  "transform",
+  "transition",
+  "animation-name",
+  "content-visibility",
+  "user-select",
+  "white-space",
+  "text-overflow",
+]);
+
+// Network throttling presets for browser_emulate(network_preset).
+export const NETWORK_PRESETS = Object.assign(Object.create(null), {
+  none: {
+    offline: false,
+    latency: 0,
+    downloadThroughput: -1,
+    uploadThroughput: -1,
+  },
+  offline: {
+    offline: true,
+    latency: 0,
+    downloadThroughput: 0,
+    uploadThroughput: 0,
+  },
+  slow_3g: {
+    offline: false,
+    latency: 400,
+    downloadThroughput: 50 * 1024,
+    uploadThroughput: 50 * 1024,
+  },
+  fast_3g: {
+    offline: false,
+    latency: 150,
+    downloadThroughput: 180 * 1024,
+    uploadThroughput: 84 * 1024,
+  },
+  "4g": {
+    offline: false,
+    latency: 20,
+    downloadThroughput: 4 * 1024 * 1024,
+    uploadThroughput: 3 * 1024 * 1024,
+  },
+});
 
 // A browser_upload's pieces go straight into the page as they arrive (1.11.0, uploadStage), so the
 // worker holds only a count. These bound what one upload may claim, whatever the app says: the

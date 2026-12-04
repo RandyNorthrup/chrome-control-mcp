@@ -166,6 +166,30 @@ const EXPORTED = [
   "markOffscreen",
   "mainDocumentBackends",
   "visibleRect",
+  "sanitizeHeaders",
+  "compileSafeUrlRegex",
+  "scrollEdge",
+  "scrollToEdgeFn",
+  "keystrokeDefinition",
+  "handleDownloadCreated",
+  "reportSideEffects",
+  "handleWaitFor",
+  "handleNetwork",
+  "handleBox",
+  "handleGetAttribute",
+  "handleEmulate",
+  "handlePressKey",
+  "handleScroll",
+  "handleReload",
+  "handleListTabs",
+  "handleGroupTabs",
+  "handleWindow",
+  "handleClipboard",
+  "handleDownload",
+  "domChangesFn",
+  "KEY_DEFS",
+  "scrollRoom",
+  "scrollDirection",
 ];
 
 function loadWorker(overrides = {}) {
@@ -947,8 +971,8 @@ test("scrollContextFn names what the wheel lands on and the chain under it", () 
   // sits in the document -- not by how far it was from the point, which is what used to rename it
   // mid-scroll and cost the reply its distance.
   assert.deepEqual(context.scrollers, [
-    ["BODY/DIV[0]/DIV#region", 40, 756 - 142],
-    ["page", 200, 2000 - 800],
+    ["BODY/DIV[0]/DIV#region", 40, 756 - 142, 0, 0],
+    ["page", 200, 2000 - 800, 0, 0],
   ]);
   // The wheel moved the content, so the point now lands on the region itself rather than on
   // something inside it. The chain is shorter by one -- and the region must still come back under
@@ -976,7 +1000,7 @@ test("scrollContextFn names what the wheel lands on and the chain under it", () 
     ),
   );
   assert.equal(empty.hit, null);
-  assert.deepEqual(empty.scrollers, [["page", 200, 1200]]);
+  assert.deepEqual(empty.scrollers, [["page", 200, 1200, 0, 0]]);
 });
 
 // A scroll aimed at a named element must land ON that element. Bringing it into view moves the
@@ -4545,8 +4569,8 @@ test("Batch 2: whollyInViewFn(true) returns viewport alongside inView, scrollOff
     ["page", 0, 120],
   ]);
   assert.deepEqual(fused.context.scrollers, [
-    ["HTML/DIV#feed", 40, 600],
-    ["page", 120, 1200],
+    ["HTML/DIV#feed", 40, 600, 15, 0],
+    ["page", 120, 1200, 0, 0],
   ]);
   const scriptWithTimeout = w.scrollEndScript(
     10,
@@ -4781,4 +4805,332 @@ test("Batch 2: occlusionAt fuses containment, root, and tag inspection into 1 ca
     1,
     "reuses targetObj and only resolves hit node",
   );
+});
+
+test("Batch 4: KEY_DEFS, keystrokeDefinition, horizontal scroll, sanitizeHeaders, compileSafeUrlRegex, and print options", () => {
+  // F1-F12, CapsLock, ContextMenu in KEY_DEFS + keystrokeDefinition.
+  assert.equal(w.KEY_DEFS.f1.key, "F1");
+  assert.equal(w.KEY_DEFS.f12.keyCode, 123);
+  assert.equal(w.KEY_DEFS.capslock.code, "CapsLock");
+  assert.equal(w.KEY_DEFS.contextmenu.keyCode, 93);
+  const upper = w.keystrokeDefinition("A");
+  assert.equal(upper.def.text, "A");
+  assert.ok(upper.modifiers > 0);
+  assert.equal(w.keystrokeDefinition("\n").def.key, "Enter");
+  assert.equal(w.keystrokeDefinition("\u{1F600}"), null);
+
+  // Horizontal scroll direction, edge parsing, and scrollRoom along X/Y.
+  assert.equal(w.scrollDirection("LEFT"), "left");
+  assert.equal(w.scrollDirection("right"), "right");
+  assert.equal(w.scrollEdge("TOP"), "top");
+  assert.equal(w.scrollEdge("right"), "right");
+  const ctx = { scrollers: [["page", 100, 500, 50, 300]] };
+  assert.equal(w.scrollRoom(ctx, 200, 0), 400);
+  assert.equal(w.scrollRoom(ctx, 0, 100), 250);
+  assert.equal(w.scrollRoom(ctx, 0, -100), 50);
+
+  // Header sanitization redacts sensitive auth/cookie/token headers.
+  const clean = crossRealm(
+    w.sanitizeHeaders({
+      Authorization: "Bearer super-secret",
+      Cookie: "sid=abc",
+      "Set-Cookie": "sid=xyz",
+      "X-API-Key": "k-123",
+      "X-CSRF-Token": "tok",
+      "Content-Type": "application/json",
+    }),
+  );
+  assert.equal(clean.Authorization, "[redacted]");
+  assert.equal(clean.Cookie, "[redacted]");
+  assert.equal(clean["Set-Cookie"], "[redacted]");
+  assert.equal(clean["X-API-Key"], "[redacted]");
+  assert.equal(clean["X-CSRF-Token"], "[redacted]");
+  assert.equal(clean["Content-Type"], "application/json");
+
+  // ReDoS-safe url_regex validation.
+  const re = w.compileSafeUrlRegex("/items/[0-9]+$");
+  assert.equal(re.test("https://a.test/items/42"), true);
+  assert.throws(() => w.compileSafeUrlRegex("(a+)+$"), /nested quantifiers/i);
+  assert.throws(() => w.compileSafeUrlRegex("(a)\\1"), /backreferences/i);
+
+  // Print options: margins, header/footer templates, prefer_css_page_size.
+  const printOpts = crossRealm(
+    w.printPageOptions({
+      margin_top: 0.5,
+      margin_bottom: 0.75,
+      margin_left: 0.25,
+      margin_right: 0.25,
+      display_header_footer: true,
+      header_template: "<span>Header</span>",
+      footer_template: "<span>Footer</span>",
+      prefer_css_page_size: true,
+    }),
+  );
+  assert.equal(printOpts.marginTop, 0.5);
+  assert.equal(printOpts.marginBottom, 0.75);
+  assert.equal(printOpts.displayHeaderFooter, true);
+  assert.equal(printOpts.preferCSSPageSize, true);
+});
+
+test("Batch 4: open Shadow DOM piercing in pageReadFn, resolveFileInputFrom, and domChangesFn", () => {
+  // 1. resolveFileInputFrom finds a file input inside a child shadowRoot and climbs across a host.
+  const hiddenFileInput = { tagName: "INPUT", type: "file" };
+  const innerShadow = {
+    querySelectorAll: (sel) =>
+      sel === 'input[type="file"]' ? [hiddenFileInput] : [],
+  };
+  const buttonInShadow = {
+    tagName: "BUTTON",
+    parentElement: null,
+    getRootNode: () => ({ host: shadowHost }),
+    querySelectorAll: () => [],
+  };
+  const shadowHost = {
+    tagName: "MY-UPLOADER",
+    shadowRoot: innerShadow,
+    parentElement: null,
+    getRootNode: () => ({ host: null }),
+    querySelectorAll: () => [],
+  };
+  const foundFromHost = w.resolveFileInputFrom(shadowHost);
+  assert.equal(foundFromHost.input, hiddenFileInput);
+  const foundFromChild = w.resolveFileInputFrom(buttonInShadow);
+  assert.equal(foundFromChild.input, hiddenFileInput);
+
+  // 2. pageReadFn pierces open shadow roots for selector and mode:"main".
+  const shadowArticle = {
+    innerText: "Shadow article body",
+    outerHTML: "<article>Shadow</article>",
+  };
+  const hostEl = {
+    shadowRoot: {
+      querySelector: (s) => (s === ".inside-shadow" ? shadowArticle : null),
+      querySelectorAll: (s) => (s.includes("article") ? [shadowArticle] : []),
+    },
+  };
+  const fakeDoc = {
+    body: { innerText: "Light" },
+    documentElement: { outerHTML: "<html>Light</html>" },
+    getElementById: () => null,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    createTreeWalker: (root) => {
+      let sent = false;
+      return {
+        nextNode: () => {
+          if (root === fakeDoc && !sent) {
+            sent = true;
+            return hostEl;
+          }
+          return null;
+        },
+      };
+    },
+  };
+  const runRead = new Function(
+    "document",
+    "NodeFilter",
+    `return (${w.pageReadFn.toString()});`,
+  )(fakeDoc, { SHOW_ELEMENT: 1 });
+  const selRes = crossRealm(
+    runRead("text", "selector", ".inside-shadow", 0, 1000, []),
+  );
+  assert.equal(selRes.content, "Shadow article body");
+  const mainRes = crossRealm(runRead("text", "main", "", 0, 1000, []));
+  assert.equal(mainRes.content, "Shadow article body");
+
+  // 3. domChangesFn observes both document and existing open shadow roots.
+  const observedTargets = [];
+  const existingShadow = { children: [] };
+  const shadowNode = { id: "", shadowRoot: existingShadow, children: [] };
+  const fakeWin = {};
+  const fakeChangesDoc = {
+    documentElement: { id: "", children: [shadowNode] },
+    activeElement: null,
+    getElementsByTagName: () => [],
+  };
+  class FakeObserver {
+    constructor(cb) {
+      this.cb = cb;
+    }
+    observe(target) {
+      observedTargets.push(target);
+    }
+  }
+  new Function(
+    "window",
+    "document",
+    "performance",
+    "MutationObserver",
+    `(${w.domChangesFn.toString()})();`,
+  )(fakeWin, fakeChangesDoc, { now: () => 100 }, FakeObserver);
+  assert.equal(observedTargets.includes(fakeChangesDoc), true);
+  assert.equal(observedTargets.includes(existingShadow), true);
+});
+
+test("Batch 4: handleWaitFor (any, response_url, url_regex, visible), handleNetwork detail, handleEmulate extended, handlePressKey state, and downloads", async () => {
+  const cdpCalls = [];
+  const dlCalls = [];
+  const worker = loadWorker({
+    "debugger.sendCommand": async (_target, method, params) => {
+      cdpCalls.push({ method, params });
+      if (method === "Network.getResponseBody") {
+        return { body: '{"ok":true}', base64Encoded: false };
+      }
+      if (method === "Runtime.evaluate") {
+        if (String(params.expression).includes("activeElement")) {
+          return { result: { value: { tag: "input", id: "q" } } };
+        }
+        return { result: { value: { matched: false } } };
+      }
+      return {};
+    },
+    "tabs.get": async (id) => ({
+      id,
+      windowId: 1,
+      index: 0,
+      url: "https://shop.test/orders/99",
+      title: "Order 99",
+      active: true,
+    }),
+    "downloads.search": async ({ id }) => [
+      {
+        id,
+        state: "complete",
+        filename: "C:\\Downloads\\export.csv",
+        fileSize: 512,
+        url: "https://shop.test/export.csv",
+        mime: "text/csv",
+      },
+    ],
+    "downloads.download": async (opts) => {
+      dlCalls.push(opts);
+      return 77;
+    },
+  });
+  const session = worker.makeSession();
+  const tab = worker.makeTabState(10, "opened");
+  tab.attached = true;
+  tab.networkInstrumented = true;
+  tab.lastActionStartedMs = Date.now() - 500;
+  tab.networkEntries.push({
+    request_id: "req-9",
+    method: "POST",
+    url: "https://shop.test/api/checkout",
+    type: "Fetch",
+    status: 201,
+    ms: 42,
+    timestamp_ms: Date.now(),
+  });
+  tab.networkDetails.set("req-9", {
+    request_headers: {
+      Authorization: "[redacted]",
+      Accept: "application/json",
+    },
+    response_headers: { "Content-Type": "application/json" },
+    status_text: "Created",
+    protocol: "h2",
+  });
+  session.tabs.set(10, tab);
+
+  // 1. wait_for any([...]) matches response_url + response_status immediately.
+  const waitAny = crossRealm(
+    await worker.handleWaitFor(session, 10, {
+      any: [
+        { selector: ".missing", visible: true },
+        { response_url: "/api/checkout", response_status: 201 },
+      ],
+      timeout_ms: 500,
+    }),
+  );
+  assert.equal(waitAny.satisfied, true);
+  assert.equal(waitAny.matched_index, 1);
+
+  // 2. wait_for url_regex matches tab URL.
+  const waitRegex = crossRealm(
+    await worker.handleWaitFor(session, 10, {
+      url_regex: "/orders/[0-9]+$",
+      timeout_ms: 500,
+    }),
+  );
+  assert.equal(waitRegex.satisfied, true);
+
+  // 3. handleNetwork(request_id) returns sanitized headers and body.
+  const netDetail = crossRealm(
+    await worker.handleNetwork(session, 10, { request_id: "req-9" }),
+  );
+  assert.equal(netDetail.ok, true);
+  assert.equal(netDetail.request_headers.Authorization, "[redacted]");
+  assert.equal(netDetail.body, '{"ok":true}');
+
+  // 4. handleEmulate extended overrides + clean reset of every enabled flag.
+  const emu = crossRealm(
+    await worker.handleEmulate(session, 10, {
+      color_scheme: "dark",
+      reduced_motion: "reduce",
+      media: "print",
+      geolocation: { latitude: 40.7, longitude: -74.0, accuracy: 50 },
+      timezone_id: "America/New_York",
+      locale: "en-US",
+      network_preset: "slow_3g",
+      cpu_throttle: 4,
+    }),
+  );
+  assert.equal(emu.ok, true);
+  assert.equal(emu.applied.color_scheme, "dark");
+  assert.equal(emu.applied.cpu_throttle, 4);
+  const reset = crossRealm(
+    await worker.handleEmulate(session, 10, { reset: true }),
+  );
+  assert.equal(reset.reset, true);
+  assert.ok(
+    cdpCalls.some((c) => c.method === "Emulation.clearGeolocationOverride"),
+  );
+  assert.ok(
+    cdpCalls.some(
+      (c) =>
+        c.method === "Emulation.setCPUThrottlingRate" && c.params.rate === 1,
+    ),
+  );
+
+  // 5. handlePressKey state:"down" tracks heldKeys and state:"up" clears it.
+  const downRes = crossRealm(
+    await worker.handlePressKey(session, 10, { keys: "F5", state: "down" }),
+  );
+  assert.equal(downRes.state, "down");
+  assert.equal(tab.heldKeys.has("F5"), true);
+  const upRes = crossRealm(
+    await worker.handlePressKey(session, 10, { keys: "F5", state: "up" }),
+  );
+  assert.equal(upRes.state, "up");
+  assert.equal(tab.heldKeys.has("F5"), false);
+
+  // 6. Session-scoped download tracking: list + wait + reject untracked IDs.
+  session.trackedDownloads.set(55, {
+    id: 55,
+    url: "https://shop.test/export.csv",
+    filename: "export.csv",
+    mime: "text/csv",
+    state: "in_progress",
+    startedAt: Date.now(),
+  });
+  const dlList = crossRealm(
+    await worker.handleDownload(session, 10, { action: "list" }),
+  );
+  assert.equal(dlList.downloads.length, 1);
+  assert.equal(dlList.downloads[0].id, 55);
+  const dlWait = crossRealm(
+    await worker.handleDownload(session, 10, {
+      action: "wait",
+      download_id: 55,
+    }),
+  );
+  assert.equal(dlWait.ok, true);
+  assert.equal(dlWait.path, "C:\\Downloads\\export.csv");
+  await assert.rejects(
+    () =>
+      worker.handleDownload(session, 10, { action: "wait", download_id: 999 }),
+    /not a download tracked by this session/i,
+  );
+  assert.equal(dlCalls.length, 0);
 });
