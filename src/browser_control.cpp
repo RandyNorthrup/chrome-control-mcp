@@ -228,12 +228,42 @@ bool BrowserControl::relayPlausiblyAttaching() const {
   return recent(published_at_) || recent(last_connected_at_);
 }
 
+bool BrowserControl::isCancelled() const {
+  return active_call_options_ != nullptr &&
+         active_call_options_->cancelled != nullptr &&
+         active_call_options_->cancelled->load(std::memory_order_acquire);
+}
+
 void BrowserControl::awaitAttachingRelay() const {
-  (void)pipe_.waitForClientConnected(relay_attach_wait_);
+  const auto deadline = Clock::now() + relay_attach_wait_;
+  while (Clock::now() < deadline && !isCancelled()) {
+    const auto remaining =
+        std::chrono::duration_cast<std::chrono::milliseconds>(deadline -
+                                                              Clock::now());
+    const auto slice = std::min(remaining, kRelayAttachPoll);
+    if (slice.count() <= 0 || pipe_.waitForClientConnected(slice)) {
+      return;
+    }
+  }
 }
 
 ToolResult BrowserControl::invoke(const QString &name,
-                                  const QJsonObject &arguments) {
+                                  const QJsonObject &arguments,
+                                  const CallOptions &call_options) {
+  struct ScopeGuard {
+    const CallOptions **slot;
+    const CallOptions *prev;
+    ScopeGuard(const CallOptions **s, const CallOptions *p)
+        : slot(s), prev(p) {}
+    ScopeGuard(const ScopeGuard &) = delete;
+    ScopeGuard &operator=(const ScopeGuard &) = delete;
+    ScopeGuard(ScopeGuard &&) = delete;
+    ScopeGuard &operator=(ScopeGuard &&) = delete;
+    ~ScopeGuard() { *slot = prev; }
+  };
+  const ScopeGuard guard(&active_call_options_, active_call_options_);
+  active_call_options_ = &call_options;
+
   last_route_ = 0;
   ToolResult result = dispatch(name, arguments);
   if (result.is_error && result.text.contains(kProtocolMismatchMarker)) {
@@ -746,6 +776,12 @@ ToolResult BrowserControl::dispatch(const QString &name,
       awaitAttachingRelay();
     }
   }
+  if (isCancelled()) {
+    return {.text = QStringLiteral("Request cancelled."),
+            .is_error = true,
+            .image_base64 = {},
+            .image_mime = {}};
+  }
   syncConnections();
   if (fansOut(name, arguments)) {
     return fanOut(name, arguments);
@@ -800,16 +836,42 @@ ToolResult BrowserControl::dispatch(const QString &name,
 
 ToolResult BrowserControl::exchange(
     quint64 id, const browser::BrowserBridgeSession::Outgoing &outgoing,
-    QJsonObject *reply_payload) {
+    QJsonObject *reply_payload, bool forward_beats) {
   if (!outgoing.ok) {
     return {.text = outgoing.error,
             .is_error = true,
             .image_base64 = {},
             .image_mime = {}};
   }
+  if (isCancelled()) {
+    session_.retireOutstanding();
+    return {.text = QStringLiteral("Request cancelled."),
+            .is_error = true,
+            .image_base64 = {},
+            .image_mime = {}};
+  }
+  BrowserBridgePipeServer::ProgressCallback progress_cb;
+  if (forward_beats && active_call_options_ != nullptr &&
+      active_call_options_->on_progress) {
+    progress_cb = [reporter = active_call_options_->on_progress](
+                      const QJsonObject &beat) {
+      const double elapsed =
+          beat.value(QStringLiteral("elapsed_ms")).toDouble(0.0);
+      const QString cmd = beat.value(QStringLiteral("cmd")).toString();
+      const QString msg =
+          cmd.isEmpty() ? QStringLiteral("Working (%1 ms elapsed)")
+                              .arg(static_cast<qint64>(elapsed))
+                        : QStringLiteral("%1 still running (%2 ms elapsed)")
+                              .arg(cmd)
+                              .arg(static_cast<qint64>(elapsed));
+      reporter(elapsed, std::nullopt, msg);
+    };
+  }
   const BrowserBridgePipeServer::Exchange exchange =
-      id != 0 ? pipe_.sendCommandAwaitReply(id, outgoing.frame)
-              : pipe_.sendCommandAwaitReply(outgoing.frame);
+      id != 0
+          ? pipe_.sendCommandAwaitReply(id, outgoing.frame,
+                                        std::move(progress_cb))
+          : pipe_.sendCommandAwaitReply(outgoing.frame, std::move(progress_cb));
   if (!exchange.ok) {
     // The transport failed (no relay, or a deadline/reset). Retire the
     // outstanding op so a late-arriving reply for it can never be mis-paired to
@@ -916,6 +978,12 @@ ToolResult BrowserControl::invokeWithFiles(quint64 id, const QString &name,
         QStringLiteral("u-%1-%2").arg(++upload_counter_).arg(index++);
     const int total = static_cast<int>(file.chunks.size());
     for (int seq = 0; seq < total; ++seq) {
+      if (isCancelled()) {
+        return {.text = QStringLiteral("Request cancelled."),
+                .is_error = true,
+                .image_base64 = {},
+                .image_mime = {}};
+      }
       const browser::BrowserBridgeSession::Outgoing chunk =
           session_.beginInternalCommand(
               QStringLiteral("uploadChunk"),
@@ -923,7 +991,7 @@ ToolResult BrowserControl::invokeWithFiles(quint64 id, const QString &name,
                           {QStringLiteral("seq"), seq},
                           {QStringLiteral("total"), total},
                           {QStringLiteral("data"), file.chunks.at(seq)}});
-      const ToolResult sent = exchange(id, chunk);
+      const ToolResult sent = exchange(id, chunk, nullptr, false);
       if (sent.is_error) {
         // Say which file and where it stopped: "the upload failed" leaves a
         // caller with several files and no idea which one to look at. Single-
@@ -935,6 +1003,14 @@ ToolResult BrowserControl::invokeWithFiles(quint64 id, const QString &name,
                 .is_error = true,
                 .image_base64 = {},
                 .image_mime = {}};
+      }
+      if (active_call_options_ != nullptr &&
+          active_call_options_->on_progress) {
+        active_call_options_->on_progress(
+            static_cast<double>(seq + 1), static_cast<double>(total),
+            QStringLiteral("Uploading %1 (%2/%3)")
+                .arg(file.name, QString::number(seq + 1),
+                     QString::number(total)));
       }
     }
     manifest.append(QJsonObject{{QStringLiteral("upload_id"), upload_id},
@@ -1015,6 +1091,12 @@ ToolResult BrowserControl::uploadInPieces(quint64 id, const QString &name,
     browser::UploadPieceReader reader(file);
     const int total = reader.total();
     for (int seq = 0; seq < total; ++seq) {
+      if (isCancelled()) {
+        return {.text = QStringLiteral("Request cancelled."),
+                .is_error = true,
+                .image_base64 = {},
+                .image_mime = {}};
+      }
       // Stop immediately if a navigation/detach invalidated the target ref or
       // tab between chunks rather than streaming the rest of a huge file.
       // Fast O(1) state check avoids re-running full schema validation on
@@ -1049,9 +1131,11 @@ ToolResult BrowserControl::uploadInPieces(quint64 id, const QString &name,
       piece.insert(QStringLiteral("total"), total);
       piece.insert(QStringLiteral("size"), static_cast<double>(file.size));
       piece.insert(QStringLiteral("data"), data);
-      const ToolResult sent = exchange(
-          id, session_.beginInternalCommand(QStringLiteral("uploadStage"),
-                                            piece, target_tab_id));
+      const ToolResult sent =
+          exchange(id,
+                   session_.beginInternalCommand(QStringLiteral("uploadStage"),
+                                                 piece, target_tab_id),
+                   nullptr, false);
       if (sent.is_error) {
         return {.text =
                     QStringLiteral("Sending %1 failed at piece %2 of %3: %4")
@@ -1060,6 +1144,14 @@ ToolResult BrowserControl::uploadInPieces(quint64 id, const QString &name,
                 .is_error = true,
                 .image_base64 = {},
                 .image_mime = {}};
+      }
+      if (active_call_options_ != nullptr &&
+          active_call_options_->on_progress) {
+        active_call_options_->on_progress(
+            static_cast<double>(seq + 1), static_cast<double>(total),
+            QStringLiteral("Uploading %1 (%2/%3)")
+                .arg(file.name, QString::number(seq + 1),
+                     QString::number(total)));
       }
     }
     manifest.append(

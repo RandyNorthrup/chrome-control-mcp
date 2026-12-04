@@ -53,6 +53,9 @@ class BrowserMcpServerTests : public QObject {
 
 private slots:
   void initializeReportsStandaloneIdentity();
+  void initializeNegotiatesSupportedProtocolVersions();
+  void allToolsCarryConsistentMcp2025Annotations();
+  void progressNotificationAndCooperativeCancellationWork();
   void initializeCarriesClientAgnosticInstructions();
   void initializeHandsTheSanitizedClientNameToBrowserControl();
   void releaseIsAdvertisedAndNotReadOnly();
@@ -78,12 +81,109 @@ void BrowserMcpServerTests::initializeReportsStandaloneIdentity() {
   const QJsonObject result =
       response->value(QStringLiteral("result")).toObject();
   QCOMPARE(result.value(QStringLiteral("protocolVersion")).toString(),
-           QStringLiteral("2024-11-05"));
+           QStringLiteral("2025-06-18"));
   QCOMPARE(result.value(QStringLiteral("serverInfo"))
                .toObject()
                .value(QStringLiteral("name"))
                .toString(),
            QStringLiteral("chrome-control-mcp"));
+}
+
+void BrowserMcpServerTests::initializeNegotiatesSupportedProtocolVersions() {
+  for (const QString &version :
+       {QStringLiteral("2025-06-18"), QStringLiteral("2025-03-26"),
+        QStringLiteral("2024-11-05")}) {
+    const auto response = handleRequest(
+        request(QStringLiteral("initialize"), 1,
+                QJsonObject{{QStringLiteral("protocolVersion"), version}}));
+    QVERIFY(response.has_value());
+    QCOMPARE(response->value(QStringLiteral("result"))
+                 .toObject()
+                 .value(QStringLiteral("protocolVersion"))
+                 .toString(),
+             version);
+  }
+  // An unrecognized/future client version falls back to our latest supported
+  // revision (2025-06-18).
+  const auto future =
+      handleRequest(request(QStringLiteral("initialize"), 1,
+                            QJsonObject{{QStringLiteral("protocolVersion"),
+                                         QStringLiteral("2099-01-01")}}));
+  QVERIFY(future.has_value());
+  QCOMPARE(future->value(QStringLiteral("result"))
+               .toObject()
+               .value(QStringLiteral("protocolVersion"))
+               .toString(),
+           QStringLiteral("2025-06-18"));
+}
+
+void BrowserMcpServerTests::allToolsCarryConsistentMcp2025Annotations() {
+  BrowserControl browser;
+  const auto response =
+      handleRequest(request(QStringLiteral("tools/list"), 2), &browser);
+  QVERIFY(response.has_value());
+  const QJsonArray tools = response->value(QStringLiteral("result"))
+                               .toObject()
+                               .value(QStringLiteral("tools"))
+                               .toArray();
+  QCOMPARE(tools.size(), 55);
+  for (const QJsonValue entry : tools) {
+    const QJsonObject tool = entry.toObject();
+    const QString name = tool.value(QStringLiteral("name")).toString();
+    QVERIFY2(tool.value(QStringLiteral("annotations")).isObject(),
+             qPrintable(name));
+    const QJsonObject ann =
+        tool.value(QStringLiteral("annotations")).toObject();
+    QVERIFY2(!ann.value(QStringLiteral("title")).toString().isEmpty(),
+             qPrintable(name));
+    QVERIFY2(ann.value(QStringLiteral("readOnlyHint")).isBool(),
+             qPrintable(name));
+    QVERIFY2(ann.value(QStringLiteral("destructiveHint")).isBool(),
+             qPrintable(name));
+    QVERIFY2(ann.value(QStringLiteral("idempotentHint")).isBool(),
+             qPrintable(name));
+    QVERIFY2(ann.value(QStringLiteral("openWorldHint")).isBool(),
+             qPrintable(name));
+    const bool read_only = mcpToolIsReadOnly(name);
+    QCOMPARE(ann.value(QStringLiteral("readOnlyHint")).toBool(), read_only);
+    if (read_only) {
+      QCOMPARE(ann.value(QStringLiteral("destructiveHint")).toBool(), false);
+      QCOMPARE(ann.value(QStringLiteral("idempotentHint")).toBool(), true);
+    }
+  }
+}
+
+void BrowserMcpServerTests::
+    progressNotificationAndCooperativeCancellationWork() {
+  const QJsonObject notif =
+      makeProgressNotification(QJsonValue(QStringLiteral("tok-9")), 3.0, 10.0,
+                               QStringLiteral("Uploading report.pdf (3/10)"));
+  QCOMPARE(notif.value(QStringLiteral("jsonrpc")).toString(),
+           QStringLiteral("2.0"));
+  QCOMPARE(notif.value(QStringLiteral("method")).toString(),
+           QStringLiteral("notifications/progress"));
+  const QJsonObject params = notif.value(QStringLiteral("params")).toObject();
+  QCOMPARE(params.value(QStringLiteral("progressToken")).toString(),
+           QStringLiteral("tok-9"));
+  QCOMPARE(params.value(QStringLiteral("progress")).toDouble(), 3.0);
+  QCOMPARE(params.value(QStringLiteral("total")).toDouble(), 10.0);
+  QCOMPARE(params.value(QStringLiteral("message")).toString(),
+           QStringLiteral("Uploading report.pdf (3/10)"));
+
+  // Optional total and message are omitted when absent.
+  const QJsonObject bare = makeProgressNotification(QJsonValue(7), 5000.0);
+  const QJsonObject bare_params =
+      bare.value(QStringLiteral("params")).toObject();
+  QCOMPARE(bare_params.value(QStringLiteral("progressToken")).toInt(), 7);
+  QVERIFY(!bare_params.contains(QStringLiteral("total")));
+  QVERIFY(!bare_params.contains(QStringLiteral("message")));
+
+  // A cancelled call suppresses its JSON-RPC response per MCP 2025.
+  McpCallContext ctx;
+  ctx.cancelled = std::make_shared<std::atomic<bool>>(true);
+  const auto suppressed = handleRequest(
+      toolCall(QStringLiteral("browser_update_status")), nullptr, {}, ctx);
+  QVERIFY(!suppressed.has_value());
 }
 
 // MCP `instructions` reach whatever client connects, so they say how the tools

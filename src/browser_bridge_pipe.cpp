@@ -12,6 +12,7 @@
 #include <QtEndian>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <limits>
@@ -55,6 +56,7 @@ using IdlePeer = BrowserBridgePipeServer::IdlePeer;
 struct IoDeadline {
   std::chrono::steady_clock::time_point m_deadline;
   HANDLE m_cancel_event;
+  HANDLE m_abort_event{nullptr};
   HANDLE m_io_event{nullptr};
   int m_refresh_ms{0};
   std::chrono::steady_clock::time_point m_absolute_end{};
@@ -103,6 +105,13 @@ int overlappedIo(HANDLE pipe, char *read_buffer, const char *write_buffer,
     }
     return -1;
   }
+  if (deadline.m_abort_event != nullptr &&
+      WaitForSingleObject(deadline.m_abort_event, 0) == WAIT_OBJECT_0) {
+    if (end != nullptr) {
+      *end = ReadEnd::Aborted;
+    }
+    return -1;
+  }
   const DWORD remaining = deadline.remainingMs();
   if (remaining == 0) {
     if (end != nullptr) {
@@ -142,17 +151,30 @@ int overlappedIo(HANDLE pipe, char *read_buffer, const char *write_buffer,
       result = static_cast<int>(moved);
     }
   } else if (GetLastError() == ERROR_IO_PENDING) {
-    const HANDLE waits[2] = {overlapped.hEvent, deadline.m_cancel_event};
-    const DWORD count = deadline.m_cancel_event != nullptr ? 2 : 1;
-    const DWORD which = WaitForMultipleObjects(count, waits, FALSE, remaining);
+    std::array<HANDLE, 3> waits{overlapped.hEvent, nullptr, nullptr};
+    DWORD count = 1;
+    DWORD cancel_index = 0;
+    DWORD abort_index = 0;
+    if (deadline.m_cancel_event != nullptr) {
+      cancel_index = count;
+      waits.at(count++) = deadline.m_cancel_event;
+    }
+    if (deadline.m_abort_event != nullptr) {
+      abort_index = count;
+      waits.at(count++) = deadline.m_abort_event;
+    }
+    const DWORD which =
+        WaitForMultipleObjects(count, waits.data(), FALSE, remaining);
     if (which == WAIT_OBJECT_0 &&
         GetOverlappedResult(pipe, &overlapped, &moved, FALSE) != FALSE) {
       result = static_cast<int>(moved);
     } else {
       if (which == WAIT_TIMEOUT) {
         why = ReadEnd::Silent;
-      } else if (which == WAIT_OBJECT_0 + 1) {
+      } else if (cancel_index > 0 && which == WAIT_OBJECT_0 + cancel_index) {
         why = ReadEnd::Cancelled;
+      } else if (abort_index > 0 && which == WAIT_OBJECT_0 + abort_index) {
+        why = ReadEnd::Aborted;
       }
       CancelIoEx(pipe, &overlapped);
       WaitForSingleObject(overlapped.hEvent,
@@ -602,6 +624,26 @@ void BrowserBridgePipeServer::run() {
 
 void BrowserBridgePipeServer::initConnectionIo(Connection &connection) {
   connection.io_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+  connection.cancel_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+}
+
+void BrowserBridgePipeServer::signalConnectionCancel(Connection &connection) {
+  if (connection.cancel_event != nullptr) {
+    SetEvent(connection.cancel_event);
+  }
+}
+
+void BrowserBridgePipeServer::resetConnectionCancel(Connection &connection) {
+  if (connection.cancel_event != nullptr) {
+    ResetEvent(connection.cancel_event);
+  }
+}
+
+void BrowserBridgePipeServer::closeConnectionCancel(Connection &connection) {
+  if (connection.cancel_event != nullptr) {
+    CloseHandle(connection.cancel_event);
+    connection.cancel_event = nullptr;
+  }
 }
 
 void BrowserBridgePipeServer::closeConnectionHandle(Connection &connection) {
@@ -642,11 +684,13 @@ BrowserBridgePipeServer::idlePeerState(NativeIpcHandle handle) {
 bool BrowserBridgePipeServer::readPipeFrame(const Connection &connection,
                                             ReadBudget *budget,
                                             QJsonObject *out, ReadEnd *end,
-                                            quint32 max_bytes) const {
+                                            quint32 max_bytes,
+                                            bool honor_cancel) const {
   IoDeadline deadline{
       .m_deadline = std::chrono::steady_clock::now() +
                     std::chrono::milliseconds(std::max(0, budget->timeout_ms)),
       .m_cancel_event = shutdown_event_,
+      .m_abort_event = honor_cancel ? connection.cancel_event : nullptr,
       .m_io_event = connection.io_event,
       .m_refresh_ms = budget->refresh_ms,
       .m_absolute_end = budget->absolute_end};

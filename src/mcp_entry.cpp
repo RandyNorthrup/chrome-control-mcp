@@ -24,11 +24,17 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <iostream>
+#include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 
 #ifdef Q_OS_WIN
 #include <fcntl.h>
@@ -150,24 +156,79 @@ bool writeResponse(const QJsonObject &response) {
          std::fflush(stdout) == 0;
 }
 
-// Serve newline-delimited JSON-RPC until EOF, or until a line exceeds the size
-// ceiling -- at which point we stop serving (the stream is desynchronized and
-// cannot be trusted to re-frame). Returns true on a clean end-of-stream (the
-// peer closed our stdin) and false on an ABNORMAL teardown -- an oversized line
-// that desynchronized the stream, or a failed response write -- so the caller
-// can propagate the distinction as an exit code instead of always exiting 0.
-bool serveRequests(BrowserControl *browser_ptr, const McpServerPolicy &policy) {
+// Bounded queue depth between the stdin reader thread and the FIFO request
+// worker so a misbehaving peer cannot grow memory unboundedly.
+constexpr std::size_t kMaxPendingMcpRequests = 256;
+
+struct ServeState {
+  std::mutex mutex;
+  std::condition_variable cv;
+  std::deque<QJsonObject> pending;
+  QJsonValue active_id;
+  std::shared_ptr<std::atomic<bool>> active_cancel;
+  BrowserControl *browser{nullptr};
+  bool eof{false};
+  bool abnormal_read{false};
+  bool stop_requested{false};
+  std::mutex stdout_mutex;
+  std::atomic<bool> write_failed{false};
+};
+
+bool writeResponseLocked(ServeState &state, const QJsonObject &response) {
+  const std::lock_guard<std::mutex> lock(state.stdout_mutex);
+  if (state.write_failed.load(std::memory_order_acquire)) {
+    return false;
+  }
+  if (!writeResponse(response)) {
+    state.write_failed.store(true, std::memory_order_release);
+    return false;
+  }
+  return true;
+}
+
+bool isCancelNotification(const QJsonObject &msg, QJsonValue *target_id) {
+  if (msg.value(QStringLiteral("jsonrpc")).toString() != QLatin1String("2.0")) {
+    return false;
+  }
+  const bool has_id = msg.contains(QStringLiteral("id")) &&
+                      !msg.value(QStringLiteral("id")).isNull();
+  if (has_id || msg.value(QStringLiteral("method")).toString() !=
+                    QLatin1String("notifications/cancelled")) {
+    return false;
+  }
+  const QJsonValue req_id = msg.value(QStringLiteral("params"))
+                                .toObject()
+                                .value(QStringLiteral("requestId"));
+  if (req_id.isUndefined() || req_id.isNull()) {
+    return true;
+  }
+  if (target_id != nullptr) {
+    *target_id = req_id;
+  }
+  return true;
+}
+
+// Dedicated stdin reader loop: pumps newline-delimited JSON-RPC messages into
+// `state->pending` and handles MCP `notifications/cancelled` immediately so a
+// blocked tool call can be aborted without waiting for its timeout.
+void runStdinReaderLoop(const std::shared_ptr<ServeState> &state) {
   BufferedLineReader reader(stdin);
   std::string line;
   while (true) {
     const LineRead status = reader.readLine(line);
     if (status == LineRead::Eof) {
-      return true; // clean end-of-stream
+      const std::lock_guard<std::mutex> lock(state->mutex);
+      state->eof = true;
+      state->cv.notify_all();
+      return;
     }
     if (status == LineRead::TooLong) {
       std::cerr << "chrome-control-mcp: request line exceeded "
                 << kMaxRequestLineBytes << " bytes; closing stream\n";
-      return false; // desynchronized stream: abnormal teardown
+      const std::lock_guard<std::mutex> lock(state->mutex);
+      state->abnormal_read = true;
+      state->cv.notify_all();
+      return;
     }
     const QByteArray raw = QByteArray::fromRawData(
         line.data(), static_cast<qsizetype>(line.size()));
@@ -189,21 +250,147 @@ bool serveRequests(BrowserControl *browser_ptr, const McpServerPolicy &policy) {
                              ? parse_error.errorString()
                              : QStringLiteral(
                                    "request must be a JSON object"))}}}};
-      if (!writeResponse(parse_err_response)) {
+      if (!writeResponseLocked(*state, parse_err_response)) {
         std::cerr
             << "chrome-control-mcp: response write failed; closing stream\n";
-        return false;
+        const std::lock_guard<std::mutex> lock(state->mutex);
+        state->stop_requested = true;
+        state->cv.notify_all();
+        return;
       }
       continue;
     }
+    const QJsonObject msg = doc.object();
+    QJsonValue cancel_target;
+    if (isCancelNotification(msg, &cancel_target)) {
+      if (!cancel_target.isUndefined() && !cancel_target.isNull()) {
+        const std::lock_guard<std::mutex> lock(state->mutex);
+        if (state->active_cancel && state->active_id == cancel_target) {
+          // Cancel the actively executing tool call and wake any blocked
+          // bridge pipe read immediately.
+          state->active_cancel->store(true, std::memory_order_release);
+          if (state->browser != nullptr) {
+            state->browser->cancelActiveCommand();
+          }
+        } else {
+          // Drop any matching request still waiting in the FIFO queue so it
+          // never starts.
+          state->pending.erase(
+              std::remove_if(state->pending.begin(), state->pending.end(),
+                             [&cancel_target](const QJsonObject &queued) {
+                               return queued.contains(QStringLiteral("id")) &&
+                                      queued.value(QStringLiteral("id")) ==
+                                          cancel_target;
+                             }),
+              state->pending.end());
+        }
+      }
+      continue;
+    }
+    const std::lock_guard<std::mutex> lock(state->mutex);
+    if (state->stop_requested ||
+        state->write_failed.load(std::memory_order_acquire)) {
+      return;
+    }
+    if (state->pending.size() >= kMaxPendingMcpRequests) {
+      std::cerr << "chrome-control-mcp: pending request queue exceeded "
+                << kMaxPendingMcpRequests << "; closing stream\n";
+      state->abnormal_read = true;
+      state->cv.notify_all();
+      return;
+    }
+    state->pending.push_back(msg);
+    state->cv.notify_one();
+  }
+}
+
+// Serve newline-delimited JSON-RPC until EOF, or until a line exceeds the size
+// ceiling -- at which point we stop serving (the stream is desynchronized and
+// cannot be trusted to re-frame). A dedicated stdin reader thread intercepts
+// `notifications/cancelled` even while a long-running browser tool is blocked
+// on the pipe, while requests themselves execute strictly FIFO on this thread.
+// Returns true on clean EOF and false on abnormal teardown.
+bool serveRequests(BrowserControl *browser_ptr, const McpServerPolicy &policy) {
+  const auto state = std::make_shared<ServeState>();
+  state->browser = browser_ptr;
+
+  std::thread reader_thread([state] { runStdinReaderLoop(state); });
+
+  bool clean = true;
+  while (true) {
+    QJsonObject msg;
+    std::shared_ptr<std::atomic<bool>> cancel_flag;
+    {
+      std::unique_lock<std::mutex> lock(state->mutex);
+      state->cv.wait(lock, [&state] {
+        return !state->pending.empty() || state->eof || state->abnormal_read ||
+               state->stop_requested ||
+               state->write_failed.load(std::memory_order_acquire);
+      });
+      if (state->abnormal_read || state->stop_requested ||
+          state->write_failed.load(std::memory_order_acquire)) {
+        clean = false;
+        break;
+      }
+      if (state->pending.empty() && state->eof) {
+        clean = true;
+        break;
+      }
+      msg = std::move(state->pending.front());
+      state->pending.pop_front();
+      cancel_flag = std::make_shared<std::atomic<bool>>(false);
+      state->active_id = msg.value(QStringLiteral("id"));
+      state->active_cancel = cancel_flag;
+    }
+
+    // Progress notifications write safely through stdout_mutex while the
+    // request runs on this thread.
+    McpCallContext call_ctx;
+    call_ctx.cancelled = cancel_flag;
+    call_ctx.send_notification = [state](const QJsonObject &notification) {
+      if (!writeResponseLocked(*state, notification)) {
+        const std::lock_guard<std::mutex> lock(state->mutex);
+        state->stop_requested = true;
+        state->cv.notify_all();
+      }
+    };
+
     const std::optional<QJsonObject> response =
-        handleRequest(doc.object(), browser_ptr, policy);
-    if (response.has_value() && !writeResponse(response.value())) {
-      std::cerr
-          << "chrome-control-mcp: response write failed; closing stream\n";
-      return false; // lost response ack: abnormal teardown
+        handleRequest(msg, browser_ptr, policy, call_ctx);
+
+    {
+      const std::lock_guard<std::mutex> lock(state->mutex);
+      state->active_id = QJsonValue();
+      state->active_cancel.reset();
+    }
+
+    if (response.has_value() && !cancel_flag->load(std::memory_order_acquire)) {
+      if (!writeResponseLocked(*state, response.value())) {
+        std::cerr
+            << "chrome-control-mcp: response write failed; closing stream\n";
+        const std::lock_guard<std::mutex> lock(state->mutex);
+        state->stop_requested = true;
+        clean = false;
+        break;
+      }
     }
   }
+
+  bool reader_finished = false;
+  {
+    // Clear browser pointer before returning so a detached reader on a broken
+    // stdout pipe can never dereference a destroyed BrowserControl.
+    const std::lock_guard<std::mutex> lock(state->mutex);
+    state->browser = nullptr;
+    state->stop_requested = true;
+    reader_finished = state->eof || state->abnormal_read;
+  }
+  if (reader_finished) {
+    reader_thread.join();
+  } else {
+    reader_thread.detach();
+  }
+  return clean;
 }
 
 // Chrome launches a native messaging host with the calling extension's origin

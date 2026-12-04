@@ -17,6 +17,7 @@
 
 #include <cmath>
 #include <optional>
+#include <string_view>
 
 namespace chrome_control_mcp {
 
@@ -128,10 +129,28 @@ QString serverInstructions() {
       "out of date, tell the user what it says.");
 }
 
-QJsonObject initializeResult() {
+QString negotiateProtocolVersion(const QJsonObject &request) {
+  const QString requested = request.value(QStringLiteral("params"))
+                                .toObject()
+                                .value(QStringLiteral("protocolVersion"))
+                                .toString()
+                                .trimmed();
+  if (!requested.isEmpty()) {
+    const QByteArray utf8 = requested.toUtf8();
+    const std::string_view view(utf8.constData(),
+                                static_cast<std::size_t>(utf8.size()));
+    for (const std::string_view supported : mcp::kSupportedProtocolVersions) {
+      if (view == supported) {
+        return requested;
+      }
+    }
+  }
+  return QString::fromLatin1(mcp::kProtocolVersion);
+}
+
+QJsonObject initializeResult(const QString &protocol_version) {
   return QJsonObject{
-      {QStringLiteral("protocolVersion"),
-       QString::fromLatin1(mcp::kProtocolVersion)},
+      {QStringLiteral("protocolVersion"), protocol_version},
       {QStringLiteral("capabilities"),
        QJsonObject{{QStringLiteral("tools"), QJsonObject{}}}},
       {QStringLiteral("serverInfo"),
@@ -157,34 +176,34 @@ void captureClientName(const QJsonObject &request, BrowserControl *browser) {
 }
 
 // The full tool catalog: built-in native tools plus, when browser control is
-// live, the browser_* tools the facade owns. Under a read-only profile only the
+// live, the browser_* tools the facade owns. Every entry carries MCP 2025
+// ToolAnnotations (`title`, `readOnlyHint`, `destructiveHint`,
+// `idempotentHint`, `openWorldHint`). Under a read-only profile only the
 // read-only tools are advertised so the model is never shown a tool the profile
 // forbids.
 QJsonArray fullToolCatalog(const BrowserControl *browser,
                            const McpServerPolicy &policy) {
-  QJsonArray tools = toolCatalog();
+  QJsonArray raw_tools = toolCatalog();
   if (browser != nullptr) {
     const QJsonArray browser_tools = BrowserControl::toolCatalog();
     for (const QJsonValue tool : browser_tools) {
-      tools.append(tool);
+      raw_tools.append(tool);
     }
   }
-  if (!policy.read_only_profile && !policy.core_toolset) {
-    return tools;
-  }
-  QJsonArray filtered;
-  for (const QJsonValue tool : tools) {
-    const QString name =
-        tool.toObject().value(QStringLiteral("name")).toString();
+  QJsonArray result;
+  for (const QJsonValue tool : raw_tools) {
+    QJsonObject entry = tool.toObject();
+    const QString name = entry.value(QStringLiteral("name")).toString();
     if (policy.read_only_profile && !mcpToolIsReadOnly(name)) {
       continue;
     }
     if (policy.core_toolset && !mcpToolIsCore(name)) {
       continue;
     }
-    filtered.append(tool);
+    entry.insert(QStringLiteral("annotations"), mcpToolAnnotations(name));
+    result.append(entry);
   }
-  return filtered;
+  return result;
 }
 
 // Redact the text blocks of a tools/call result in place when the policy asks
@@ -323,7 +342,12 @@ std::optional<QJsonObject> nativeToolInputSchema(const QString &name) {
 std::optional<QJsonObject> handleToolsCall(const QJsonValue &id,
                                            const QJsonObject &params,
                                            BrowserControl *browser,
-                                           const McpServerPolicy &policy) {
+                                           const McpServerPolicy &policy,
+                                           const McpCallContext &call_ctx) {
+  if (call_ctx.cancelled &&
+      call_ctx.cancelled->load(std::memory_order_acquire)) {
+    return std::nullopt;
+  }
   const QString name =
       params.value(QStringLiteral("name")).toString().trimmed();
   if (name.isEmpty()) {
@@ -371,8 +395,33 @@ std::optional<QJsonObject> handleToolsCall(const QJsonValue &id,
                        "does not permit; take a view screenshot instead"));
   }
   if (browser != nullptr && BrowserControl::handles(name)) {
+    // Forward bridge progress beats and chunked-upload progress when the client
+    // supplied a valid `_meta.progressToken` (string or number per MCP 2025).
+    BrowserControl::CallOptions call_options;
+    call_options.cancelled = call_ctx.cancelled;
+    const QJsonValue progress_token =
+        params.value(QStringLiteral("_meta"))
+            .toObject()
+            .value(QStringLiteral("progressToken"));
+    const bool has_token =
+        (progress_token.isString() && !progress_token.toString().isEmpty()) ||
+        progress_token.isDouble();
+    if (has_token && call_ctx.send_notification) {
+      const auto send_notif = call_ctx.send_notification;
+      call_options.on_progress = [send_notif,
+                                  progress_token](double progress,
+                                                  std::optional<double> total,
+                                                  const QString &message) {
+        send_notif(
+            makeProgressNotification(progress_token, progress, total, message));
+      };
+    }
     // invoke first: it is what notices a new connection and its versions.
-    const ToolResult result = browser->invoke(name, arguments);
+    const ToolResult result = browser->invoke(name, arguments, call_options);
+    if (call_ctx.cancelled &&
+        call_ctx.cancelled->load(std::memory_order_acquire)) {
+      return std::nullopt;
+    }
     return resultResponse(
         id, redactToolCallResult(
                 toolCallResult(result, browser->takeVersionNotice()), policy));
@@ -485,6 +534,152 @@ bool mcpToolIsReadOnly(const QString &tool_name) {
   return kReadOnly.contains(tool_name.trimmed());
 }
 
+QJsonObject mcpToolAnnotations(const QString &tool_name) {
+  struct Meta {
+    const char *title;
+    bool destructive;
+    bool idempotent;
+    bool open_world;
+  };
+  // Authoritative MCP 2025 annotation metadata for every tool. readOnlyHint is
+  // always derived directly from mcpToolIsReadOnly() below so the advertised
+  // hint and server-side read-only lockdown stay permanently aligned.
+  static const QHash<QString, Meta> kMeta{
+      // Read-only local/browser state inspectors
+      {QStringLiteral("browser_extension_status"),
+       {"Extension Status", false, true, false}},
+      {QStringLiteral("browser_update_status"),
+       {"Update Status", false, true, false}},
+      {QStringLiteral("browser_update_check"),
+       {"Check for Updates", false, true, true}},
+      {QStringLiteral("browser_tabs"), {"List Tabs", false, true, false}},
+      {QStringLiteral("browser_windows"), {"List Windows", false, true, false}},
+      // Read-only web page inspectors
+      {QStringLiteral("browser_snapshot"),
+       {"Page Snapshot", false, true, true}},
+      {QStringLiteral("browser_find"), {"Find Elements", false, true, true}},
+      {QStringLiteral("browser_read"),
+       {"Read Page Content", false, true, true}},
+      {QStringLiteral("browser_screenshot"),
+       {"Capture Screenshot", false, true, true}},
+      {QStringLiteral("browser_wait_for"),
+       {"Wait for Condition", false, true, true}},
+      {QStringLiteral("browser_console"),
+       {"Read Console Logs", false, true, true}},
+      {QStringLiteral("browser_network"),
+       {"Read Network Requests", false, true, true}},
+      {QStringLiteral("browser_get_value"),
+       {"Get Element Value", false, true, true}},
+      {QStringLiteral("browser_get_attribute"),
+       {"Get Element Attribute", false, true, true}},
+      {QStringLiteral("browser_box"),
+       {"Inspect Element Box", false, true, true}},
+      // Non-destructive state / viewport / navigation / recording helpers
+      {QStringLiteral("browser_focus"), {"Focus Element", false, true, true}},
+      {QStringLiteral("browser_hover"), {"Hover Element", false, true, true}},
+      {QStringLiteral("browser_reveal"), {"Reveal Element", false, true, true}},
+      {QStringLiteral("browser_select_tab"),
+       {"Select Tab", false, true, false}},
+      {QStringLiteral("browser_group_tabs"),
+       {"Group Tabs", false, true, false}},
+      {QStringLiteral("browser_ungroup_tabs"),
+       {"Ungroup Tabs", false, true, false}},
+      {QStringLiteral("browser_emulate"),
+       {"Emulate Viewport & Device", false, true, false}},
+      {QStringLiteral("browser_dialog"),
+       {"Arm Dialog Policy", false, true, false}},
+      {QStringLiteral("browser_http_auth"),
+       {"Configure HTTP Auth", false, true, true}},
+      {QStringLiteral("browser_permission"),
+       {"Set Site Permission", false, true, false}},
+      {QStringLiteral("browser_extension_install"),
+       {"Install Native Host", false, true, false}},
+      {QStringLiteral("browser_scroll"), {"Scroll Page", false, false, true}},
+      {QStringLiteral("browser_new_tab"), {"Open New Tab", false, false, true}},
+      {QStringLiteral("browser_navigate"),
+       {"Navigate to URL", false, false, true}},
+      {QStringLiteral("browser_back"), {"Navigate Back", false, false, true}},
+      {QStringLiteral("browser_forward"),
+       {"Navigate Forward", false, false, true}},
+      {QStringLiteral("browser_reload"), {"Reload Page", false, false, true}},
+      {QStringLiteral("browser_print"),
+       {"Print Page to PDF", false, false, true}},
+      {QStringLiteral("browser_record_start"),
+       {"Start Tab Recording", false, false, false}},
+      {QStringLiteral("browser_record_stop"),
+       {"Stop Tab Recording", false, false, false}},
+      {QStringLiteral("browser_media"),
+       {"Control Media Playback", false, false, true}},
+      // Potentially destructive input, form, storage, tab, and install mutators
+      {QStringLiteral("browser_click"), {"Click Element", true, false, true}},
+      {QStringLiteral("browser_click_at"),
+       {"Click Coordinates", true, false, true}},
+      {QStringLiteral("browser_js_click"),
+       {"JS Click Element", true, false, true}},
+      {QStringLiteral("browser_drag"), {"Drag Pointer", true, false, true}},
+      {QStringLiteral("browser_type"), {"Type Text", true, false, true}},
+      {QStringLiteral("browser_press_key"), {"Press Key", true, false, true}},
+      {QStringLiteral("browser_select"), {"Select Option", true, true, true}},
+      {QStringLiteral("browser_set_value"),
+       {"Set Control Value", true, true, true}},
+      {QStringLiteral("browser_fill_form"),
+       {"Fill Form Fields", true, false, true}},
+      {QStringLiteral("browser_upload"),
+       {"Upload Local Files", true, false, true}},
+      {QStringLiteral("browser_clipboard"),
+       {"Agent Clipboard", true, false, true}},
+      {QStringLiteral("browser_download"), {"Download URL", true, false, true}},
+      {QStringLiteral("browser_storage"),
+       {"Manage Web Storage", true, false, true}},
+      {QStringLiteral("browser_cookies"),
+       {"Manage Cookies", true, false, true}},
+      {QStringLiteral("browser_close_tab"), {"Close Tab", true, false, false}},
+      {QStringLiteral("browser_release"),
+       {"Release Controlled Tabs", true, true, false}},
+      {QStringLiteral("browser_window"),
+       {"Manage Browser Window", true, false, false}},
+      {QStringLiteral("browser_extension_uninstall"),
+       {"Uninstall Native Host", true, true, false}},
+      {QStringLiteral("browser_update_apply"),
+       {"Apply Server Update", true, false, true}},
+  };
+  const QString key = tool_name.trimmed();
+  const bool read_only = mcpToolIsReadOnly(key);
+  const auto it = kMeta.constFind(key);
+  if (it != kMeta.constEnd()) {
+    return QJsonObject{
+        {QStringLiteral("title"), QString::fromLatin1(it->title)},
+        {QStringLiteral("readOnlyHint"), read_only},
+        {QStringLiteral("destructiveHint"),
+         read_only ? false : it->destructive},
+        {QStringLiteral("idempotentHint"), read_only ? true : it->idempotent},
+        {QStringLiteral("openWorldHint"), it->open_world}};
+  }
+  return QJsonObject{{QStringLiteral("title"), key},
+                     {QStringLiteral("readOnlyHint"), read_only},
+                     {QStringLiteral("destructiveHint"), !read_only},
+                     {QStringLiteral("idempotentHint"), read_only},
+                     {QStringLiteral("openWorldHint"), true}};
+}
+
+QJsonObject makeProgressNotification(const QJsonValue &progress_token,
+                                     double progress,
+                                     std::optional<double> total,
+                                     const QString &message) {
+  QJsonObject params{{QStringLiteral("progressToken"), progress_token},
+                     {QStringLiteral("progress"), progress}};
+  if (total.has_value() && std::isfinite(*total)) {
+    params.insert(QStringLiteral("total"), *total);
+  }
+  if (!message.isEmpty()) {
+    params.insert(QStringLiteral("message"), message);
+  }
+  return QJsonObject{
+      {QStringLiteral("jsonrpc"), QStringLiteral("2.0")},
+      {QStringLiteral("method"), QStringLiteral("notifications/progress")},
+      {QStringLiteral("params"), params}};
+}
+
 QString redactMcpSensitiveText(const QString &text) {
   if (text.isEmpty()) {
     return text;
@@ -546,7 +741,8 @@ QJsonObject toolCallResult(const ToolResult &result, const QString &notice) {
 
 std::optional<QJsonObject> handleRequest(const QJsonObject &request,
                                          BrowserControl *browser,
-                                         const McpServerPolicy &policy) {
+                                         const McpServerPolicy &policy,
+                                         const McpCallContext &call_ctx) {
   const QString method = request.value(QStringLiteral("method")).toString();
   const bool has_id = request.contains(QStringLiteral("id")) &&
                       !request.value(QStringLiteral("id")).isNull();
@@ -565,14 +761,16 @@ std::optional<QJsonObject> handleRequest(const QJsonObject &request,
   }
 
   // Notifications (no id) get no response, per JSON-RPC 2.0. This covers
-  // notifications/initialized and any future one-way message.
+  // notifications/initialized, notifications/cancelled, and any other one-way
+  // message.
   if (!has_id) {
     return std::nullopt;
   }
 
   if (method == QLatin1String("initialize")) {
     captureClientName(request, browser);
-    return resultResponse(id, initializeResult());
+    return resultResponse(id,
+                          initializeResult(negotiateProtocolVersion(request)));
   }
   if (method == QLatin1String("tools/list")) {
     return resultResponse(id, QJsonObject{{QStringLiteral("tools"),
@@ -581,7 +779,7 @@ std::optional<QJsonObject> handleRequest(const QJsonObject &request,
   if (method == QLatin1String("tools/call")) {
     return handleToolsCall(id,
                            request.value(QStringLiteral("params")).toObject(),
-                           browser, policy);
+                           browser, policy, call_ctx);
   }
   if (method == QLatin1String("ping")) {
     return resultResponse(id, QJsonObject{});

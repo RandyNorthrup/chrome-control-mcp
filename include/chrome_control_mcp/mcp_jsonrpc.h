@@ -9,12 +9,19 @@
 #include <QJsonParseError>
 #include <QString>
 
+#include <array>
+#include <string_view>
+
 /// @file mcp_jsonrpc.h
 /// @brief Model Context Protocol JSON-RPC 2.0 framing and validation.
 namespace chrome_control_mcp::mcp {
 
-/// MCP protocol revision this server speaks.
-inline constexpr char kProtocolVersion[] = "2024-11-05";
+/// Latest MCP protocol revision this server speaks.
+inline constexpr char kProtocolVersion[] = "2025-06-18";
+
+/// All MCP protocol revisions this server negotiates (newest first).
+inline constexpr std::array<std::string_view, 3> kSupportedProtocolVersions{
+    "2025-06-18", "2025-03-26", "2024-11-05"};
 
 /// Hard ceiling on a single newline-delimited JSON-RPC message. The stdio
 /// transports already bound their own reads, but this fails closed for every

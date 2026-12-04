@@ -14,6 +14,7 @@
 #include <QtEndian>
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <chrono>
 #include <csignal>
@@ -68,6 +69,7 @@ void setNoSigpipe(int fd) {
 struct IoDeadline {
   std::chrono::steady_clock::time_point deadline;
   int cancel_fd{-1};
+  int abort_fd{-1};
   // Zero leaves this a hard deadline, which is what the handshake and every
   // write want. Set, it makes the budget a SILENCE budget: bytes arriving push
   // the deadline out again, never past absolute_end.
@@ -128,11 +130,35 @@ void setCloseOnExec(int fd) {
 }
 #endif
 
+#ifndef __linux__
+void setNonBlocking(int fd) {
+  // NOLINTBEGIN(cppcoreguidelines-pro-type-vararg) -- POSIX fcntl is variadic.
+  const int flags = fcntl(fd, F_GETFL);
+  if (flags >= 0) {
+    (void)fcntl(fd, F_SETFL,
+                static_cast<int>(static_cast<unsigned int>(flags) |
+                                 static_cast<unsigned int>(O_NONBLOCK)));
+  }
+  // NOLINTEND(cppcoreguidelines-pro-type-vararg)
+}
+#endif
+
 ReadEnd awaitIo(int fd, short events, const IoDeadline &deadline) {
   while (true) {
-    pollfd descriptors[2]{{fd, events, 0}, {deadline.cancel_fd, POLLIN, 0}};
-    const nfds_t count = deadline.cancel_fd >= 0 ? 2 : 1;
-    const int result = poll(descriptors, count, deadline.remainingMs());
+    std::array<pollfd, 3> descriptors{pollfd{fd, events, 0}, pollfd{-1, 0, 0},
+                                      pollfd{-1, 0, 0}};
+    nfds_t count = 1;
+    nfds_t cancel_index = 0;
+    nfds_t abort_index = 0;
+    if (deadline.cancel_fd >= 0) {
+      cancel_index = count;
+      descriptors.at(count++) = pollfd{deadline.cancel_fd, POLLIN, 0};
+    }
+    if (deadline.abort_fd >= 0) {
+      abort_index = count;
+      descriptors.at(count++) = pollfd{deadline.abort_fd, POLLIN, 0};
+    }
+    const int result = poll(descriptors.data(), count, deadline.remainingMs());
     if (result < 0 && errno == EINTR) {
       continue;
     }
@@ -142,13 +168,18 @@ ReadEnd awaitIo(int fd, short events, const IoDeadline &deadline) {
     if (result < 0) {
       return ReadEnd::Closed;
     }
-    if (count == 2 && pollReported(descriptors[1].revents, POLLIN)) {
+    if (cancel_index > 0 &&
+        pollReported(descriptors.at(cancel_index).revents, POLLIN)) {
       return ReadEnd::Cancelled;
     }
-    if (pollReported(descriptors[0].revents, events)) {
+    if (abort_index > 0 &&
+        pollReported(descriptors.at(abort_index).revents, POLLIN)) {
+      return ReadEnd::Aborted;
+    }
+    if (pollReported(descriptors.at(0).revents, events)) {
       return ReadEnd::Complete;
     }
-    if (pollReportedEnd(descriptors[0].revents)) {
+    if (pollReportedEnd(descriptors.at(0).revents)) {
       return ReadEnd::Closed;
     }
   }
@@ -677,6 +708,64 @@ void BrowserBridgePipeServer::run() {
   }
 }
 
+void BrowserBridgePipeServer::initConnectionIo(Connection &connection) {
+#ifdef __linux__
+  const int res = pipe2(connection.cancel_pipe, O_CLOEXEC | O_NONBLOCK);
+#else
+  const int res = pipe(connection.cancel_pipe);
+#endif
+  if (res != 0) {
+    connection.cancel_pipe[0] = -1;
+    connection.cancel_pipe[1] = -1;
+    return;
+  }
+#ifndef __linux__
+  setCloseOnExec(connection.cancel_pipe[0]);
+  setCloseOnExec(connection.cancel_pipe[1]);
+  setNonBlocking(connection.cancel_pipe[0]);
+  setNonBlocking(connection.cancel_pipe[1]);
+#endif
+}
+
+void BrowserBridgePipeServer::signalConnectionCancel(Connection &connection) {
+  if (connection.cancel_pipe[1] < 0) {
+    return;
+  }
+  const char wake = 'c';
+  ssize_t res = ::write(connection.cancel_pipe[1], &wake, 1);
+  while (res < 0 && errno == EINTR) {
+    res = ::write(connection.cancel_pipe[1], &wake, 1);
+  }
+  (void)res;
+}
+
+void BrowserBridgePipeServer::resetConnectionCancel(Connection &connection) {
+  if (connection.cancel_pipe[0] < 0) {
+    return;
+  }
+  std::array<char, 64> sink{};
+  while (true) {
+    const ssize_t n =
+        ::read(connection.cancel_pipe[0], sink.data(), sink.size());
+    if (n > 0) {
+      continue;
+    }
+    if (n < 0 && errno == EINTR) {
+      continue;
+    }
+    break;
+  }
+}
+
+void BrowserBridgePipeServer::closeConnectionCancel(Connection &connection) {
+  for (int &fd : connection.cancel_pipe) {
+    if (fd >= 0) {
+      close(fd);
+      fd = -1;
+    }
+  }
+}
+
 void BrowserBridgePipeServer::closeConnectionHandle(Connection &connection) {
   close(connection.handle);
   connection.handle = -1;
@@ -697,8 +786,10 @@ BrowserBridgePipeServer::idlePeerState(NativeIpcHandle handle) {
 bool BrowserBridgePipeServer::readPipeFrame(const Connection &connection,
                                             ReadBudget *budget,
                                             QJsonObject *out, ReadEnd *end,
-                                            quint32 max_bytes) const {
+                                            quint32 max_bytes,
+                                            bool honor_cancel) const {
   IoDeadline deadline = deadlineAfter(budget->timeout_ms, shutdown_pipe_[0]);
+  deadline.abort_fd = honor_cancel ? connection.cancel_pipe[0] : -1;
   deadline.refresh_ms = budget->refresh_ms;
   deadline.absolute_end = budget->absolute_end;
   const bool ok = readFrame(connection.handle, &deadline, out, end, max_bytes);
