@@ -3059,27 +3059,19 @@ async function dispatchCommand(session, cmd, args) {
     return await entry.fn(...params);
   };
   try {
-    if (entry.frames && tabId !== null) {
-      // Attached first: the cast is a debugger command, and the handler's own attach would
-      // come after it. Keep a short warm compositor lease across back-to-back actions so rapid
-      // click/type/scroll/screenshot loops skip repeated start/stopScreencast cycles.
-      await ensureAttached(session, tabId);
-      if (CHANGE_COMMANDS.has(cmd)) {
-        // Overlap changeBaseline (tabInfo + readPageChanges) with a cold Page.startScreencast.
-        const baselinePromise = changeBaseline(session, tabId);
-        baselinePromise.catch(() => {});
-        return await withFrames(
-          tabId,
-          () => withChanges(session, tabId, args, runTarget, baselinePromise),
-          { warm: true },
-        );
-      }
-      return await withFrames(tabId, runTarget, { warm: true });
-    }
+    const run =
+      entry.frames && tabId !== null
+        ? async () => {
+            // Attached first: the cast is a debugger command, and the handler's own attach would
+            // come after it.
+            await ensureAttached(session, tabId);
+            return withFrames(tabId, runTarget, { warm: true });
+          }
+        : runTarget;
     if (tabId !== null && CHANGE_COMMANDS.has(cmd)) {
-      return await withChanges(session, tabId, args, runTarget);
+      return await withChanges(session, tabId, args, run);
     }
-    return await runTarget();
+    return await run();
   } catch (error) {
     throw await explainUnreachablePage(tab, error);
   } finally {
@@ -7880,6 +7872,7 @@ async function resolveActionPoint(tabId, backendNodeId) {
 }
 
 async function settleScroll(tabId) {
+  const compositing = framesForced.has(tabId) || tabIsRecorded(tabId);
   let previous = null;
   for (let poll = 0; poll < SCROLL_SETTLE_POLLS; poll += 1) {
     const read = await sendCdp(tabId, "Runtime.evaluate", {
@@ -7895,18 +7888,28 @@ async function settleScroll(tabId) {
       return;
     }
     if (previous && now.every((value, index) => value === previous[index])) {
-      // Flush one animation frame (capped at 50 ms) so Blink dispatches pending window/visualViewport
-      // scroll events before the action returns and callers inspect scroll-driven DOM state.
-      await sendCdp(tabId, "Runtime.evaluate", {
-        expression:
-          "new Promise(function(resolve){var done=false;var fin=function(){if(!done){done=true;resolve(true);}};setTimeout(fin,50);requestAnimationFrame(function(){setTimeout(fin,0);});})",
-        awaitPromise: true,
-        returnByValue: true,
-      }).catch(() => {});
       return;
     }
     previous = now;
-    await pageDelay(tabId, SCROLL_SETTLE_STEP_MS).catch(() => {});
+    if (compositing) {
+      // Wait for one animation frame between reads while withFrames is keeping the tab
+      // compositing: Blink dispatches pending window/visualViewport scroll events before
+      // requestAnimationFrame callbacks, so agreeing across a frame proves both that scroll
+      // motion stopped and that scroll-driven DOM updates ran -- without background-tab
+      // setTimeout throttling or a separate post-settle flush.
+      await raceDeadline(
+        sendCdp(tabId, "Runtime.evaluate", {
+          expression:
+            "new Promise(function(resolve){requestAnimationFrame(function(){resolve(true);});})",
+          awaitPromise: true,
+          returnByValue: true,
+          timeout: 450,
+        }).catch(() => null),
+        350,
+      );
+    } else {
+      await pageDelay(tabId, SCROLL_SETTLE_STEP_MS).catch(() => {});
+    }
   }
 }
 
@@ -8354,10 +8357,8 @@ async function clickAt(tabId, x, y, opts) {
   const mask = MOUSE_BUTTONS[button] || 1;
   const clickCount = clickCountOf(opts.clickCount);
   const modifiers = opts.modifiers || 0;
-  const sent = [
-    moveAgentCursor(tabId, x, y),
-    dispatchMouse(tabId, "mouseMoved", x, y, { modifiers }),
-  ];
+  await moveAgentCursor(tabId, x, y);
+  const sent = [dispatchMouse(tabId, "mouseMoved", x, y, { modifiers })];
   for (let c = 1; c <= clickCount; c++) {
     sent.push(
       dispatchMouse(tabId, "mousePressed", x, y, {
@@ -10944,6 +10945,25 @@ async function handlePressKey(session, tabId, args) {
   return { ok: true, keys: String(args.keys), focus };
 }
 
+// Wait `ms` in the page after a wheel event and return `{ settled: false, offsets }` in one
+// CDP round-trip so an edge or timed-out scroll does not need a second scrollOffsets read.
+function scrollTimeoutOffsets(tabId, x, y, ms) {
+  const wait = Math.max(0, Math.round(Number(ms) || 0));
+  return sendCdp(tabId, "Runtime.evaluate", {
+    expression:
+      `new Promise(function(done){` +
+      SCROLLER_PATH_SOURCE +
+      `var read=${scrollOffsetsFn.toString()};` +
+      `setTimeout(function(){done({settled:false,offsets:read(${Number(x)}, ${Number(y)})});},${wait});})`,
+    awaitPromise: true,
+    returnByValue: true,
+    timeout: wait + PAGE_DELAY_GRACE_MS,
+  }).then(
+    (res) => (res && res.result ? res.result.value : null),
+    () => null,
+  );
+}
+
 // A promise for the offsets the page comes to rest at, away from `before`; null if it never does
 // (or `{ settled, offsets }` when `timeoutMs` is passed, avoiding extra pageDelay/scrollOffsets).
 function armScrollEnd(tabId, x, y, before, timeoutMs) {
@@ -11156,20 +11176,23 @@ async function handleScroll(session, tabId, args) {
   const room = scrollRoom(context, deltaY, deltaX);
   const waitTimeoutMs =
     room > 0 ? SCROLL_END_TIMEOUT_MS : SCROLL_EDGE_TIMEOUT_MS;
-  // Ordered on the CDP channel: move cursor, arm in-page scrollend + timeout listener, then
-  // dispatch the wheel event. Overlapping them saves 2 serial round-trips.
-  const cursorMove = moveAgentCursor(tabId, point.x, point.y);
-  cursorMove.catch(() => {});
-  const ended = armScrollEnd(tabId, point.x, point.y, before, waitTimeoutMs);
+  // Move the on-page cursor first so the overlay queues a compositor frame before the wheel
+  // hits the browser InputRouter (matching handleHover / clickAt).
+  await moveAgentCursor(tabId, point.x, point.y);
+  // Armed before the wheel with the full leak-cleanup timeout (SCROLL_END_PAGE_TIMEOUT_MS) so
+  // the listener is in place when the scroll starts and never expires prematurely while a large
+  // wheel (e.g. macOS elastic overscroll) is still being acknowledged.
+  const ended = armScrollEnd(tabId, point.x, point.y, before);
   ended.catch(() => {});
   await dispatchMouse(tabId, "mouseWheel", point.x, point.y, {
     deltaX,
     deltaY,
   });
-  await cursorMove;
   const started = Date.now();
-  const raced = await raceDeadline(ended, waitTimeoutMs + PAGE_DELAY_GRACE_MS);
-  const outcome = raced.timedOut ? null : raced.value;
+  const outcome = await Promise.race([
+    ended,
+    scrollTimeoutOffsets(tabId, point.x, point.y, waitTimeoutMs),
+  ]);
   let after;
   let settled;
   if (
