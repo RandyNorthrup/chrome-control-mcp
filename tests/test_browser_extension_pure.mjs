@@ -97,6 +97,8 @@ const EXPORTED = [
   "handleConsole",
   "handleNetwork",
   "extractSnapshotMediaAndFileInputs",
+  "flattenFrameTree",
+  "filterSnapshotToFrame",
   "SNAPSHOT_CACHE_TTL_MS",
   "handleDrag",
   "scrollContextFn",
@@ -5133,4 +5135,320 @@ test("Batch 4: handleWaitFor (any, response_url, url_regex, visible), handleNetw
     /not a download tracked by this session/i,
   );
   assert.equal(dlCalls.length, 0);
+});
+
+test("Batch 5 v1.18: flattenFrameTree, filterSnapshotToFrame, and iframe ref extraction", () => {
+  const snapshot = {
+    strings: [
+      "",
+      "MAIN-FRAME",
+      "SUB-FRAME",
+      "IFRAME",
+      "title",
+      "Checkout Widget",
+      "src",
+      "https://pay.test/form",
+    ],
+    documents: [
+      {
+        frameId: 1,
+        nodes: {
+          nodeName: [3],
+          backendNodeId: [401],
+          attributes: [[4, 5, 6, 7]],
+        },
+      },
+      {
+        frameId: 2,
+        nodes: {
+          nodeName: [],
+          backendNodeId: [],
+          attributes: [],
+        },
+      },
+    ],
+  };
+  const extracted = w.extractSnapshotMediaAndFileInputs(snapshot, []);
+  assert.equal(extracted.iframeNodes.length, 1);
+  assert.equal(extracted.iframeNodes[0].role, "iframe");
+  assert.equal(extracted.iframeNodes[0].name, "Checkout Widget");
+  assert.equal(extracted.iframeNodes[0].backendNodeId, 401);
+
+  const filtered = w.filterSnapshotToFrame(snapshot, "SUB-FRAME");
+  assert.equal(filtered.documents.length, 1);
+  assert.equal(filtered.documents[0].frameId, 2);
+
+  const rootTree = {
+    frame: {
+      id: "MAIN-FRAME",
+      url: "https://app.test/",
+      securityOrigin: "https://app.test",
+    },
+    childFrames: [
+      {
+        frame: {
+          id: "SAME-FRAME",
+          parentId: "MAIN-FRAME",
+          url: "https://app.test/embed",
+          securityOrigin: "https://app.test",
+          name: "sidebar",
+        },
+        childFrames: [],
+      },
+      {
+        frame: {
+          id: "OOPIF-1",
+          parentId: "MAIN-FRAME",
+          url: "https://pay.test/form",
+          securityOrigin: "https://pay.test",
+          name: "payment",
+        },
+        childFrames: [],
+      },
+    ],
+  };
+  const childSessions = new Map([
+    [
+      "OOPIF-1",
+      {
+        sessionId: "sess-oopif-1",
+        frameId: "OOPIF-1",
+        url: "https://pay.test/form",
+        origin: "https://pay.test",
+      },
+    ],
+  ]);
+  const listed = w.flattenFrameTree(rootTree, childSessions, null, 100);
+  assert.equal(listed.count, 3);
+  assert.equal(listed.frames[0].cross_origin, false);
+  assert.equal(listed.frames[0].oopif, false);
+  assert.equal(listed.frames[1].frame_id, "SAME-FRAME");
+  assert.equal(listed.frames[1].cross_origin, false);
+  assert.equal(listed.frames[1].oopif, false);
+  assert.equal(listed.frames[2].frame_id, "OOPIF-1");
+  assert.equal(listed.frames[2].cross_origin, true);
+  assert.equal(listed.frames[2].oopif, true);
+  assert.equal(listed.frames[2].name, "payment");
+});
+
+test("Batch 5 v1.18: OOPIF Target.attachedToTarget, listFrames, snapshot, read, and child-session routing", async () => {
+  const cdpCalls = [];
+  let debuggerEventListener = null;
+  const worker = loadWorkerFrom(
+    [
+      "makeSession",
+      "makeTabState",
+      "globalThis",
+      "handleListFrames",
+      "captureSnapshot",
+      "handleRead",
+      "dispatchCommand",
+    ],
+    {
+      "tabs.get": async (id) => ({
+        id,
+        windowId: 1,
+        url: "https://app.test/",
+        title: "App",
+      }),
+      "debugger.onEvent.addListener": (fn) => {
+        debuggerEventListener = fn;
+      },
+      "debugger.sendCommand": async (target, method, params) => {
+        cdpCalls.push({
+          tabId: target.tabId,
+          sessionId: target.sessionId || null,
+          method,
+          params,
+        });
+        if (method === "Page.getFrameTree") {
+          if (target.sessionId === "sess-pay") {
+            return {
+              frameTree: {
+                frame: {
+                  id: "OOPIF-PAY",
+                  url: "https://pay.test/card",
+                  securityOrigin: "https://pay.test",
+                  name: "card-frame",
+                },
+                childFrames: [],
+              },
+            };
+          }
+          return {
+            frameTree: {
+              frame: {
+                id: "MAIN-1",
+                url: "https://app.test/",
+                securityOrigin: "https://app.test",
+              },
+              childFrames: [
+                {
+                  frame: {
+                    id: "OOPIF-PAY",
+                    parentId: "MAIN-1",
+                    url: "https://pay.test/card",
+                    securityOrigin: "https://pay.test",
+                    name: "card-frame",
+                  },
+                  childFrames: [],
+                },
+              ],
+            },
+          };
+        }
+        if (method === "DOMSnapshot.captureSnapshot") {
+          return {
+            strings: ["", "BUTTON"],
+            documents: [
+              {
+                documentURL: 0,
+                nodes: {
+                  nodeName: [1],
+                  backendNodeId: [501],
+                  attributes: [[]],
+                  parentIndex: [-1],
+                },
+                layout: {
+                  nodeIndex: [0],
+                  bounds: [[10, 10, 120, 36]],
+                  styles: [[]],
+                },
+              },
+            ],
+          };
+        }
+        if (method === "Accessibility.getFullAXTree") {
+          return {
+            nodes: [
+              {
+                nodeId: "1",
+                role: { value: "button" },
+                name: { value: "Confirm Payment" },
+                backendDOMNodeId: 501,
+                properties: [],
+              },
+            ],
+          };
+        }
+        if (method === "Runtime.evaluate") {
+          if (params.expression.includes("visualViewport")) {
+            return {
+              result: {
+                value: {
+                  dpr: 1,
+                  sx: 0,
+                  sy: 0,
+                  href: "https://pay.test/card",
+                  iw: 400,
+                  ih: 200,
+                  vs: 1,
+                  vl: 0,
+                  vt: 0,
+                },
+              },
+            };
+          }
+          return {
+            result: { value: { content: "Card number input", total: 17 } },
+          };
+        }
+        if (method === "DOM.resolveNode") {
+          return { object: { objectId: "obj-501" } };
+        }
+        if (method === "Runtime.callFunctionOn") {
+          return { result: { value: { ok: true, value: "4111" } } };
+        }
+        return {};
+      },
+    },
+  );
+  const session = worker.makeSession();
+  const tab = worker.makeTabState(20, "opened");
+  tab.attached = true;
+  tab.lastPresenceGen = session.commandGeneration;
+  session.tabs.set(20, tab);
+  session.currentTabId = 20;
+  worker.globalThis.sessions.add(session);
+
+  // Simulate Chrome attaching a cross-origin OOPIF target.
+  assert.equal(typeof debuggerEventListener, "function");
+  debuggerEventListener({ tabId: 20 }, "Target.attachedToTarget", {
+    sessionId: "sess-pay",
+    targetInfo: {
+      targetId: "OOPIF-PAY",
+      type: "iframe",
+      url: "https://pay.test/card",
+    },
+  });
+  assert.equal(tab.childSessions.has("OOPIF-PAY"), true);
+
+  // 1. browser_frames reports both main and attached OOPIF frames.
+  const framesRes = crossRealm(await worker.handleListFrames(session, 20));
+  assert.equal(framesRes.count, 2);
+  assert.equal(framesRes.frames[1].frame_id, "OOPIF-PAY");
+  assert.equal(framesRes.frames[1].oopif, true);
+  assert.equal(framesRes.frames[1].cross_origin, true);
+
+  // 2. Snapshot targeting OOPIF-PAY routes CDP calls with sessionId:"sess-pay".
+  const snapRes = crossRealm(
+    await worker.captureSnapshot(session, 20, { frame_id: "OOPIF-PAY" }),
+  );
+  assert.equal(snapRes.frameId, "OOPIF-PAY");
+  assert.equal(snapRes.url, "https://pay.test/card");
+  assert.equal(snapRes.nodes.length, 1);
+  assert.equal(snapRes.nodes[0].name, "Confirm Payment");
+  assert.ok(
+    cdpCalls.some(
+      (c) =>
+        c.sessionId === "sess-pay" &&
+        c.method === "Accessibility.getFullAXTree",
+    ),
+  );
+
+  // 3. browser_read(frame_id:"OOPIF-PAY") evaluates inside the OOPIF session.
+  const readRes = crossRealm(
+    await worker.handleRead(session, 20, { frame_id: "OOPIF-PAY" }),
+  );
+  assert.equal(readRes.frame_id, "OOPIF-PAY");
+  assert.equal(readRes.content, "Card number input");
+
+  // 4. dispatchCommand for getValue with frame_id routes through child session.
+  const valRes = crossRealm(
+    await worker.dispatchCommand(session, "getValue", {
+      tab_id: 20,
+      frame_id: "OOPIF-PAY",
+      backendNodeId: 501,
+    }),
+  );
+  assert.equal(valRes.ok, true);
+  assert.ok(
+    cdpCalls.some(
+      (c) => c.sessionId === "sess-pay" && c.method === "DOM.resolveNode",
+    ),
+  );
+
+  // 5. OOPIF navigation bumps only child.domEpoch and fails closed on stale ref.
+  debuggerEventListener(
+    { tabId: 20, sessionId: "sess-pay" },
+    "Page.frameNavigated",
+    { frame: { id: "OOPIF-PAY", url: "https://pay.test/done" } },
+  );
+  assert.equal(tab.domEpoch, 0, "main frame epoch unchanged");
+  await assert.rejects(
+    () =>
+      worker.dispatchCommand(session, "getValue", {
+        tab_id: 20,
+        frame_id: "OOPIF-PAY",
+        backendNodeId: 501,
+      }),
+    /iframe changed|no snapshot of frame/i,
+  );
+
+  // 6. Detaching the OOPIF cleans up childSessions and rejects unknown frame_id.
+  debuggerEventListener({ tabId: 20 }, "Target.detachedFromTarget", {
+    sessionId: "sess-pay",
+    targetId: "OOPIF-PAY",
+  });
+  assert.equal(tab.childSessions.has("OOPIF-PAY"), false);
 });

@@ -293,8 +293,12 @@ QString formatSnapshot(const SnapshotView &view, qint64 tab_id) {
   const QString body = view.outline.isEmpty()
                            ? QStringLiteral("(no interactable elements found)")
                            : view.outline;
-  return QStringLiteral("url: %1\ntitle: %2\ntab_id: %3\nelements: %4\n%5")
-      .arg(view.url, view.title, QString::number(tab_id),
+  const QString frame_line =
+      view.frame_id.isEmpty()
+          ? QString()
+          : QStringLiteral("frame_id: %1\n").arg(view.frame_id);
+  return QStringLiteral("url: %1\ntitle: %2\ntab_id: %3\n%4elements: %5\n%6")
+      .arg(view.url, view.title, QString::number(tab_id), frame_line,
            QString::number(view.element_count), body);
 }
 
@@ -302,8 +306,12 @@ QString formatSnapshot(const SnapshotView &view, qint64 tab_id) {
 // the page-controlled url and title are substituted in a single pass.
 QString formatFind(const SnapshotView &view, qint64 tab_id,
                    const QString &found) {
-  return QStringLiteral("url: %1\ntitle: %2\ntab_id: %3\n%4")
-      .arg(view.url, view.title, QString::number(tab_id), found);
+  const QString frame_line =
+      view.frame_id.isEmpty()
+          ? QString()
+          : QStringLiteral("frame_id: %1\n").arg(view.frame_id);
+  return QStringLiteral("url: %1\ntitle: %2\ntab_id: %3\n%4%5")
+      .arg(view.url, view.title, QString::number(tab_id), frame_line, found);
 }
 
 // A snapshot shown under options: the same head, and how many of the page's
@@ -315,10 +323,14 @@ QString formatOutline(const SnapshotView &view, qint64 tab_id,
           ? QStringLiteral("(nothing on the page matches these options)\n") +
                 outline.text
           : outline.text;
+  const QString frame_line =
+      view.frame_id.isEmpty()
+          ? QString()
+          : QStringLiteral("frame_id: %1\n").arg(view.frame_id);
   return QStringLiteral(
-             "url: %1\ntitle: %2\ntab_id: %3\nelements: %4\nshown: %5 of %6 "
-             "lines\n%7")
-      .arg(view.url, view.title, QString::number(tab_id),
+             "url: %1\ntitle: %2\ntab_id: %3\n%4elements: %5\nshown: %6 of %7 "
+             "lines\n%8")
+      .arg(view.url, view.title, QString::number(tab_id), frame_line,
            QString::number(view.element_count), QString::number(outline.shown),
            QString::number(outline.total), body);
 }
@@ -414,6 +426,9 @@ const QJsonObject &BrowserBridgeSession::refIndex() const {
                       {QStringLiteral("name"), entry.name}};
       if (entry.has_tab_id) {
         obj.insert(QStringLiteral("tabId"), entry.tab_id);
+      }
+      if (!entry.frame_id.isEmpty()) {
+        obj.insert(QStringLiteral("frameId"), entry.frame_id);
       }
       materialized.insert(it.key(), obj);
     }
@@ -854,7 +869,10 @@ SnapshotView BrowserBridgeSession::installSnapshot(const QJsonObject &capture,
   // backendNodeId from the old document does not name the same node in the
   // new one.
   const bool stale = tabStale(tab);
+  const QString target_frame =
+      capture.value(QStringLiteral("frameId")).toString().trimmed();
   const QVector<QString> previous_refs = tab_refs_.take(tab);
+  QVector<QString> kept_other_frame_refs;
   QHash<qint64, QString> carried;
   if (!stale) {
     carried.reserve(previous_refs.size());
@@ -863,6 +881,12 @@ SnapshotView BrowserBridgeSession::installSnapshot(const QJsonObject &capture,
   for (const QString &ref : previous_refs) {
     const auto it = ref_map_.find(ref);
     if (it != ref_map_.end()) {
+      if (!stale && it->frame_id != target_frame) {
+        // Keep refs from other frames on this tab alive so peeking into an
+        // OOPIF does not wipe main-frame refs (or sibling frame refs).
+        kept_other_frame_refs.append(ref);
+        continue;
+      }
       if (!stale) {
         carried.insert(it->backend_node_id, ref);
         known->insert(ref);
@@ -881,12 +905,13 @@ SnapshotView BrowserBridgeSession::installSnapshot(const QJsonObject &capture,
                      SnapshotRenderOptions{.build_outline = build_outline,
                                            .build_json_ref_index = false});
   // Install this tab's new refs in O(N) into the hash map and per-tab ref
-  // list; other tabs' refs remain untouched.
-  QVector<QString> new_tab_refs;
-  new_tab_refs.reserve(view.ref_entries.size());
+  // list; other tabs' refs and other frames' refs on this tab remain untouched.
+  QVector<QString> new_tab_refs = std::move(kept_other_frame_refs);
+  new_tab_refs.reserve(new_tab_refs.size() + view.ref_entries.size());
   for (const auto &[ref, raw_entry] : view.ref_entries) {
     RefEntry entry = raw_entry;
     entry.tab_id = tab;
+    entry.frame_id = target_frame;
     entry.has_tab_id = true;
     entry.tab_id_valid = true;
     ref_map_[ref] = std::move(entry);
@@ -981,14 +1006,20 @@ qint64 BrowserBridgeSession::fillSnapshotResult(quint64 sent_epoch,
   // the options it was shown with -- the same page shown another way is not
   // "unchanged". The url and title are left out: a clock in the title must
   // not make a page look changed.
+  const QString frame_key =
+      view.frame_id.isEmpty()
+          ? QString()
+          : QStringLiteral("frame_id=%1\n").arg(view.frame_id);
   const QString shown =
-      options.any() ? QStringLiteral("ref=%1 depth=%2 filter=%3 max_chars=%4\n")
-                              .arg(options.ref)
-                              .arg(options.depth)
-                              .arg(options.filter)
-                              .arg(options.max_chars) +
-                          outline.text
-                    : view.outline;
+      frame_key +
+      (options.any()
+           ? QStringLiteral("ref=%1 depth=%2 filter=%3 max_chars=%4\n")
+                     .arg(options.ref)
+                     .arg(options.depth)
+                     .arg(options.filter)
+                     .arg(options.max_chars) +
+                 outline.text
+           : view.outline);
   const QSet<QString> previously_shown =
       had_baseline ? trackTab(tab).last_shown_refs : QSet<QString>{};
   const int repeats = recordSnapshot(tab, shown, view.element_count);

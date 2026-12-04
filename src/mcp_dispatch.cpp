@@ -520,6 +520,7 @@ bool mcpToolIsReadOnly(const QString &tool_name) {
       QStringLiteral("browser_console"),
       QStringLiteral("browser_extension_status"),
       QStringLiteral("browser_find"),
+      QStringLiteral("browser_frames"),
       QStringLiteral("browser_get_attribute"),
       QStringLiteral("browser_get_value"),
       QStringLiteral("browser_network"),
@@ -555,6 +556,7 @@ QJsonObject mcpToolAnnotations(const QString &tool_name) {
        {"Check for Updates", false, true, true}},
       {QStringLiteral("browser_tabs"), {"List Tabs", false, true, false}},
       {QStringLiteral("browser_windows"), {"List Windows", false, true, false}},
+      {QStringLiteral("browser_frames"), {"List Frames", false, true, false}},
       // Read-only web page inspectors
       {QStringLiteral("browser_snapshot"),
        {"Page Snapshot", false, true, true}},

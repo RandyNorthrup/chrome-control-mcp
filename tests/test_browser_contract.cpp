@@ -156,6 +156,7 @@ private slots:
   void buildCommand_batch5CompoundOptionsAndEnums();
   void buildCommand_batch1v118DiagnosticFiltersAndCatalogDiet();
   void buildCommand_batch4v118AutomationCompleteness();
+  void buildCommand_batch5v118OopifFramesAndFrameId();
 };
 
 void BrowserContractTests::
@@ -525,7 +526,7 @@ void BrowserContractTests::catalog_advertisesDomFirstToolsWithStrictSchemas() {
   // advanced-input/observability/release/clipboard/find), 48 tools in all.
   // `>= 15` could not catch a tool silently dropped from or duplicated into the
   // catalog.
-  QCOMPARE(tools.size(), 49);
+  QCOMPARE(tools.size(), 50);
 
   QStringList names;
   for (const QJsonValue &value : tools) {
@@ -1912,6 +1913,7 @@ void BrowserContractTests::catalog_tabIdOnExactlyTheTabScopedTools() {
       QStringLiteral("browser_clipboard"),
       QStringLiteral("browser_find"),
       QStringLiteral("browser_fill_form"),
+      QStringLiteral("browser_frames"),
   };
   QSet<QString> advertised;
   const QHash<QString, QJsonObject> properties = catalogProperties();
@@ -2941,6 +2943,111 @@ void BrowserContractTests::buildCommand_batch4v118AutomationCompleteness() {
                            {QStringLiteral("include_image"), true}},
                {})
                .ok);
+}
+
+void BrowserContractTests::buildCommand_batch5v118OopifFramesAndFrameId() {
+  // 1. browser_frames builds listFrames with optional tab_id.
+  const ExtensionCommand frames_cmd =
+      buildExtensionCommand(QStringLiteral("browser_frames"),
+                            QJsonObject{{QStringLiteral("tab_id"), 12}}, {});
+  QVERIFY2(frames_cmd.ok, qPrintable(frames_cmd.error));
+  QCOMPARE(frames_cmd.command.value(QStringLiteral("cmd")).toString(),
+           QStringLiteral("listFrames"));
+  QCOMPARE(frames_cmd.command.value(QStringLiteral("tab_id")).toInt(), 12);
+
+  // 2. <iframe> container nodes receive refs even when not interactable.
+  const SnapshotView main_view = renderSnapshot(QJsonObject{
+      {QStringLiteral("url"), QStringLiteral("https://parent.test/")},
+      {QStringLiteral("title"), QStringLiteral("Parent")},
+      {QStringLiteral("nodes"),
+       QJsonArray{node(701, QStringLiteral("iframe"),
+                       QStringLiteral("Payment Frame"), false)}}});
+  QCOMPARE(main_view.element_count, 1);
+  QVERIFY(main_view.outline.contains(
+      QStringLiteral("- iframe \"Payment Frame\" [ref=e1]")));
+
+  // 3. OOPIF snapshot stamps frameId on view + ref entries; ref-based commands
+  // inherit frame_id automatically and reject frame_id mismatches.
+  const SnapshotView frame_view = renderSnapshot(QJsonObject{
+      {QStringLiteral("url"), QStringLiteral("https://pay.test/checkout")},
+      {QStringLiteral("title"), QStringLiteral("Checkout")},
+      {QStringLiteral("frameId"), QStringLiteral("FRAME-OOPIF-1")},
+      {QStringLiteral("nodes"),
+       QJsonArray{
+           node(801, QStringLiteral("button"), QStringLiteral("Pay now"), true),
+           node(802, QStringLiteral("textbox"), QStringLiteral("Card"),
+                true)}}});
+  QCOMPARE(frame_view.frame_id, QStringLiteral("FRAME-OOPIF-1"));
+  QCOMPARE(frame_view.ref_index.value(QStringLiteral("e1"))
+               .toObject()
+               .value(QStringLiteral("frameId"))
+               .toString(),
+           QStringLiteral("FRAME-OOPIF-1"));
+
+  QJsonObject combined_refs = frame_view.ref_index;
+  combined_refs.insert(
+      QStringLiteral("e9"),
+      QJsonObject{{QStringLiteral("backendNodeId"), 909},
+                  {QStringLiteral("role"), QStringLiteral("button")},
+                  {QStringLiteral("name"), QStringLiteral("Main btn")}});
+  const ExtensionCommand click_oopif = buildExtensionCommand(
+      QStringLiteral("browser_click"),
+      QJsonObject{{QStringLiteral("ref"), QStringLiteral("e1")}},
+      combined_refs);
+  QVERIFY2(click_oopif.ok, qPrintable(click_oopif.error));
+  QCOMPARE(click_oopif.command.value(QStringLiteral("frame_id")).toString(),
+           QStringLiteral("FRAME-OOPIF-1"));
+  QCOMPARE(click_oopif.command.value(QStringLiteral("backendNodeId")).toInt(),
+           801);
+
+  // Explicit frame_id mismatch is refused, and empty/control frame_id is
+  // refused.
+  QVERIFY(!buildExtensionCommand(
+               QStringLiteral("browser_read"),
+               QJsonObject{
+                   {QStringLiteral("ref"), QStringLiteral("e1")},
+                   {QStringLiteral("frame_id"), QStringLiteral("OTHER-FRAME")}},
+               combined_refs)
+               .ok);
+  QVERIFY(!buildExtensionCommand(
+               QStringLiteral("browser_read"),
+               QJsonObject{{QStringLiteral("ref"), QStringLiteral("e9")},
+                           {QStringLiteral("frame_id"),
+                            QStringLiteral("FRAME-OOPIF-1")}},
+               combined_refs)
+               .ok);
+  QVERIFY(!buildExtensionCommand(
+               QStringLiteral("browser_snapshot"),
+               QJsonObject{{QStringLiteral("frame_id"), QStringLiteral("")}},
+               {})
+               .ok);
+  QVERIFY(!buildExtensionCommand(QStringLiteral("browser_snapshot"),
+                                 QJsonObject{{QStringLiteral("frame_id"),
+                                              QStringLiteral("bad\nframe")}},
+                                 {})
+               .ok);
+
+  // Cross-frame drag and fill_form are refused.
+  QVERIFY(!buildExtensionCommand(
+               QStringLiteral("browser_drag"),
+               QJsonObject{{QStringLiteral("ref"), QStringLiteral("e1")},
+                           {QStringLiteral("to_ref"), QStringLiteral("e9")}},
+               combined_refs)
+               .ok);
+  QVERIFY(
+      !buildExtensionCommand(
+           QStringLiteral("browser_fill_form"),
+           QJsonObject{
+               {QStringLiteral("fields"),
+                QJsonArray{
+                    QJsonObject{
+                        {QStringLiteral("ref"), QStringLiteral("e2")},
+                        {QStringLiteral("value"), QStringLiteral("4111")}},
+                    QJsonObject{
+                        {QStringLiteral("ref"), QStringLiteral("e9")},
+                        {QStringLiteral("value"), QStringLiteral("other")}}}}},
+           combined_refs)
+           .ok);
 }
 
 QTEST_MAIN(BrowserContractTests)

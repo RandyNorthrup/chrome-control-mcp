@@ -133,7 +133,7 @@ const catalog = responses.find(({ id }) => id === 2);
 // of tools than the one that was reviewed is exactly what this check is here to stop. These two
 // numbers move with tests/test_browser_mcp_server.cpp, which asserts the same thing against the
 // library rather than against a packaged binary.
-assert.equal(catalog.result.tools.length, readOnly ? 15 : 55);
+assert.equal(catalog.result.tools.length, readOnly ? 16 : 56);
 for (const tool of catalog.result.tools) {
   assert.equal(typeof tool.annotations?.title, "string", tool.name);
   assert.equal(typeof tool.annotations?.readOnlyHint, "boolean", tool.name);
