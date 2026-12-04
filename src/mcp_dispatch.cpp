@@ -141,7 +141,7 @@ QString negotiateProtocolVersion(const QJsonObject &request) {
                                 static_cast<std::size_t>(utf8.size()));
     for (const std::string_view supported : mcp::kSupportedProtocolVersions) {
       if (view == supported) {
-        return requested;
+        return QString::fromLatin1(supported);
       }
     }
   }
