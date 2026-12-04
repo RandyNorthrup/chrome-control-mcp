@@ -50,6 +50,9 @@ export function zoomFactor(crop) {
 }
 
 export function base64ToBytes(base64) {
+  if (typeof Uint8Array.fromBase64 === "function") {
+    return Uint8Array.fromBase64(base64);
+  }
   const binary = atob(base64);
   const bytes = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i += 1) {
@@ -59,6 +62,9 @@ export function base64ToBytes(base64) {
 }
 
 export function bytesToBase64(bytes) {
+  if (typeof bytes.toBase64 === "function") {
+    return bytes.toBase64();
+  }
   // In slices: String.fromCharCode spread over a whole capture would pass the engine's argument
   // limit.
   let binary = "";

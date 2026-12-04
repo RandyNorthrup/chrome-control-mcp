@@ -837,6 +837,8 @@ test("a server that refused is not asked again straight away", async () => {
 
 const FRAME_EXPORTS = [
   "withFrames",
+  "setWarmFramesLeaseMs",
+  "stopWarmFrames",
   "dispatchCommand",
   "COMMAND_TABLE",
   "captureScreenshotWithFrames",
@@ -883,10 +885,11 @@ test("an action's reply says what it changed; a command that is not an action sa
   b.worker.CHANGE_COMMANDS.delete("probeAction");
 });
 
-test("an input-driven command runs with the tab compositing, and the cast ends with it", async () => {
+test("an input-driven command runs with the tab compositing, reuses its warm lease, and stops after idle or error", async () => {
   const b = await attachedBrowser("100", {
     exported: [...EXPORTED, ...FRAME_EXPORTS],
   });
+  b.worker.setWarmFramesLeaseMs(35);
   const tab = b.addTab({});
   b.worker.holdTab(b.session, b.copy(tab), "opened");
   const seen = [];
@@ -905,7 +908,14 @@ test("an input-driven command runs with the tab compositing, and the cast ends w
     ["startScreencast"],
     "the cast was running while the command acted",
   );
-  assert.deepEqual(castCalls(b), ["startScreencast", "stopScreencast"]);
+  // Back-to-back framed command and screenshot reuse the warm lease without restarting it.
+  await b.worker.dispatchCommand(b.session, "probeFrames", { tab_id: tab.id });
+  await b.worker.captureScreenshotWithFrames(tab.id, { format: "png" });
+  assert.deepEqual(
+    castCalls(b),
+    ["startScreencast"],
+    "consecutive commands reuse the warm compositor lease",
+  );
   const start = b.calls.cdp.find((c) => c.method === "Page.startScreencast");
   assert.equal(start.tabId, tab.id);
   assert.equal(
@@ -913,7 +923,36 @@ test("an input-driven command runs with the tab compositing, and the cast ends w
     1,
     "the smallest frame: it is not watched, only drawn",
   );
+  // Once idle past the lease window, the cast stops automatically.
+  await new Promise((resolve) => {
+    setTimeout(resolve, 70);
+  });
+  assert.deepEqual(castCalls(b), ["startScreencast", "stopScreencast"]);
+
+  // A failing framed command stops its cast immediately rather than holding a warm lease.
+  b.worker.COMMAND_TABLE.set("probeFramesFail", {
+    fn: async () => {
+      throw new Error("boom");
+    },
+    tab: true,
+    args: true,
+    frames: true,
+  });
+  await assert.rejects(
+    () =>
+      b.worker.dispatchCommand(b.session, "probeFramesFail", {
+        tab_id: tab.id,
+      }),
+    /boom/,
+  );
+  assert.deepEqual(castCalls(b), [
+    "startScreencast",
+    "stopScreencast",
+    "startScreencast",
+    "stopScreencast",
+  ]);
   b.worker.COMMAND_TABLE.delete("probeFrames");
+  b.worker.COMMAND_TABLE.delete("probeFramesFail");
 });
 
 test("the commands that send input or wait on the page moving are the ones kept compositing", async () => {

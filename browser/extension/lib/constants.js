@@ -143,6 +143,11 @@ export const UNFOCUSED_CAPTURE_DEADLINE_MS = 350;
 // immediately on any page change.
 export const SNAPSHOT_CACHE_TTL_MS = 20000;
 
+// How long a frame-forcing screencast stays warm after an interactive command finishes so
+// back-to-back click/type/scroll/screenshot loops skip repeating Page.startScreencast and
+// Page.stopScreencast on every step. Stopped immediately on error, recording start, or detach.
+export const WARM_FRAMES_LEASE_MS = 1500;
+
 // The bound on a forced capture. Every path here must end well inside the app's transport
 // deadline so a screenshot that cannot be taken is one failed tool call, not a dead bridge.
 export const FORCED_CAPTURE_DEADLINE_MS = 15000;
