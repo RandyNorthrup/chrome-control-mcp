@@ -819,7 +819,7 @@ RefIndexMap refIndexMapFromJson(const QJsonObject &ref_index) {
           tabIdFromJson(obj.value(QStringLiteral("tabId")), &tab);
       entry.tab_id = tab;
     }
-    map.insert(it.key(), std::move(entry));
+    map[it.key()] = std::move(entry);
   }
   return map;
 }
@@ -1109,17 +1109,20 @@ QString applyDragExtra(const QJsonObject &arguments,
   // as a cross-tab drag rather than left to bindRefTab, whose message would
   // blame a tab_id the caller never passed.
   const QString from_ref = arguments.value(QStringLiteral("ref")).toString();
-  const auto from_it =
-      from_ref.isEmpty() ? ref_index.constEnd() : ref_index.constFind(from_ref);
-  if (from_it != ref_index.constEnd() && from_it->has_tab_id &&
-      from_it->tab_id_valid && to_entry.has_tab_id && to_entry.tab_id_valid &&
-      from_it->tab_id != to_entry.tab_id) {
-    return QStringLiteral("to_ref '%1' is on tab %2 but ref '%3' is on tab "
-                          "%4; a drag cannot cross tabs")
-        .arg(to_ref)
-        .arg(to_entry.tab_id)
-        .arg(from_ref)
-        .arg(from_it->tab_id);
+  if (!from_ref.isEmpty() && to_entry.has_tab_id && to_entry.tab_id_valid) {
+    const auto from_it = ref_index.constFind(from_ref);
+    if (from_it != ref_index.constEnd()) {
+      const RefEntry &from_entry = from_it.value();
+      if (from_entry.has_tab_id && from_entry.tab_id_valid &&
+          from_entry.tab_id != to_entry.tab_id) {
+        return QStringLiteral("to_ref '%1' is on tab %2 but ref '%3' is on tab "
+                              "%4; a drag cannot cross tabs")
+            .arg(to_ref)
+            .arg(to_entry.tab_id)
+            .arg(from_ref)
+            .arg(from_entry.tab_id);
+      }
+    }
   }
   QString unbound = bindRefTab(to_ref, to_entry, command);
   if (!unbound.isEmpty()) {

@@ -855,11 +855,11 @@ SnapshotView BrowserBridgeSession::installSnapshot(const QJsonObject &capture,
     entry.tab_id = tab;
     entry.has_tab_id = true;
     entry.tab_id_valid = true;
-    ref_map_.insert(ref, std::move(entry));
+    ref_map_[ref] = std::move(entry);
     new_tab_refs.append(ref);
   }
   if (!new_tab_refs.isEmpty()) {
-    tab_refs_.insert(tab, std::move(new_tab_refs));
+    tab_refs_[tab] = std::move(new_tab_refs);
   }
   ref_index_dirty_ = true;
   ref_high_water_ = std::max(ref_high_water_, view.highest_ref);

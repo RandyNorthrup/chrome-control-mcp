@@ -575,7 +575,7 @@ void BrowserBridgePipeServer::serveConnected(Connection &connection) {
       }
       continue;
     }
-    QJsonObject request = std::move(connection.request_frame);
+    const QJsonObject request = std::move(connection.request_frame);
     connection.request_frame = {};
     connection.has_request = false;
     lock.unlock();
