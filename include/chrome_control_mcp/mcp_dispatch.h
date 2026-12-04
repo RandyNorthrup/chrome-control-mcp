@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include "chrome_control_mcp/browser_policy.h"
 #include "chrome_control_mcp/mcp_tools.h"
 
 #include <QJsonObject>
@@ -41,12 +42,25 @@ struct McpServerPolicy {
   // CHROME_CONTROL_MCP_TOOLSET == "core": advertise and allow only the 22 core
   // browsing tools (cutting upfront tool-schema tokens ~70% and keeping tool
   // count below the 30-50 tool-selection degradation threshold for smaller or
-  // non-deferring clients). Unset or "full" keeps all 55 tools.
+  // non-deferring clients). Unset or "full" keeps all 56 tools.
   bool core_toolset{false};
+  // CHROME_CONTROL_MCP_DISABLE_UPDATES == "true": hide and refuse
+  // browser_update_check and browser_update_apply (fail closed on typos).
+  bool disable_updates{false};
+  // CHROME_CONTROL_MCP_ALLOWED_ORIGINS / CHROME_CONTROL_MCP_BLOCKED_ORIGINS.
+  OriginPolicy origin_policy;
+  // CHROME_CONTROL_MCP_ALLOW_TOOLS / CHROME_CONTROL_MCP_DENY_TOOLS.
+  ToolFilterPolicy tool_filter;
+  // CHROME_CONTROL_MCP_AUDIT_LOG: opt-in JSONL audit log path.
+  QString audit_log_path;
+
+  /// True iff @p tool_name passes all configured policy gates (read-only,
+  /// core toolset, disable_updates, allow/deny tool lists).
+  [[nodiscard]] bool isToolPermitted(const QString &tool_name) const;
 
   /// Read policy tokens from the process environment. An unrecognized non-empty
   /// token is an operator typo and resolves to the RESTRICTIVE state (read-only
-  /// / redacting / core), never to the full surface.
+  /// / redacting / core / updates disabled), never to the full surface.
   [[nodiscard]] static McpServerPolicy fromEnvironment();
 };
 

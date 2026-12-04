@@ -387,13 +387,14 @@ using UniqueRegKey = std::unique_ptr<std::remove_pointer_t<HKEY>, RegCloser>;
 
 enum class RegistryReadStatus : std::uint8_t { Ok, NotFound, Invalid, Error };
 
-RegistryReadStatus readRegistryDefault(const QString &subkey, QString *value) {
+RegistryReadStatus readRegistryDefault(HKEY root_key, const QString &subkey,
+                                       QString *value) {
   if (!isValidRegistryKeyPath(subkey)) {
     return RegistryReadStatus::Error;
   }
   const std::wstring keyName = wide(subkey);
   DWORD bytes = 0;
-  LSTATUS status = RegGetValueW(HKEY_CURRENT_USER, keyName.c_str(), nullptr,
+  LSTATUS status = RegGetValueW(root_key, keyName.c_str(), nullptr,
                                 RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ, nullptr,
                                 nullptr, &bytes);
   if (status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND) {
@@ -411,7 +412,7 @@ RegistryReadStatus readRegistryDefault(const QString &subkey, QString *value) {
   for (int attempt = 0; attempt < 3; ++attempt) {
     std::vector<wchar_t> buffer(bytes / sizeof(wchar_t) + 1, L'\0');
     DWORD capacity = static_cast<DWORD>(buffer.size() * sizeof(wchar_t));
-    status = RegGetValueW(HKEY_CURRENT_USER, keyName.c_str(), nullptr,
+    status = RegGetValueW(root_key, keyName.c_str(), nullptr,
                           RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ, nullptr,
                           buffer.data(), &capacity);
     if (status == ERROR_SUCCESS) {
@@ -430,8 +431,8 @@ RegistryReadStatus readRegistryDefault(const QString &subkey, QString *value) {
   return RegistryReadStatus::Error;
 }
 
-bool writeRegistryDefault(const QString &subkey, const QString &value,
-                          QString *error) {
+bool writeRegistryDefault(HKEY root_key, const QString &subkey,
+                          const QString &value, QString *error) {
   if (!isValidRegistryKeyPath(subkey)) {
     setError(error,
              QStringLiteral("Refusing unsafe native host registry key: %1")
@@ -445,9 +446,9 @@ bool writeRegistryDefault(const QString &subkey, const QString &value,
   HKEY raw = nullptr;
   DWORD disposition = 0;
   const std::wstring keyName = wide(subkey);
-  LSTATUS status = RegCreateKeyExW(HKEY_CURRENT_USER, keyName.c_str(), 0,
-                                   nullptr, REG_OPTION_NON_VOLATILE,
-                                   KEY_SET_VALUE, nullptr, &raw, &disposition);
+  LSTATUS status = RegCreateKeyExW(root_key, keyName.c_str(), 0, nullptr,
+                                   REG_OPTION_NON_VOLATILE, KEY_SET_VALUE,
+                                   nullptr, &raw, &disposition);
   Q_UNUSED(disposition);
   const UniqueRegKey key(raw);
   if (status != ERROR_SUCCESS) {
@@ -470,10 +471,14 @@ bool writeRegistryDefault(const QString &subkey, const QString &value,
   return true;
 }
 
+HKEY registryRootFor(const ExtensionInstallConfig &config) {
+  return config.system_wide ? HKEY_LOCAL_MACHINE : HKEY_CURRENT_USER;
+}
+
 NativeHostPresence nativeHostPresence(const ExtensionInstallConfig &config) {
   QString path;
-  const RegistryReadStatus status =
-      readRegistryDefault(config.native_host_key_path, &path);
+  const RegistryReadStatus status = readRegistryDefault(
+      registryRootFor(config), config.native_host_key_path, &path);
   switch (status) {
   case RegistryReadStatus::NotFound:
     return NativeHostPresence::Absent;
@@ -488,7 +493,7 @@ NativeHostPresence nativeHostPresence(const ExtensionInstallConfig &config) {
   return NativeHostPresence::Error;
 }
 
-bool removeNativeHostKey(const QString &subkey, QString *error) {
+bool removeNativeHostKey(HKEY root_key, const QString &subkey, QString *error) {
   if (!isValidRegistryKeyPath(subkey)) {
     setError(error, QStringLiteral("Refusing to delete unsafe registry key: %1")
                         .arg(subkey));
@@ -497,7 +502,7 @@ bool removeNativeHostKey(const QString &subkey, QString *error) {
   const std::wstring keyName = wide(subkey);
   // RegDeleteKeyW deletes only a leaf key (never a subtree recursively), so a
   // misconfigured override can never wipe an ancestor registry hierarchy.
-  const LSTATUS status = RegDeleteKeyW(HKEY_CURRENT_USER, keyName.c_str());
+  const LSTATUS status = RegDeleteKeyW(root_key, keyName.c_str());
   if (status == ERROR_SUCCESS || status == ERROR_FILE_NOT_FOUND ||
       status == ERROR_PATH_NOT_FOUND) {
     return true;
@@ -620,7 +625,8 @@ ExtensionInstallResult BrowserExtensionInstaller::install() {
     return {false, QStringLiteral("Could not write native host manifest"),
             error};
   }
-  if (!writeRegistryDefault(config_.native_host_key_path,
+  if (!writeRegistryDefault(registryRootFor(config_),
+                            config_.native_host_key_path,
                             QDir::toNativeSeparators(manifestPath), &error)) {
     if (!hadManifest) {
       QFile::remove(manifestPath);
@@ -681,7 +687,8 @@ ExtensionInstallResult BrowserExtensionInstaller::uninstall() const {
   const bool had_manifest = manifestInfo.isFile() || manifestInfo.isSymLink();
 #ifdef Q_OS_WIN
   QString error;
-  if (!removeNativeHostKey(config_.native_host_key_path, &error)) {
+  if (!removeNativeHostKey(registryRootFor(config_),
+                           config_.native_host_key_path, &error)) {
     return {false, QStringLiteral("Could not remove native host registration"),
             error};
   }
@@ -785,8 +792,9 @@ QString BrowserExtensionInstaller::registeredHostExecutable() const {
 #ifdef Q_OS_WIN
   // The registry names a manifest; the manifest names the executable.
   QString manifestPath;
-  if (readRegistryDefault(config_.native_host_key_path, &manifestPath) !=
-      RegistryReadStatus::Ok) {
+  if (readRegistryDefault(registryRootFor(config_),
+                          config_.native_host_key_path,
+                          &manifestPath) != RegistryReadStatus::Ok) {
     return QString();
   }
 #else
@@ -811,6 +819,172 @@ QString BrowserExtensionInstaller::stateString() const {
     return QStringLiteral("error");
   }
   return QStringLiteral("error");
+}
+
+QString browserChannelName(BrowserChannel channel) {
+  switch (channel) {
+  case BrowserChannel::Chrome:
+    return QStringLiteral("chrome");
+  case BrowserChannel::Edge:
+    return QStringLiteral("edge");
+  case BrowserChannel::Brave:
+    return QStringLiteral("brave");
+  case BrowserChannel::Chromium:
+    return QStringLiteral("chromium");
+  }
+  return QStringLiteral("chrome");
+}
+
+QVector<BrowserChannel> parseBrowserChannels(const QString &spec, bool *ok) {
+  if (ok != nullptr) {
+    *ok = true;
+  }
+  const QString trimmed = spec.trimmed().toLower();
+  if (trimmed.isEmpty() || trimmed == QLatin1String("chrome")) {
+    return {BrowserChannel::Chrome};
+  }
+  if (trimmed == QLatin1String("all")) {
+    return {BrowserChannel::Chrome, BrowserChannel::Edge, BrowserChannel::Brave,
+            BrowserChannel::Chromium};
+  }
+  QVector<BrowserChannel> channels;
+  const QStringList parts = trimmed.split(QLatin1Char(','), Qt::KeepEmptyParts);
+  for (const QString &part : parts) {
+    const QString token = part.trimmed();
+    BrowserChannel channel = BrowserChannel::Chrome;
+    if (token == QLatin1String("chrome")) {
+      channel = BrowserChannel::Chrome;
+    } else if (token == QLatin1String("edge") ||
+               token == QLatin1String("msedge")) {
+      channel = BrowserChannel::Edge;
+    } else if (token == QLatin1String("brave")) {
+      channel = BrowserChannel::Brave;
+    } else if (token == QLatin1String("chromium")) {
+      channel = BrowserChannel::Chromium;
+    } else {
+      if (ok != nullptr) {
+        *ok = false;
+      }
+      return {};
+    }
+    if (!channels.contains(channel)) {
+      channels.append(channel);
+    }
+  }
+  return channels;
+}
+
+ExtensionInstallConfig configForBrowserChannel(BrowserChannel channel,
+                                               bool system_wide,
+                                               const QString &host_exe_path) {
+  ExtensionInstallConfig cfg;
+  cfg.host_exe_path = host_exe_path;
+  cfg.system_wide = system_wide;
+#ifdef Q_OS_WIN
+  const QString host = QString::fromLatin1(kNativeHostName);
+  switch (channel) {
+  case BrowserChannel::Chrome:
+    cfg.native_host_key_path =
+        QStringLiteral("Software\\Google\\Chrome\\NativeMessagingHosts\\") +
+        host;
+    break;
+  case BrowserChannel::Edge:
+    cfg.native_host_key_path =
+        QStringLiteral("Software\\Microsoft\\Edge\\NativeMessagingHosts\\") +
+        host;
+    break;
+  case BrowserChannel::Brave:
+    cfg.native_host_key_path =
+        QStringLiteral(
+            "Software\\BraveSoftware\\Brave-Browser\\NativeMessagingHosts\\") +
+        host;
+    break;
+  case BrowserChannel::Chromium:
+    cfg.native_host_key_path =
+        QStringLiteral("Software\\Chromium\\NativeMessagingHosts\\") + host;
+    break;
+  }
+  if (system_wide &&
+      qEnvironmentVariable("CHROME_CONTROL_MCP_DATA_DIR").isEmpty()) {
+    const QString program_data = qEnvironmentVariable("ProgramData");
+    if (!program_data.isEmpty()) {
+      cfg.data_dir = QDir::cleanPath(
+          QDir(program_data).filePath(QStringLiteral("ChromeControlMCP")));
+    }
+  }
+#elif defined(Q_OS_MACOS)
+  if (qEnvironmentVariable("CHROME_CONTROL_MCP_NATIVE_HOST_DIR").isEmpty()) {
+    QString base = system_wide ? QStringLiteral("/Library")
+                               : QStandardPaths::writableLocation(
+                                     QStandardPaths::GenericDataLocation);
+    if (base.isEmpty()) {
+      base = QDir::homePath();
+    }
+    QString rel;
+    switch (channel) {
+    case BrowserChannel::Chrome:
+      rel = QStringLiteral("Google/Chrome/NativeMessagingHosts");
+      break;
+    case BrowserChannel::Edge:
+      rel = QStringLiteral("Microsoft Edge/NativeMessagingHosts");
+      break;
+    case BrowserChannel::Brave:
+      rel = QStringLiteral("BraveSoftware/Brave-Browser/NativeMessagingHosts");
+      break;
+    case BrowserChannel::Chromium:
+      rel = QStringLiteral("Chromium/NativeMessagingHosts");
+      break;
+    }
+    cfg.native_host_manifest_dir = QDir::cleanPath(QDir(base).filePath(rel));
+  }
+#elif defined(Q_OS_LINUX)
+  if (qEnvironmentVariable("CHROME_CONTROL_MCP_NATIVE_HOST_DIR").isEmpty()) {
+    if (system_wide) {
+      switch (channel) {
+      case BrowserChannel::Chrome:
+        cfg.native_host_manifest_dir =
+            QStringLiteral("/etc/opt/chrome/native-messaging-hosts");
+        break;
+      case BrowserChannel::Edge:
+        cfg.native_host_manifest_dir =
+            QStringLiteral("/etc/opt/edge/native-messaging-hosts");
+        break;
+      case BrowserChannel::Brave:
+        cfg.native_host_manifest_dir =
+            QStringLiteral("/etc/brave/native-messaging-hosts");
+        break;
+      case BrowserChannel::Chromium:
+        cfg.native_host_manifest_dir =
+            QStringLiteral("/etc/chromium/native-messaging-hosts");
+        break;
+      }
+    } else {
+      QString base = QStandardPaths::writableLocation(
+          QStandardPaths::GenericConfigLocation);
+      if (base.isEmpty()) {
+        base = QDir(QDir::homePath()).filePath(QStringLiteral(".config"));
+      }
+      QString rel;
+      switch (channel) {
+      case BrowserChannel::Chrome:
+        rel = QStringLiteral("google-chrome/NativeMessagingHosts");
+        break;
+      case BrowserChannel::Edge:
+        rel = QStringLiteral("microsoft-edge/NativeMessagingHosts");
+        break;
+      case BrowserChannel::Brave:
+        rel =
+            QStringLiteral("BraveSoftware/Brave-Browser/NativeMessagingHosts");
+        break;
+      case BrowserChannel::Chromium:
+        rel = QStringLiteral("chromium/NativeMessagingHosts");
+        break;
+      }
+      cfg.native_host_manifest_dir = QDir::cleanPath(QDir(base).filePath(rel));
+    }
+  }
+#endif
+  return cfg;
 }
 
 } // namespace chrome_control_mcp

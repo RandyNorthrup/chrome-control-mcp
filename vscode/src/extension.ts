@@ -158,6 +158,72 @@ async function ensureInstalled(
   }
 }
 
+function buildServerEnv(): Record<string, string> {
+  const cfg = vscode.workspace.getConfiguration("chromeControlMcp");
+  const env: Record<string, string> = {};
+  if (cfg.get<boolean>("readOnly", false)) {
+    env.CHROME_CONTROL_MCP_SECURITY_PROFILE = "read_only";
+  }
+  const toolset = cfg.get<string>("toolset", "full").trim();
+  if (toolset === "core") {
+    env.CHROME_CONTROL_MCP_TOOLSET = "core";
+  }
+  if (cfg.get<boolean>("redactSensitiveOutput", false)) {
+    env.CHROME_CONTROL_MCP_REDACT_SENSITIVE_OUTPUT = "true";
+  }
+  if (cfg.get<boolean>("disableUpdates", false)) {
+    env.CHROME_CONTROL_MCP_DISABLE_UPDATES = "true";
+  }
+  const joinCsv = (key: string): string =>
+    cfg
+      .get<string[]>(key, [])
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0)
+      .join(",");
+  const allowedOrigins = joinCsv("allowedOrigins");
+  if (allowedOrigins) {
+    env.CHROME_CONTROL_MCP_ALLOWED_ORIGINS = allowedOrigins;
+  }
+  const blockedOrigins = joinCsv("blockedOrigins");
+  if (blockedOrigins) {
+    env.CHROME_CONTROL_MCP_BLOCKED_ORIGINS = blockedOrigins;
+  }
+  const allowTools = joinCsv("allowTools");
+  if (allowTools) {
+    env.CHROME_CONTROL_MCP_ALLOW_TOOLS = allowTools;
+  }
+  const denyTools = joinCsv("denyTools");
+  if (denyTools) {
+    env.CHROME_CONTROL_MCP_DENY_TOOLS = denyTools;
+  }
+  const uploadRoots = cfg
+    .get<string[]>("uploadRoots", [])
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0)
+    .join(path.delimiter);
+  if (uploadRoots) {
+    env.CHROME_CONTROL_MCP_UPLOAD_ROOTS = uploadRoots;
+  }
+  const uploadMaxMb = cfg.get<number>("uploadMaxMb");
+  if (
+    typeof uploadMaxMb === "number" &&
+    Number.isFinite(uploadMaxMb) &&
+    uploadMaxMb > 0 &&
+    uploadMaxMb !== 50
+  ) {
+    env.CHROME_CONTROL_MCP_UPLOAD_MAX_MB = String(Math.round(uploadMaxMb));
+  }
+  const outputDir = cfg.get<string>("outputDir", "").trim();
+  if (outputDir) {
+    env.CHROME_CONTROL_MCP_OUTPUT_DIR = outputDir;
+  }
+  const auditLog = cfg.get<string>("auditLog", "").trim();
+  if (auditLog) {
+    env.CHROME_CONTROL_MCP_AUDIT_LOG = auditLog;
+  }
+  return env;
+}
+
 export function activate(context: vscode.ExtensionContext): void {
   const log = vscode.window.createOutputChannel("Chrome Control MCP", {
     log: true,
@@ -211,6 +277,14 @@ export function activate(context: vscode.ExtensionContext): void {
   void runInstall(false);
 
   context.subscriptions.push(
+    vscode.workspace.onDidChangeConfiguration((event) => {
+      if (event.affectsConfiguration("chromeControlMcp")) {
+        didChange.fire();
+      }
+    }),
+  );
+
+  context.subscriptions.push(
     vscode.lm.registerMcpServerDefinitionProvider(PROVIDER_ID, {
       onDidChangeMcpServerDefinitions: didChange.event,
       provideMcpServerDefinitions: async () => {
@@ -227,7 +301,7 @@ export function activate(context: vscode.ExtensionContext): void {
             SERVER_LABEL,
             current.command,
             [],
-            {},
+            buildServerEnv(),
             current.version,
           ),
         ];
@@ -295,6 +369,51 @@ export function activate(context: vscode.ExtensionContext): void {
         }
       },
     ),
+  );
+
+  context.subscriptions.push(
+    vscode.commands.registerCommand("chromeControlMcp.doctor", async () => {
+      const current = installed ?? (await runInstall(false));
+      const target =
+        current.ok && current.command ? current.command : executable;
+      if (!(await fileExists(target))) {
+        void vscode.window.showErrorMessage(
+          "Chrome Control MCP binary not found. Run “Chrome Control MCP: Repair install” first.",
+        );
+        return;
+      }
+      await ensureExecutable(target);
+      try {
+        const { stdout } = await execFileAsync(target, ["--doctor"], {
+          timeout: 30000,
+          windowsHide: true,
+          env: { ...process.env, ...buildServerEnv() },
+        });
+        log.info(`Doctor report:\n${stdout.trim()}`);
+        log.show(true);
+        const parsed = JSON.parse(stdout.trim()) as {
+          ok?: boolean;
+          version?: string;
+          any_browser_prepared?: boolean;
+        };
+        if (parsed.ok) {
+          void vscode.window.showInformationMessage(
+            `Chrome Control MCP ${parsed.version ?? ""} doctor check passed (details in Output panel).`,
+          );
+        } else {
+          void vscode.window.showWarningMessage(
+            "Chrome Control MCP doctor reported issues (see Output panel).",
+          );
+        }
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        log.error(`Doctor check failed: ${msg}`);
+        log.show(true);
+        void vscode.window.showErrorMessage(
+          `Chrome Control MCP doctor check failed: ${msg}`,
+        );
+      }
+    }),
   );
 }
 

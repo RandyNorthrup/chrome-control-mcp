@@ -920,3 +920,247 @@ export function cookieDetails(url, args) {
   }
   return details;
 }
+
+// -- Enterprise origin allowlist / denylist policy ---------------------------
+
+function defaultPortForScheme(scheme) {
+  if (scheme === "http") {
+    return 80;
+  }
+  if (scheme === "https") {
+    return 443;
+  }
+  return -1;
+}
+
+function parseOriginRuleJs(raw) {
+  if (typeof raw !== "string") {
+    return null;
+  }
+  const token = raw.trim();
+  if (!token || token.length > 256) {
+    return null;
+  }
+  const sep = token.indexOf("://");
+  if (sep <= 0) {
+    return null;
+  }
+  const scheme = token.slice(0, sep).toLowerCase();
+  if (scheme !== "http" && scheme !== "https" && scheme !== "*") {
+    return null;
+  }
+  let rest = token.slice(sep + 3);
+  if (rest.endsWith("/")) {
+    rest = rest.slice(0, -1);
+  }
+  if (!rest || /[/?#@]/.test(rest)) {
+    return null;
+  }
+  let host;
+  let port = -1;
+  if (rest.startsWith("[")) {
+    const close = rest.indexOf("]");
+    if (close < 0) {
+      return null;
+    }
+    host = rest.slice(0, close + 1).toLowerCase();
+    if (close + 1 < rest.length) {
+      if (rest[close + 1] !== ":") {
+        return null;
+      }
+      const p = rest.slice(close + 2);
+      if (p === "*") {
+        port = 0;
+      } else if (/^\d+$/.test(p) && Number(p) >= 1 && Number(p) <= 65535) {
+        port = Number(p);
+      } else {
+        return null;
+      }
+    }
+  } else {
+    const colon = rest.lastIndexOf(":");
+    if (colon >= 0) {
+      host = rest.slice(0, colon).toLowerCase();
+      const p = rest.slice(colon + 1);
+      if (p === "*") {
+        port = 0;
+      } else if (/^\d+$/.test(p) && Number(p) >= 1 && Number(p) <= 65535) {
+        port = Number(p);
+      } else {
+        return null;
+      }
+    } else {
+      host = rest.toLowerCase();
+    }
+  }
+  if (host.endsWith(".")) {
+    host = host.slice(0, -1);
+  }
+  if (!host || host === "*" || host.length > 253) {
+    return null;
+  }
+  if (host.startsWith("[")) {
+    if (!/^\[[0-9a-f:.]+\]$/.test(host)) {
+      return null;
+    }
+  } else {
+    let check = host;
+    if (check.startsWith("*.")) {
+      check = check.slice(2);
+      if (!check || !check.includes(".")) {
+        return null;
+      }
+    }
+    if (
+      !/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*$/.test(
+        check,
+      )
+    ) {
+      return null;
+    }
+  }
+  return { raw: token, scheme, host, port };
+}
+
+function matchOriginRuleJs(rule, scheme, host, port) {
+  if (rule.scheme !== "*" && rule.scheme !== scheme) {
+    return false;
+  }
+  if (rule.host.startsWith("*.")) {
+    const suffix = rule.host.slice(1);
+    if (!host.endsWith(suffix) || host.length <= suffix.length) {
+      return false;
+    }
+  } else if (rule.host !== host) {
+    return false;
+  }
+  if (rule.port === 0) {
+    return true;
+  }
+  if (rule.port > 0) {
+    return port === rule.port;
+  }
+  return port === defaultPortForScheme(scheme);
+}
+
+export function parseOriginPolicy(raw) {
+  const empty = {
+    active: false,
+    hasAllowlist: false,
+    failClosed: false,
+    allowed: [],
+    blocked: [],
+  };
+  if (!raw || typeof raw !== "object") {
+    return empty;
+  }
+  const allowedRaw = Array.isArray(raw.allowed)
+    ? raw.allowed
+    : Array.isArray(raw.allowedOrigins)
+      ? raw.allowedOrigins
+      : null;
+  const blockedRaw = Array.isArray(raw.blocked)
+    ? raw.blocked
+    : Array.isArray(raw.blockedOrigins)
+      ? raw.blockedOrigins
+      : null;
+  const policy = {
+    active: false,
+    hasAllowlist: Boolean(allowedRaw && allowedRaw.length > 0),
+    failClosed: raw.fail_closed === true,
+    allowed: [],
+    blocked: [],
+  };
+  if (allowedRaw) {
+    for (const item of allowedRaw) {
+      const rule = parseOriginRuleJs(item);
+      if (!rule) {
+        policy.failClosed = true;
+      } else {
+        policy.allowed.push(rule);
+      }
+    }
+  }
+  if (blockedRaw) {
+    for (const item of blockedRaw) {
+      const rule = parseOriginRuleJs(item);
+      if (!rule) {
+        policy.failClosed = true;
+      } else {
+        policy.blocked.push(rule);
+      }
+    }
+  }
+  policy.active =
+    policy.hasAllowlist || policy.blocked.length > 0 || policy.failClosed;
+  return policy;
+}
+
+// Merge managed Chrome policy and server-side policy intersectively:
+// both allowlists must agree when both are set, and any blocked rule from either
+// source denies the origin.
+export function mergeOriginPolicies(managedPolicy, serverRaw) {
+  const a =
+    managedPolicy && typeof managedPolicy === "object"
+      ? managedPolicy
+      : parseOriginPolicy(null);
+  const b = parseOriginPolicy(serverRaw);
+  const active = a.active || b.active;
+  const failClosed = a.failClosed || b.failClosed;
+  const blocked = [...(a.blocked || []), ...(b.blocked || [])];
+  const allowSets = [];
+  if (a.hasAllowlist) {
+    allowSets.push(a.allowed || []);
+  }
+  if (b.hasAllowlist) {
+    allowSets.push(b.allowed || []);
+  }
+  return { active, failClosed, blocked, allowSets };
+}
+
+export function checkOriginPolicy(rawUrl, mergedPolicy) {
+  if (!mergedPolicy || !mergedPolicy.active) {
+    return null;
+  }
+  if (mergedPolicy.failClosed) {
+    return "Origin policy is misconfigured; failing closed.";
+  }
+  const text = typeof rawUrl === "string" ? rawUrl.trim() : "";
+  if (!text) {
+    return "Origin policy blocked empty URL.";
+  }
+  let parsed;
+  try {
+    parsed = new URL(text.includes("://") ? text : "https://" + text);
+  } catch (_e) {
+    return "Origin policy blocked invalid URL.";
+  }
+  const scheme = parsed.protocol.replace(/:$/, "").toLowerCase();
+  if (scheme !== "http" && scheme !== "https") {
+    return `Origin policy blocked non-http(s) URL (${scheme}:).`;
+  }
+  let host = parsed.hostname.toLowerCase();
+  if (host.endsWith(".")) {
+    host = host.slice(0, -1);
+  }
+  const port = parsed.port ? Number(parsed.port) : defaultPortForScheme(scheme);
+  const originLabel =
+    port === defaultPortForScheme(scheme)
+      ? `${scheme}://${host}`
+      : `${scheme}://${host}:${port}`;
+  if (
+    (mergedPolicy.blocked || []).some((rule) =>
+      matchOriginRuleJs(rule, scheme, host, port),
+    )
+  ) {
+    return `Origin '${originLabel}' is blocked by origin policy.`;
+  }
+  for (const allowList of mergedPolicy.allowSets || []) {
+    if (
+      !allowList.some((rule) => matchOriginRuleJs(rule, scheme, host, port))
+    ) {
+      return `Origin '${originLabel}' is not permitted by origin allowlist policy.`;
+    }
+  }
+  return null;
+}

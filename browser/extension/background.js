@@ -157,6 +157,7 @@ import {
   boundedTail,
   boundedText,
   capField,
+  checkOriginPolicy,
   cleanProfileName,
   compareVersions,
   compileSafeUrlRegex,
@@ -170,10 +171,12 @@ import {
   groupUpdateFrom,
   hostOf,
   isInlineRequestUrl,
+  mergeOriginPolicies,
   normalizeUrl,
   originOf,
   originPattern,
   originsMatch,
+  parseOriginPolicy,
   popupUrlsMatch,
   printPageOptions,
   pushBounded,
@@ -910,6 +913,14 @@ const OPTIONAL_HOST_IDLE_MAX_MS = 10 * 60000;
 // nothing: the extension never opens a port to it. S.A.K. Utility, run as an administrator, sets
 // this value when its Browser Control is turned on and removes it when it is turned off.
 const SAK_HOST_POLICY = "sakHostEnabled";
+const MANAGED_POLICY_KEYS = [
+  SAK_HOST_POLICY,
+  "allowedOrigins",
+  "blockedOrigins",
+  "disableUpdates",
+];
+let managedOriginPolicy = parseOriginPolicy(null);
+let managedDisableUpdates = false;
 
 function makeHub(fields) {
   return {
@@ -1191,13 +1202,27 @@ function hostPolicyOn(managed) {
   return Boolean(managed) && managed[SAK_HOST_POLICY] === true;
 }
 
+function applyManagedEnterprisePolicy(managed) {
+  if (!managed || typeof managed !== "object") {
+    managedOriginPolicy = parseOriginPolicy(null);
+    managedDisableUpdates = false;
+    return;
+  }
+  managedOriginPolicy = parseOriginPolicy({
+    allowedOrigins: managed.allowedOrigins,
+    blockedOrigins: managed.blockedOrigins,
+  });
+  managedDisableUpdates = managed.disableUpdates === true;
+}
+
 async function loadHostPolicy() {
   let managed = null;
   try {
-    managed = await chrome.storage.managed.get(SAK_HOST_POLICY);
+    managed = await chrome.storage.managed.get(MANAGED_POLICY_KEYS);
   } catch (_e) {
     // No policy store (the unit harness, or a browser without one): the host stays off.
   }
+  applyManagedEnterprisePolicy(managed);
   for (const hub of HUBS) {
     if (hub.requiresPolicy && !hub.policyTouched) {
       hub.policyEnabled = hostPolicyOn(managed);
@@ -1214,7 +1239,20 @@ async function loadHostPolicy() {
 // Off is applied whatever this worker last believed: a worker that read the policy as off at start
 // (loadHostPolicy) and then hears it turned off has still to stand down what it holds.
 function noteHostPolicy(changes, area) {
-  if (area !== "managed" || !changes || !changes[SAK_HOST_POLICY]) {
+  if (area !== "managed" || !changes) {
+    return;
+  }
+  if (
+    changes.allowedOrigins ||
+    changes.blockedOrigins ||
+    changes.disableUpdates
+  ) {
+    void chrome.storage.managed
+      .get(MANAGED_POLICY_KEYS)
+      .then((managed) => applyManagedEnterprisePolicy(managed))
+      .catch(() => {});
+  }
+  if (!changes[SAK_HOST_POLICY]) {
     return;
   }
   const on = changes[SAK_HOST_POLICY].newValue === true;
@@ -2837,6 +2875,44 @@ async function dispatchCommand(session, cmd, args) {
   if (entry.args) {
     params.push(args);
   }
+  // Enforce merged Chrome Managed Policy + server-forwarded origin allowlist/denylist.
+  const effectiveOriginPolicy = mergeOriginPolicies(
+    managedOriginPolicy,
+    args && args.origin_policy,
+  );
+  if (effectiveOriginPolicy.active) {
+    if (args && typeof args.url === "string" && args.url.trim()) {
+      const denied = checkOriginPolicy(args.url, effectiveOriginPolicy);
+      if (denied) {
+        throw new Error(denied);
+      }
+    }
+    if (args && typeof args.origin === "string" && args.origin.trim()) {
+      const denied = checkOriginPolicy(args.origin, effectiveOriginPolicy);
+      if (denied) {
+        throw new Error(denied);
+      }
+    }
+    const checkCurrentTab =
+      tabId !== null &&
+      cmd !== "navigate" &&
+      cmd !== "closeTab" &&
+      cmd !== "selectTab" &&
+      cmd !== "release" &&
+      cmd !== "back" &&
+      cmd !== "forward";
+    if (checkCurrentTab) {
+      const liveTab = await chrome.tabs.get(tabId).catch(() => null);
+      const liveUrl =
+        liveTab && typeof liveTab.url === "string" ? liveTab.url : "";
+      if (liveUrl && /^https?:\/\//i.test(liveUrl)) {
+        const denied = checkOriginPolicy(liveUrl, effectiveOriginPolicy);
+        if (denied) {
+          throw new Error(denied);
+        }
+      }
+    }
+  }
   // Scope an armed dialog response to the SINGLE command meant to trigger the dialog, on the tab
   // it was armed on: if that command runs without the dialog firing (which would consume the arm
   // in the onEvent handler), drop the arm so it can never persist and auto-answer an unrelated
@@ -2905,6 +2981,22 @@ async function dispatchCommand(session, cmd, args) {
       tabId,
       requestedFrame,
     );
+    const framePolicy = mergeOriginPolicies(
+      managedOriginPolicy,
+      args && args.origin_policy,
+    );
+    if (framePolicy.active) {
+      const frameUrl =
+        (frameTarget.child && frameTarget.child.url) ||
+        (frameTarget.frame && frameTarget.frame.url) ||
+        "";
+      if (frameUrl && /^https?:\/\//i.test(frameUrl)) {
+        const denied = checkOriginPolicy(frameUrl, framePolicy);
+        if (denied) {
+          throw new Error(denied);
+        }
+      }
+    }
     if (frameTarget.sessionId) {
       await scrollFrameOwnerIntoView(tabId, frameTarget.frameId);
       return await withFrameSession(
@@ -6691,6 +6783,22 @@ async function captureSnapshot(session, tabId, args) {
       tabId,
       requestedFrame,
     );
+    const framePolicy = mergeOriginPolicies(
+      managedOriginPolicy,
+      args && args.origin_policy,
+    );
+    if (framePolicy.active) {
+      const frameUrl =
+        (frameTarget.child && frameTarget.child.url) ||
+        (frameTarget.frame && frameTarget.frame.url) ||
+        "";
+      if (frameUrl && /^https?:\/\//i.test(frameUrl)) {
+        const denied = checkOriginPolicy(frameUrl, framePolicy);
+        if (denied) {
+          throw new Error(denied);
+        }
+      }
+    }
     if (frameTarget.sessionId) {
       return await captureOopifSnapshot(session, tab, frameTarget);
     }
@@ -13553,6 +13661,82 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         ...entry.health,
       })),
     });
+    return false;
+  }
+  if (request && request.type === "chrome_control_mcp.popupStatus") {
+    connectIfIdle();
+    sendResponse({
+      paused: bridgePaused,
+      managedPolicy: {
+        active: managedOriginPolicy.active,
+        allowedCount: managedOriginPolicy.allowed.length,
+        blockedCount: managedOriginPolicy.blocked.length,
+        disableUpdates: managedDisableUpdates,
+      },
+      sessions: [...sessions]
+        .filter(
+          (entry) =>
+            Boolean(entry.serverId) ||
+            entry.tabs.size > 0 ||
+            Boolean(entry.health && entry.health.connected),
+        )
+        .map((entry) => ({
+          key: qualifyServer(entry.hub, entry.serverId),
+          label: entry.label || entry.hub.sessionName,
+          host: entry.hub.id,
+          serverId: entry.serverId,
+          idle: entry.idle,
+          tabs: entry.tabs.size,
+        })),
+    });
+    return false;
+  }
+  if (request && request.type === "chrome_control_mcp.popupTogglePause") {
+    void (async () => {
+      try {
+        if (bridgePaused) {
+          await setBridgePaused(false);
+          reconnectEveryHost();
+        } else {
+          await setBridgePaused(true);
+        }
+        sendResponse({ ok: true, paused: bridgePaused });
+      } catch (e) {
+        sendResponse({
+          ok: false,
+          error: String(e && e.message ? e.message : e),
+        });
+      }
+    })();
+    return true;
+  }
+  if (request && request.type === "chrome_control_mcp.popupReleaseSession") {
+    const key =
+      typeof request.sessionKey === "string" ? request.sessionKey : "";
+    const target = [...sessions].find(
+      (entry) => qualifyServer(entry.hub, entry.serverId) === key,
+    );
+    if (!target) {
+      sendResponse({ ok: false, error: "Session not found." });
+      return false;
+    }
+    void standDown(target, { closeOpened: false })
+      .then(() => sendResponse({ ok: true }))
+      .catch((e) =>
+        sendResponse({
+          ok: false,
+          error: String(e && e.message ? e.message : e),
+        }),
+      );
+    return true;
+  }
+  if (request && request.type === "chrome_control_mcp.popupReleaseAll") {
+    void Promise.all(
+      [...sessions].map((entry) =>
+        standDown(entry, { closeOpened: false }).catch(() => {}),
+      ),
+    ).then(() => sendResponse({ ok: true }));
+    return true;
   }
   return false;
 });

@@ -670,6 +670,9 @@ BrowserBridgeSession::beginCommand(const QString &tool,
   if (!client_name_.isEmpty()) {
     out.frame.insert(QStringLiteral("client"), client_name_);
   }
+  if (!origin_policy_.isEmpty()) {
+    out.frame.insert(QStringLiteral("origin_policy"), origin_policy_);
+  }
   outstanding_id_ = id;
   // Record the cmd WE sent, the tab WE named, and the epoch it was issued
   // under; state mutations on the reply are keyed to these, never to the
@@ -716,6 +719,9 @@ BrowserBridgeSession::beginInternalCommand(const QString &cmd,
   out.frame.insert(QStringLiteral("id"), id);
   if (!client_name_.isEmpty()) {
     out.frame.insert(QStringLiteral("client"), client_name_);
+  }
+  if (!origin_policy_.isEmpty()) {
+    out.frame.insert(QStringLiteral("origin_policy"), origin_policy_);
   }
   outstanding_id_ = id;
   outstanding_cmd_ = cmd;

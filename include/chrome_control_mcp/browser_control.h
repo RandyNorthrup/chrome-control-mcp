@@ -102,6 +102,9 @@ public:
   [[nodiscard]] const QString &clientName() const {
     return session_.clientName();
   }
+  void setOriginPolicy(const QJsonObject &policy) {
+    session_.setOriginPolicy(policy);
+  }
 
   /// Override kRelayAttachWait. Production never calls this; a test that
   /// expects a refusal shortens it so the refusal does not cost the full wait,

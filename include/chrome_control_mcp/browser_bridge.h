@@ -103,6 +103,14 @@ public:
   void setClientName(const QString &raw);
   [[nodiscard]] const QString &clientName() const { return client_name_; }
 
+  /// Forward the server's active origin allowlist/denylist onto command frames
+  /// so the extension enforces it across redirects, reads, snapshots, and
+  /// OOPIFs alongside Chrome Managed Policy.
+  void setOriginPolicy(const QJsonObject &policy) { origin_policy_ = policy; }
+  [[nodiscard]] const QJsonObject &originPolicy() const {
+    return origin_policy_;
+  }
+
   /// What setClientName keeps of @p raw: printable characters only (no
   /// control, format or line-separator characters, so nothing in it can
   /// break a tab-group title or reorder its text), whitespace collapsed, at
@@ -275,6 +283,7 @@ private:
   // name from ever being reused for a different node.
   qint64 ref_high_water_{0};
   QString client_name_;
+  QJsonObject origin_policy_;
   // Bumped whenever the browser/DOM identity changes underneath an in-flight op
   // (host connect, host disconnect, CDP detach). A command records the epoch it
   // was issued under; a reply that arrives after the epoch moved cannot install

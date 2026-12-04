@@ -317,11 +317,11 @@ IdlePeer checkIdlePipe(HANDLE pipe) {
   return available == 0 ? IdlePeer::Present : IdlePeer::Talking;
 }
 
-// Best-effort walk up the process tree to the nearest ancestor image (e.g.
-// chrome.exe), returning its pid or 0. Toolhelp parent pids can be
-// stale/reused, so this is defense in depth, not a hard boundary.
-DWORD ancestorWithImage(DWORD pid, const QString &target_basename_lower,
-                        int max_depth) {
+// Best-effort walk up the process tree to the nearest allowed Chromium-family
+// browser ancestor (Chrome, Edge, Brave, Chromium), returning its pid or 0.
+// Toolhelp parent pids can be stale/reused, so this is defense in depth, not a
+// hard boundary (pinned extension ID + same-user + image + nonce are primary).
+DWORD ancestorWithAllowedBrowserImage(DWORD pid, int max_depth) {
   HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
   if (snapshot == INVALID_HANDLE_VALUE) {
     return 0;
@@ -338,8 +338,17 @@ DWORD ancestorWithImage(DWORD pid, const QString &target_basename_lower,
   }
   CloseHandle(snapshot);
 
-  return static_cast<DWORD>(nearestAncestorWithImage(
-      pid, parent, image, target_basename_lower, max_depth));
+  static const QStringList kAllowedBrowsers{
+      QStringLiteral("chrome.exe"), QStringLiteral("msedge.exe"),
+      QStringLiteral("brave.exe"), QStringLiteral("chromium.exe")};
+  for (const QString &browser_exe : kAllowedBrowsers) {
+    const quint64 found =
+        nearestAncestorWithImage(pid, parent, image, browser_exe, max_depth);
+    if (found != 0) {
+      return static_cast<DWORD>(found);
+    }
+  }
+  return 0;
 }
 
 // One more instance of the bridge pipe, for the next relay. The first is
@@ -725,14 +734,14 @@ bool BrowserBridgePipeServer::verifyPeer(NativeIpcHandle handle,
     return false;
   }
   if (options_.require_chrome_ancestor) {
-    const DWORD chrome = ancestorWithImage(static_cast<DWORD>(client_pid),
-                                           QStringLiteral("chrome.exe"),
-                                           kChromeAncestorMaxDepth);
-    if (chrome == 0) {
-      *why = QStringLiteral("client was not launched by Chrome");
+    const DWORD browser = ancestorWithAllowedBrowserImage(
+        static_cast<DWORD>(client_pid), kChromeAncestorMaxDepth);
+    if (browser == 0) {
+      *why = QStringLiteral(
+          "client was not launched by Chrome, Edge, Brave, or Chromium");
       return false;
     }
-    *browser_pid = chrome;
+    *browser_pid = browser;
   }
   return true;
 }

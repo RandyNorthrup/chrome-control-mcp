@@ -421,7 +421,20 @@ bool chromeProcessName(const QString &path) {
          name == QLatin1String("google chrome beta") ||
          name == QLatin1String("google chrome dev") ||
          name == QLatin1String("google chrome canary") ||
-         name == QLatin1String("google chrome for testing");
+         name == QLatin1String("google chrome for testing") ||
+         name == QLatin1String("msedge") ||
+         name == QLatin1String("microsoft-edge") ||
+         name == QLatin1String("microsoft-edge-stable") ||
+         name == QLatin1String("microsoft-edge-beta") ||
+         name == QLatin1String("microsoft-edge-dev") ||
+         name == QLatin1String("microsoft edge") ||
+         name == QLatin1String("microsoft edge beta") ||
+         name == QLatin1String("microsoft edge dev") ||
+         name == QLatin1String("brave") ||
+         name == QLatin1String("brave-browser") ||
+         name == QLatin1String("brave-browser-stable") ||
+         name == QLatin1String("brave browser") ||
+         name == QLatin1String("brave browser beta");
 }
 
 // The nearest Chrome process above @p pid -- for a relay, the browser that
