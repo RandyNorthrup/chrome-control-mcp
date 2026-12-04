@@ -93,7 +93,7 @@ bool parseOriginRule(const QString &raw_token, OriginRule *out) {
       rest.contains(QLatin1Char('@'))) {
     return false;
   }
-  QString host = rest;
+  QString host;
   int port = -1;
   if (rest.startsWith(QLatin1Char('['))) {
     const qsizetype close = rest.indexOf(QLatin1Char(']'));
