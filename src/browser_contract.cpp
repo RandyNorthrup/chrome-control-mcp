@@ -2196,7 +2196,7 @@ QString applyBoxExtra(const QJsonObject &arguments, QJsonObject &command) {
   }
   QJsonArray normalized_props;
   const QSet<QString> &allowed = allowedComputedStyleProperties();
-  for (const QJsonValue &entry : items) {
+  for (const QJsonValue entry : items) {
     if (!entry.isString()) {
       return QStringLiteral("computed_styles entries must be strings");
     }
@@ -2323,7 +2323,7 @@ QString applyGroupTabIds(const QJsonObject &arguments, QJsonObject &command) {
         .arg(kMaxGroupTabIds);
   }
   QJsonArray resolved;
-  for (const QJsonValue &entry : items) {
+  for (const QJsonValue entry : items) {
     qint64 tab_id = 0;
     if (!tabIdFromJson(entry, &tab_id)) {
       return QStringLiteral("tab_ids must contain positive integer tab ids");
@@ -4909,7 +4909,7 @@ QString findQueryFrom(const QJsonObject &arguments, FindQuery *out) {
       return QStringLiteral("queries must hold 1 to %1 phrases.")
           .arg(kMaxFindQueries);
     }
-    for (const QJsonValue &entry : arr) {
+    for (const QJsonValue entry : arr) {
       if (!entry.isString()) {
         return QStringLiteral("queries must be an array of non-empty strings.");
       }

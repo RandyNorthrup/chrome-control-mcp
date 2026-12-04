@@ -403,13 +403,15 @@ bool expandUploadDirectory(const QString &root_dir_path,
       const QString child_rel =
           current.rel_prefix + QLatin1Char('/') + entry_name;
       if (entry.isDir()) {
-        // Confirm canonical child dir is actually inside canonical_dir (guards
-        // against NTFS directory junctions that Qt does not flag as symlinks).
-        const QString child_canon = canonicalUploadPath(entry.filePath());
-        if (child_canon.isEmpty() || !insideRoot(child_canon, canonical_dir)) {
+        // Confirm canonical child dir is actually inside the walked root
+        // (guards against NTFS directory junctions that Qt does not flag as
+        // symlinks).
+        const QString canonical_path = canonicalUploadPath(entry.filePath());
+        const QString &root = canonical_dir;
+        if (canonical_path.isEmpty() || !insideRoot(canonical_path, root)) {
           continue;
         }
-        subdirs.append({child_canon, child_rel, current.depth + 1});
+        subdirs.append({canonical_path, child_rel, current.depth + 1});
         continue;
       }
       if (!entry.isFile()) {
