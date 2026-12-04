@@ -1339,7 +1339,7 @@ void BrowserBridgeSession::fillScreenshotResult(const QJsonObject &payload,
       QStringList edges;
       const QJsonArray clipped_edges =
           zoom.value(QStringLiteral("clipped_edges")).toArray();
-      for (const QJsonValue &edge : clipped_edges) {
+      for (const QJsonValue edge : clipped_edges) {
         const QString e = edge.toString();
         if (e == QLatin1String("top") || e == QLatin1String("bottom") ||
             e == QLatin1String("left") || e == QLatin1String("right")) {

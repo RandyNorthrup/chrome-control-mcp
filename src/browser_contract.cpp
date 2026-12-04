@@ -5277,7 +5277,7 @@ QString findQueryFrom(const QJsonObject &arguments, FindQuery *out) {
       return QStringLiteral("include must be an array (e.g. [\"href\"]).");
     }
     const QJsonArray inc_arr = inc.toArray();
-    for (const QJsonValue &entry : inc_arr) {
+    for (const QJsonValue entry : inc_arr) {
       if (!entry.isString() || entry.toString() != QLatin1String("href")) {
         return QStringLiteral("include supports only \"href\".");
       }
