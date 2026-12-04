@@ -909,14 +909,60 @@ export function pageReadFn(
 // top document (an element in a frame is in view only if the frame is, which this cannot see) and
 // on a page that is not pinch-zoomed (where the layout viewport the box is measured in and the
 // visual viewport the user sees differ). Anything else says no, and the element is scrolled and
-// settled as before.
-export function whollyInViewFn() {
+// settled as before. When `withViewport === true`, returns `{ inView, view }` so callers can
+// reuse the viewport fingerprint without a second Runtime.evaluate round-trip.
+export function whollyInViewFn(withViewport) {
+  const readView = () => {
+    const vv = window.visualViewport;
+    const dpr = window.devicePixelRatio;
+    const iw = window.innerWidth;
+    const ih = window.innerHeight;
+    const sx = window.scrollX;
+    const sy = window.scrollY;
+    const vs = vv ? vv.scale : 1;
+    const vl = vv ? vv.offsetLeft : 0;
+    const vt = vv ? vv.offsetTop : 0;
+    const href = location.href;
+    if (
+      typeof href !== "string" ||
+      !Number.isFinite(dpr) ||
+      dpr <= 0 ||
+      !Number.isFinite(iw) ||
+      !Number.isFinite(ih) ||
+      iw <= 0 ||
+      ih <= 0 ||
+      !Number.isFinite(sx) ||
+      !Number.isFinite(sy) ||
+      !Number.isFinite(vs) ||
+      vs <= 0 ||
+      !Number.isFinite(vl) ||
+      !Number.isFinite(vt)
+    ) {
+      return null;
+    }
+    return {
+      ok: true,
+      dpr,
+      scale: vs,
+      offsetX: vl,
+      offsetY: vt,
+      scrollX: sx,
+      scrollY: sy,
+      href,
+      width: Math.round(iw),
+      height: Math.round(ih),
+    };
+  };
+  const finish = (inView) =>
+    withViewport === true
+      ? { inView, view: inView ? readView() : null }
+      : inView;
   if (window !== window.top) {
-    return false;
+    return finish(false);
   }
   const v = window.visualViewport;
   if (v && (v.scale !== 1 || v.offsetLeft !== 0 || v.offsetTop !== 0)) {
-    return false;
+    return finish(false);
   }
   const r = this.getBoundingClientRect();
   const width = document.documentElement.clientWidth || window.innerWidth;
@@ -930,7 +976,7 @@ export function whollyInViewFn() {
     !(r.width > 0 && r.height > 0) ||
     !inside({ left: 0, top: 0, right: width, bottom: height })
   ) {
-    return false;
+    return finish(false);
   }
   // Every container that clips: a scroller whose own box would hide part of the element is the
   // case scrollIntoViewIfNeeded exists for. Across shadow roots to their hosts.
@@ -939,16 +985,16 @@ export function whollyInViewFn() {
     const root = node.getRootNode ? node.getRootNode() : null;
     node = node.parentElement || (root && root.host) || null;
     if (!node || node === document.documentElement || node === document.body) {
-      return true;
+      return finish(true);
     }
     const style = getComputedStyle(node);
     if (style.overflowX !== "visible" || style.overflowY !== "visible") {
       if (!inside(node.getBoundingClientRect())) {
-        return false;
+        return finish(false);
       }
     }
   }
-  return false;
+  return finish(false);
 }
 
 // Move a cursor that is ALREADY there, and say so if it is not.
@@ -1291,6 +1337,22 @@ export function fillFieldFn(value) {
   };
 }
 
+// Fill multiple same-frame form fields sequentially in a single Runtime.callFunctionOn round-trip,
+// stopping at the first field that fails so partial-fill ordering matches serial execution.
+// `fillFieldFn` is inlined into the declaration when serialized for CDP (like resolveFileInputFrom).
+export function fillFormBatchFn(values, ...rest) {
+  const elements = [this, ...rest];
+  const results = [];
+  for (let i = 0; i < values.length; i += 1) {
+    const r = fillFieldFn.call(elements[i], values[i]);
+    results.push(r);
+    if (!r || !r.ok) {
+      break;
+    }
+  }
+  return results;
+}
+
 // Runs in the page, on the staged object: decode one piece, and fold what has gathered into the
 // Blob once there is enough of it. Closes over nothing.
 export function stageAppendFn(piece, foldBytes) {
@@ -1411,19 +1473,32 @@ export function resolveFileInputFrom(start) {
 // them apart in the page, where no end can be missed between one listener and the next -- waiting
 // for the following end instead lost the real one and reported a finished scroll as unsettled. It
 // clears its own listener and gives up on its own, so a page is never left carrying it.
-export const scrollEndScript = (x, y, before) =>
-  `new Promise(function(done){` +
-  SCROLLER_PATH_SOURCE +
-  SCROLL_MOVED_SOURCE +
-  `var read=${scrollOffsetsFn.toString()};` +
-  `var before=${JSON.stringify(before)};` +
-  `var timer=null;` +
-  `function clear(){removeEventListener('scrollend',onEnd,true);` +
-  `if(timer!==null&&typeof clearTimeout==='function'){clearTimeout(timer);timer=null;}}` +
-  `function onEnd(){var now=read(${Number(x)}, ${Number(y)});` +
-  `if(!scrollMovedFn(before,now)){return;}clear();done(now);}` +
-  `addEventListener('scrollend',onEnd,true);` +
-  `timer=setTimeout(function(){timer=null;clear();done(null);},${SCROLL_END_PAGE_TIMEOUT_MS});})`;
+export const scrollEndScript = (x, y, before, timeoutMs) => {
+  const withFinalOffsets = typeof timeoutMs === "number";
+  const waitMs = withFinalOffsets
+    ? Math.max(0, Math.round(timeoutMs))
+    : SCROLL_END_PAGE_TIMEOUT_MS;
+  return (
+    `new Promise(function(done){` +
+    SCROLLER_PATH_SOURCE +
+    SCROLL_MOVED_SOURCE +
+    `var read=${scrollOffsetsFn.toString()};` +
+    `var before=${JSON.stringify(before)};` +
+    `var timer=null;` +
+    `function clear(){removeEventListener('scrollend',onEnd,true);` +
+    `if(timer!==null&&typeof clearTimeout==='function'){clearTimeout(timer);timer=null;}}` +
+    `function onEnd(){var now=read(${Number(x)}, ${Number(y)});` +
+    `if(!scrollMovedFn(before,now)){return;}clear();done(${
+      withFinalOffsets ? "{settled:true,offsets:now}" : "now"
+    });}` +
+    `addEventListener('scrollend',onEnd,true);` +
+    `timer=setTimeout(function(){timer=null;clear();done(${
+      withFinalOffsets
+        ? `{settled:false,offsets:read(${Number(x)}, ${Number(y)})}`
+        : "null"
+    });},${waitMs});})`
+  );
+};
 
 // The offsets of every scroller a wheel at (x, y) can move, and of the visual viewport a pinched
 // page's wheel pans first, in one call.
@@ -1611,6 +1686,45 @@ export function scrollContextFn(x, y) {
     add(page);
   }
   return { hit: name(target), scrollers };
+}
+
+// Single-pass fusion of scrollOffsetsFn + scrollContextFn: one elementFromPoint and one
+// ancestor/shadow-host walk returning both the initial offsets and the scroller room/hit context.
+export function scrollOffsetsAndContextFn(x, y) {
+  const vv = window.visualViewport || { offsetLeft: 0, offsetTop: 0 };
+  const target = document.elementFromPoint(x + vv.offsetLeft, y + vv.offsetTop);
+  const name = (e) => (e ? e.tagName + (e.id ? "#" + e.id : "") : null);
+  const seen = [];
+  const offsets = [
+    [["visual", "viewport"].join("-"), vv.offsetLeft, vv.offsetTop],
+  ];
+  const scrollers = [];
+  const page = document.scrollingElement;
+  const add = (e) => {
+    if (seen.indexOf(e) >= 0) {
+      return;
+    }
+    seen.push(e);
+    const label = e === page ? "page" : scrollerPathFn(e);
+    offsets.push([label, e.scrollLeft, e.scrollTop]);
+    scrollers.push([label, e.scrollTop, e.scrollHeight - e.clientHeight]);
+  };
+  let e = target;
+  while (e) {
+    const style = getComputedStyle(e);
+    if (
+      /(auto|scroll|overlay)/.test(style.overflowX + " " + style.overflowY) &&
+      (e.scrollHeight > e.clientHeight || e.scrollWidth > e.clientWidth)
+    ) {
+      add(e);
+    }
+    const root = e.getRootNode();
+    e = e.parentElement || (root && root.host) || null;
+  }
+  if (page) {
+    add(page);
+  }
+  return { offsets, context: { hit: name(target), scrollers } };
 }
 
 // How far the chain under the point can still travel the way the wheel is about to push it.

@@ -38,7 +38,13 @@ const EXPORTED = [
   "domChangeLevel",
   "describeFocus",
   "fillFieldFn",
+  "fillFormBatchFn",
   "handleFillForm",
+  "handleScreenshot",
+  "handleClick",
+  "occlusionAt",
+  "scrollOffsetsAndContextFn",
+  "scrollEndScript",
   "CHANGE_COMMANDS",
   "whollyInViewFn",
   "viewFactor",
@@ -4446,4 +4452,333 @@ test("module service worker exposes sessions and probeForServers on globalThis f
   const before = nativeCalls.length;
   worker.globalThis.probeForServers({ force: true });
   assert.ok(nativeCalls.length > before, "forced probe opens a native port");
+});
+
+test("Batch 2: whollyInViewFn(true) returns viewport alongside inView, scrollOffsetsAndContextFn fuses offsets and room", () => {
+  const fn = new Function(
+    "window",
+    "document",
+    "getComputedStyle",
+    `return (${w.whollyInViewFn.toString()});`,
+  );
+  const win = {
+    innerWidth: 1280,
+    innerHeight: 720,
+    scrollX: 10,
+    scrollY: 20,
+    devicePixelRatio: 2,
+    visualViewport: { scale: 1, offsetLeft: 0, offsetTop: 0 },
+  };
+  win.top = win;
+  const doc = {
+    documentElement: { clientWidth: 1280, clientHeight: 720 },
+    body: {},
+  };
+  const targetEl = {
+    getBoundingClientRect: () => ({
+      left: 50,
+      top: 60,
+      right: 150,
+      bottom: 90,
+      width: 100,
+      height: 30,
+    }),
+    parentElement: doc.body,
+  };
+  const prevLocation = globalThis.location;
+  globalThis.location = { href: "https://batch2.test/" };
+  try {
+    const check = fn(win, doc, () => ({
+      overflowX: "visible",
+      overflowY: "visible",
+    }));
+    assert.equal(check.call(targetEl), true);
+    const detailed = check.call(targetEl, true);
+    assert.equal(detailed.inView, true);
+    assert.equal(detailed.view.ok, true);
+    assert.equal(detailed.view.dpr, 2);
+    assert.equal(detailed.view.width, 1280);
+    assert.equal(detailed.view.scrollY, 20);
+  } finally {
+    globalThis.location = prevLocation;
+  }
+
+  const page = {
+    tagName: "HTML",
+    scrollLeft: 0,
+    scrollTop: 120,
+    scrollHeight: 2000,
+    clientHeight: 800,
+    scrollWidth: 1280,
+    clientWidth: 1280,
+    parentElement: null,
+    getRootNode: () => ({ host: null }),
+  };
+  const panel = {
+    tagName: "DIV",
+    id: "feed",
+    scrollLeft: 15,
+    scrollTop: 40,
+    scrollHeight: 900,
+    clientHeight: 300,
+    scrollWidth: 400,
+    clientWidth: 400,
+    parentElement: page,
+    getRootNode: () => ({ host: null }),
+  };
+  const fused = new Function(
+    "window",
+    "document",
+    "getComputedStyle",
+    "scrollerPathFn",
+    `return (${w.scrollOffsetsAndContextFn.toString()});`,
+  )(
+    { visualViewport: { offsetLeft: 0, offsetTop: 0 } },
+    { scrollingElement: page, elementFromPoint: () => panel },
+    () => ({ overflowX: "hidden", overflowY: "auto" }),
+    w.scrollerPathFn,
+  )(100, 100);
+  assert.equal(fused.context.hit, "DIV#feed");
+  assert.deepEqual(fused.offsets, [
+    ["visual-viewport", 0, 0],
+    ["HTML/DIV#feed", 15, 40],
+    ["page", 0, 120],
+  ]);
+  assert.deepEqual(fused.context.scrollers, [
+    ["HTML/DIV#feed", 40, 600],
+    ["page", 120, 1200],
+  ]);
+  const scriptWithTimeout = w.scrollEndScript(
+    10,
+    20,
+    [["visual-viewport", 0, 0]],
+    150,
+  );
+  assert.ok(scriptWithTimeout.includes("{settled:false,offsets:read("));
+  assert.ok(scriptWithTimeout.includes(",150)"));
+});
+
+test("Batch 2: handleFillForm executes same-frame fields in 1 callFunctionOn batch and falls back on cross-frame error", async () => {
+  const cdpCalls = [];
+  const worker = loadWorker({
+    "debugger.sendCommand": async (_target, method, params) => {
+      cdpCalls.push({ method, params });
+      if (method === "DOM.resolveNode") {
+        return { object: { objectId: "node-" + params.backendNodeId } };
+      }
+      if (method === "Runtime.callFunctionOn") {
+        if (String(params.functionDeclaration).includes("fillFormBatchFn")) {
+          return {
+            result: {
+              value: [
+                { ok: true, kind: "text" },
+                { ok: true, kind: "select" },
+                { ok: true, kind: "checkbox" },
+              ],
+            },
+          };
+        }
+        return { result: { value: { ok: true, kind: "text" } } };
+      }
+      return {};
+    },
+  });
+  const session = worker.makeSession();
+  const tab = worker.makeTabState(1, "opened");
+  tab.attached = true;
+  tab.lastSnapshotEpoch = tab.domEpoch;
+  session.tabs.set(1, tab);
+
+  const res = crossRealm(
+    await worker.handleFillForm(session, 1, {
+      fields: [
+        { ref: "e1", backendNodeId: 1, value: "Ada" },
+        { ref: "e2", backendNodeId: 2, value: "Admin" },
+        { ref: "e3", backendNodeId: 3, value: "true" },
+      ],
+    }),
+  );
+  assert.equal(res.filled, 3);
+  assert.equal(
+    cdpCalls.filter((c) => c.method === "Runtime.callFunctionOn").length,
+    1,
+    "all 3 same-frame fields filled in 1 CDP call",
+  );
+
+  // Cross-frame fallback: batch rejects (different JS world) -> serial calls succeed for each field.
+  const crossCalls = [];
+  const crossWorker = loadWorker({
+    "debugger.sendCommand": async (_target, method, params) => {
+      crossCalls.push({ method, params });
+      if (method === "DOM.resolveNode") {
+        return { object: { objectId: "node-" + params.backendNodeId } };
+      }
+      if (method === "Runtime.callFunctionOn") {
+        if (String(params.functionDeclaration).includes("fillFormBatchFn")) {
+          throw new Error(
+            "Argument should belong to the same JavaScript world",
+          );
+        }
+        return { result: { value: { ok: true, kind: "text" } } };
+      }
+      return {};
+    },
+  });
+  const crossSess = crossWorker.makeSession();
+  const crossTab = crossWorker.makeTabState(1, "opened");
+  crossTab.attached = true;
+  crossTab.lastSnapshotEpoch = crossTab.domEpoch;
+  crossSess.tabs.set(1, crossTab);
+  const crossRes = crossRealm(
+    await crossWorker.handleFillForm(crossSess, 1, {
+      fields: [
+        { ref: "e1", backendNodeId: 1, value: "Ada" },
+        { ref: "e2", backendNodeId: 2, value: "Lovelace" },
+      ],
+    }),
+  );
+  assert.equal(crossRes.filled, 2);
+  assert.equal(
+    crossCalls.filter((c) => c.method === "Runtime.callFunctionOn").length,
+    3,
+    "1 failed batch + 2 serial fallbacks",
+  );
+});
+
+test("Batch 2: handleScreenshot uses native CDP clip.scale on unpinched 100%-zoom HiDPI viewports and keeps presenceKey", async () => {
+  const cdpCalls = [];
+  // Minimal valid 1280x720 PNG header (24 bytes: signature + IHDR length/type/w/h).
+  const fakePng = Buffer.alloc(32);
+  Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(
+    fakePng,
+    0,
+  );
+  fakePng.writeUInt32BE(13, 8);
+  fakePng.write("IHDR", 12, "ascii");
+  fakePng.writeUInt32BE(1280, 16);
+  fakePng.writeUInt32BE(720, 20);
+  const fakePngB64 = fakePng.toString("base64");
+
+  const worker = loadWorker({
+    "tabs.get": async (id) => ({
+      id,
+      active: true,
+      windowId: 1,
+      url: "https://hidpi.test/",
+      title: "HiDPI",
+    }),
+    "windows.get": async (id) => ({ id, state: "normal", focused: true }),
+    "debugger.sendCommand": async (_target, method, params) => {
+      cdpCalls.push({ method, params });
+      if (method === "Page.getLayoutMetrics") {
+        return {
+          cssVisualViewport: { zoom: 1, clientWidth: 1280, clientHeight: 720 },
+        };
+      }
+      if (method === "Runtime.evaluate") {
+        if (String(params.expression).includes("devicePixelRatio")) {
+          return {
+            result: {
+              value: {
+                dpr: 2,
+                sx: 0,
+                sy: 50,
+                href: "https://hidpi.test/",
+                iw: 1280,
+                ih: 720,
+                vs: 1,
+                vl: 0,
+                vt: 0,
+              },
+            },
+          };
+        }
+        return { result: { value: true } };
+      }
+      if (method === "Page.captureScreenshot") {
+        return { data: params.format === "webp" ? "UklGRg==" : fakePngB64 };
+      }
+      return {};
+    },
+  });
+  const session = worker.makeSession();
+  const tab = worker.makeTabState(1, "opened");
+  tab.attached = true;
+  tab.presenceKey = "initial-key";
+  tab.lastPresenceGen = session.commandGeneration;
+  session.tabs.set(1, tab);
+
+  const webp = crossRealm(
+    await worker.handleScreenshot(session, 1, { format: "webp", quality: 75 }),
+  );
+  assert.equal(webp.mimeType, "image/webp");
+  assert.equal(
+    tab.presenceKey,
+    "initial-key",
+    "successful hide/show preserves presenceKey",
+  );
+  const cap = cdpCalls.find((c) => c.method === "Page.captureScreenshot");
+  assert.equal(cap.params.format, "webp");
+  assert.equal(cap.params.quality, 75);
+  assert.equal(cap.params.optimizeForSpeed, true);
+  assert.deepEqual(crossRealm(cap.params.clip), {
+    x: 0,
+    y: 50,
+    width: 1280,
+    height: 720,
+    scale: 0.5,
+  });
+});
+
+test("Batch 2: occlusionAt fuses containment, root, and tag inspection into 1 callFunctionOn and skips viewportState when passed", async () => {
+  const cdpCalls = [];
+  const worker = loadWorker({
+    "debugger.sendCommand": async (_target, method, params) => {
+      cdpCalls.push({ method, params });
+      if (method === "DOM.getNodeForLocation") {
+        return { backendNodeId: 99 };
+      }
+      if (method === "DOM.resolveNode") {
+        return { object: { objectId: "hit-99" } };
+      }
+      if (method === "Runtime.callFunctionOn") {
+        return {
+          result: { value: { contained: false, root: false, tag: "div" } },
+        };
+      }
+      return {};
+    },
+  });
+  const occ = crossRealm(
+    await worker.occlusionAt(1, 50, 50, 42, {
+      view: {
+        ok: true,
+        dpr: 1,
+        scale: 1,
+        offsetX: 0,
+        offsetY: 0,
+        scrollX: 0,
+        scrollY: 0,
+      },
+      targetObj: "target-42",
+    }),
+  );
+  assert.equal(occ.occluded, true);
+  assert.equal(occ.by.tag, "div");
+  assert.equal(occ.by.root, false);
+  assert.equal(
+    cdpCalls.some((c) => c.method === "Runtime.evaluate"),
+    false,
+    "reuses passed view without calling viewportState",
+  );
+  assert.equal(
+    cdpCalls.some((c) => c.method === "DOM.describeNode"),
+    false,
+    "skips DOM.describeNode when fused call returns tag and root",
+  );
+  assert.equal(
+    cdpCalls.filter((c) => c.method === "DOM.resolveNode").length,
+    1,
+    "reuses targetObj and only resolves hit node",
+  );
 });

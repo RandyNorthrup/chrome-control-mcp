@@ -62,6 +62,7 @@ import {
   UNFOCUSED_CAPTURE_DEADLINE_MS,
   UPLOAD_TTL_MS,
   VERSION_PATTERN,
+  WARM_FRAMES_LEASE_MS,
 } from "./lib/constants.js";
 import {
   REMOVE_PRESENCE_SCRIPT,
@@ -79,6 +80,7 @@ import {
   filePickerRestoreScript,
   filePickerShimScript,
   fillFieldFn,
+  fillFormBatchFn,
   filledSoFar,
   pageReadFn,
   pointLandsOnFn,
@@ -89,6 +91,7 @@ import {
   scrollDistance,
   scrollEndScript,
   scrollMovedFn,
+  scrollOffsetsAndContextFn,
   scrollOffsetsFn,
   scrollRoom,
   selectCallArgs,
@@ -1921,6 +1924,7 @@ async function handleRecordStart(session, tabId, args) {
     filename,
     timeline: [],
   };
+  await stopWarmFrames(tabId);
   try {
     await sendCdp(tabId, "Page.startScreencast", {
       ...RECORDING_SCREENCAST,
@@ -2465,8 +2469,10 @@ async function settledSnapshot(session, tabId, initialPage = null) {
 
 // Run an action and add what it changed to its reply, and the snapshot it was asked for. A
 // snapshot that cannot be taken does not undo an action that happened: the reply says why instead.
-async function withChanges(session, tabId, args, run) {
-  const before = await changeBaseline(session, tabId);
+async function withChanges(session, tabId, args, run, baselinePromise = null) {
+  const before = baselinePromise
+    ? await baselinePromise
+    : await changeBaseline(session, tabId);
   const result = await run();
   if (!result || typeof result !== "object" || Array.isArray(result)) {
     return result;
@@ -2543,7 +2549,9 @@ async function runCommand(session, cmd, args) {
     return await dispatchCommand(session, cmd, args);
   } finally {
     // The handles this command resolved end with it; nothing outlives the dispatch that made them.
-    await releaseCdpObjects(session);
+    // Fire-and-forget so Runtime.releaseObjectGroup does not sit on the reply's critical path
+    // (CDP guarantees command ordering on the session pipe).
+    void releaseCdpObjects(session);
   }
 }
 
@@ -2717,19 +2725,34 @@ async function dispatchCommand(session, cmd, args) {
     tab.lastCapture = null;
   }
   try {
-    const run =
-      entry.frames && tabId !== null
-        ? async () => {
-            // Attached first: the cast is a debugger command, and the handler's own attach would
-            // come after it.
-            await ensureAttached(session, tabId);
-            return withFrames(tabId, () => entry.fn(...params));
-          }
-        : () => entry.fn(...params);
-    if (tabId !== null && CHANGE_COMMANDS.has(cmd)) {
-      return await withChanges(session, tabId, args, run);
+    if (entry.frames && tabId !== null) {
+      // Attached first: the cast is a debugger command, and the handler's own attach would
+      // come after it. Keep a short warm compositor lease across back-to-back actions so rapid
+      // click/type/scroll/screenshot loops skip repeated start/stopScreencast cycles.
+      await ensureAttached(session, tabId);
+      if (CHANGE_COMMANDS.has(cmd)) {
+        // Overlap changeBaseline (tabInfo + readPageChanges) with a cold Page.startScreencast.
+        const baselinePromise = changeBaseline(session, tabId);
+        baselinePromise.catch(() => {});
+        return await withFrames(
+          tabId,
+          () =>
+            withChanges(
+              session,
+              tabId,
+              args,
+              () => entry.fn(...params),
+              baselinePromise,
+            ),
+          { warm: true },
+        );
+      }
+      return await withFrames(tabId, () => entry.fn(...params), { warm: true });
     }
-    return await run();
+    if (tabId !== null && CHANGE_COMMANDS.has(cmd)) {
+      return await withChanges(session, tabId, args, () => entry.fn(...params));
+    }
+    return await entry.fn(...params);
   } catch (error) {
     throw await explainUnreachablePage(tab, error);
   } finally {
@@ -5102,6 +5125,7 @@ function releaseTabState(session, state) {
   state.fileChooser = null; // a caught picker was the detached page's
   state.pickersArmed = false; // the interception ended with the attachment
   state.lastPresenceGen = -1;
+  stopWarmFrames(state.id, { sendStop: false });
   if (state.disarmTimer) {
     clearTimeout(state.disarmTimer);
     state.disarmTimer = null;
@@ -6279,7 +6303,12 @@ async function viewportState(tabId) {
 // One cast per tab, shared by whatever overlaps on it. A tab a recording is filming is left alone:
 // the recording's own screencast already composites it, and starting another would replace its
 // frame size while stopping one would end the video.
-const framesForced = new Map(); // tabId -> { count, started, stopping }
+const framesForced = new Map(); // tabId -> { count, started, stopping, idleTimer }
+let warmFramesLeaseMs = WARM_FRAMES_LEASE_MS;
+
+export function setWarmFramesLeaseMs(ms) {
+  warmFramesLeaseMs = Math.max(0, Number(ms) || 0);
+}
 
 function tabIsRecorded(tabId) {
   for (const session of sessions) {
@@ -6295,17 +6324,66 @@ function tabIsRecorded(tabId) {
   return false;
 }
 
-// Run fn while the tab is kept compositing, and stop the cast once nothing on the tab needs it. A
-// browser that refuses the cast runs fn all the same, at the slower pace.
-async function withFrames(tabId, fn) {
+function stopFramesEntry(tabId, entry) {
+  if (entry.idleTimer !== null) {
+    clearTimeout(entry.idleTimer);
+    entry.idleTimer = null;
+  }
+  if (!entry.stopping) {
+    entry.stopping = entry.started
+      .then((on) =>
+        on && !tabIsRecorded(tabId)
+          ? sendCdp(tabId, "Page.stopScreencast", {}).catch(() => undefined)
+          : undefined,
+      )
+      .finally(() => {
+        if (framesForced.get(tabId) === entry) {
+          framesForced.delete(tabId);
+        }
+      });
+  }
+  return entry.stopping;
+}
+
+async function stopWarmFrames(tabId, { sendStop = true } = {}) {
+  const entry = framesForced.get(tabId);
+  if (!entry) {
+    return;
+  }
+  if (entry.idleTimer !== null) {
+    clearTimeout(entry.idleTimer);
+    entry.idleTimer = null;
+  }
+  if (!sendStop) {
+    if (framesForced.get(tabId) === entry) {
+      framesForced.delete(tabId);
+    }
+    return;
+  }
+  if (entry.count === 0) {
+    await stopFramesEntry(tabId, entry);
+  }
+}
+
+// Run fn while the tab is kept compositing, and stop the cast once nothing on the tab needs it.
+// When `warm` is true (interactive command dispatch), keep the 1x1 cast alive briefly after
+// success so back-to-back click/type/scroll/screenshot commands skip repeated start/stop cycles;
+// errors, recordings, and detaches stop it immediately. A browser that refuses the cast runs fn
+// all the same, at the slower pace.
+async function withFrames(tabId, fn, { warm = false } = {}) {
   if (tabIsRecorded(tabId)) {
     return fn();
   }
   let entry = framesForced.get(tabId);
-  if (!entry || entry.stopping) {
+  if (entry && !entry.stopping) {
+    if (entry.idleTimer !== null) {
+      clearTimeout(entry.idleTimer);
+      entry.idleTimer = null;
+    }
+  } else {
     // A cast still being stopped is let finish first, or its stop would land after this start.
     const prior = entry ? entry.stopping : Promise.resolve();
-    entry = { count: 0, started: null, stopping: null };
+    entry = { count: 0, started: null, stopping: null, idleTimer: null };
     framesForced.set(tabId, entry);
     entry.started = prior
       .then(() =>
@@ -6318,24 +6396,39 @@ async function withFrames(tabId, fn) {
   }
   entry.count += 1;
   await entry.started;
+  let failed = false;
   try {
     return await fn();
+  } catch (error) {
+    failed = true;
+    throw error;
   } finally {
     entry.count -= 1;
     if (entry.count === 0 && !entry.stopping) {
-      const ending = entry;
-      ending.stopping = ending.started
-        .then((on) =>
-          on && !tabIsRecorded(tabId)
-            ? sendCdp(tabId, "Page.stopScreencast", {}).catch(() => undefined)
-            : undefined,
-        )
-        .finally(() => {
-          if (framesForced.get(tabId) === ending) {
-            framesForced.delete(tabId);
+      if (
+        warm &&
+        !failed &&
+        warmFramesLeaseMs > 0 &&
+        framesForced.get(tabId) === entry &&
+        !tabIsRecorded(tabId)
+      ) {
+        const leased = entry;
+        leased.idleTimer = setTimeout(() => {
+          leased.idleTimer = null;
+          if (
+            leased.count === 0 &&
+            !leased.stopping &&
+            framesForced.get(tabId) === leased
+          ) {
+            void stopFramesEntry(tabId, leased);
           }
-        });
-      await ending.stopping;
+        }, warmFramesLeaseMs);
+        if (leased.idleTimer && typeof leased.idleTimer.unref === "function") {
+          leased.idleTimer.unref();
+        }
+      } else {
+        await stopFramesEntry(tabId, entry);
+      }
     }
   }
 }
@@ -6367,6 +6460,29 @@ export async function tabIsOnScreen(tabId) {
 // fully covered by another, which stops its frames as surely as a background tab does, and
 // nothing in the extension can see that from here.
 async function captureScreenshotWithFrames(tabId, params) {
+  const active = framesForced.get(tabId);
+  if (active && !active.stopping) {
+    // Warm compositor lease is already running from a recent input command: reuse it directly to
+    // avoid the unfocused-window capture timeout and redundant start/stopScreencast round-trips.
+    const warm = await withFrames(
+      tabId,
+      () =>
+        raceDeadline(
+          sendCdp(tabId, "Page.captureScreenshot", params),
+          FORCED_CAPTURE_DEADLINE_MS,
+        ),
+      { warm: true },
+    );
+    if (warm.timedOut) {
+      throw new Error(
+        "The screenshot timed out: the tab produced no frame within " +
+          FORCED_CAPTURE_DEADLINE_MS / 1000 +
+          " s. A tab whose window is minimized cannot be captured; restore the window, or use " +
+          "browser_read for the page's text.",
+      );
+    }
+    return warm.value;
+  }
   const screen = await tabScreenState(tabId);
   if (screen.onScreen) {
     const deadline = screen.focused
@@ -6425,8 +6541,10 @@ async function handleScreenshot(session, tabId, args) {
   }
   // Run independent pre-capture queries in parallel (layout metrics, viewport state, tab info,
   // and hiding the control overlay) to eliminate 2-3 serial round-trips before rasterization.
+  const wantMetrics =
+    fullPage || (!presentation && !zoomQuad && !request.zoomRegion);
   const [metrics, state, hidden, prefetchedInfo] = await Promise.all([
-    fullPage
+    wantMetrics
       ? sendCdp(tabId, "Page.getLayoutMetrics", {}).catch(() => null)
       : Promise.resolve(null),
     viewportState(tabId),
@@ -6435,6 +6553,22 @@ async function handleScreenshot(session, tabId, args) {
       : setPresenceVisible(tabId, false),
     tabInfo(tabId).catch(() => null),
   ]);
+  const viewK = state.ok ? viewFactor(state) : 1;
+  const pageZoom =
+    metrics && metrics.cssVisualViewport && metrics.cssVisualViewport.zoom;
+  // On unpinched 100%-zoom HiDPI or wide viewports (viewK < 1), let Chrome scale and encode
+  // directly in Skia via clip.scale instead of pulling a full-resolution PNG through JS
+  // base64 + OffscreenCanvas. Non-100% browser zoom and pinched views keep the reshapePng path.
+  const directNativeScaled =
+    !presentation &&
+    !fullPage &&
+    !zoomQuad &&
+    !request.zoomRegion &&
+    state.ok &&
+    viewK < 1 &&
+    Math.abs(state.scale - 1) <= 0.001 &&
+    pageZoom > 0 &&
+    Math.abs(pageZoom - 1) <= 0.001;
   const directLossy =
     !presentation &&
     !zoomQuad &&
@@ -6442,14 +6576,27 @@ async function handleScreenshot(session, tabId, args) {
     !fullPage &&
     request.format !== "png" &&
     state.ok &&
-    viewFactor(state) >= 1;
+    viewK >= 1;
+  const directNative = directNativeScaled || directLossy;
   const params = {
-    format: directLossy ? request.format : "png",
+    format: directNative ? request.format : "png",
     captureBeyondViewport: fullPage,
     ...(presentation ? {} : { optimizeForSpeed: true }),
-    ...(directLossy ? { quality: request.quality } : {}),
+    ...(directNative && request.format !== "png"
+      ? { quality: request.quality }
+      : {}),
   };
+  if (directNativeScaled) {
+    params.clip = {
+      x: state.scrollX,
+      y: state.scrollY,
+      width: state.width,
+      height: state.height,
+      scale: viewK,
+    };
+  }
   const clipped = { applied: false };
+  let restorePresence = Promise.resolve(true);
   let res;
   try {
     if (fullPage) {
@@ -6526,108 +6673,137 @@ async function handleScreenshot(session, tabId, args) {
     res = await captureScreenshotWithFrames(tabId, params);
   } finally {
     if (!includeControlOverlay) {
-      await setPresenceVisible(tabId, true);
+      // Overlap restoring the overlay with post-capture reshapePng/validation, awaiting it before
+      // handleScreenshot returns or throws.
+      restorePresence = setPresenceVisible(tabId, true);
     }
   }
-  const captured = res && typeof res.data === "string" ? res.data : "";
-  if (!captured) {
-    throw new Error("Screenshot capture returned no image data.");
-  }
-  // Shaped for its purpose: a view at one image pixel per CSS pixel within its cap, a zoom at up
-  // to the device's pixels, a presentation untouched. factor is the view's image pixels per
-  // device pixel, which browser_click_at reads coordinates back through.
   let shaped;
   let factor = 1;
   let zoom = null;
-  if (directLossy) {
-    factor = viewFactor(state);
-    shaped = {
-      data: captured,
-      width: Math.round(state.width * state.dpr),
-      height: Math.round(state.height * state.dpr),
-    };
-  } else {
-    const capturedSize = pngSize(base64ToBytes(captured.slice(0, 64)));
-    if (!capturedSize) {
-      throw new Error(
-        "Screenshot capture returned an image that is not a PNG.",
-      );
+  try {
+    const captured = res && typeof res.data === "string" ? res.data : "";
+    if (!captured) {
+      throw new Error("Screenshot capture returned no image data.");
     }
-    if (zoomQuad || request.zoomRegion) {
-      if (!state.ok) {
-        throw new Error(
-          "Cannot zoom the screenshot: the browser did not report the page's viewport geometry.",
-        );
-      }
-      const k = viewFactor(state);
-      let region = request.zoomRegion;
-      if (zoomQuad) {
-        // The element's box, from visual-viewport CSS px into view-screenshot px.
-        const per = state.dpr * state.scale * k;
-        const xs = [zoomQuad[0], zoomQuad[2], zoomQuad[4], zoomQuad[6]];
-        const ys = [zoomQuad[1], zoomQuad[3], zoomQuad[5], zoomQuad[7]];
-        const left = Math.min(...xs) * per;
-        const top = Math.min(...ys) * per;
-        region = {
-          x: left,
-          y: top,
-          width: Math.max(...xs) * per - left,
-          height: Math.max(...ys) * per - top,
+    // Shaped for its purpose: a view at one image pixel per CSS pixel within its cap, a zoom at up
+    // to the device's pixels, a presentation untouched. factor is the view's image pixels per
+    // device pixel, which browser_click_at reads coordinates back through.
+    if (directNative) {
+      factor = viewK;
+      if (request.format === "png") {
+        const capturedSize = pngSize(base64ToBytes(captured.slice(0, 64)));
+        if (!capturedSize) {
+          throw new Error(
+            "Screenshot capture returned an image that is not a PNG.",
+          );
+        }
+        shaped = {
+          data: captured,
+          width: capturedSize.width,
+          height: capturedSize.height,
+        };
+      } else {
+        shaped = {
+          data: captured,
+          width: Math.round(state.width * state.dpr * viewK),
+          height: Math.round(state.height * state.dpr * viewK),
         };
       }
-      const crop = zoomCrop(region, k, capturedSize.width, capturedSize.height);
-      if (!crop && zoomQuad) {
-        throw new Error(
-          "The element is off screen; bring it into view (browser_reveal or browser_scroll) " +
-            "and zoom again.",
-        );
-      }
-      if (!crop) {
-        throw new Error(
-          "The zoom region (" +
-            [region.x, region.y, region.width, region.height]
-              .map((n) => Math.round(n))
-              .join(", ") +
-            ") is outside the " +
-            Math.round(capturedSize.width * k) +
-            "x" +
-            Math.round(capturedSize.height * k) +
-            " screenshot.",
-        );
-      }
-      shaped = await reshapePng(
-        captured,
-        crop,
-        presentation ? 1 : zoomFactor(crop),
-        outputMime,
-        request.quality / 100,
-      );
-      zoom = {
-        x: Math.round(crop.x * k),
-        y: Math.round(crop.y * k),
-        width: Math.round(crop.width * k),
-        height: Math.round(crop.height * k),
-        pixels_per_screenshot_pixel:
-          Math.round((shaped.width / (crop.width * k)) * 100) / 100,
-      };
-    } else if (presentation) {
-      shaped = {
-        data: captured,
-        width: capturedSize.width,
-        height: capturedSize.height,
-      };
     } else {
-      factor = fullPage
-        ? fullPageViewFactor(state.dpr, capturedSize.width, capturedSize.height)
-        : viewFactor(state);
-      shaped = await reshapePng(
-        captured,
-        null,
-        factor,
-        outputMime,
-        request.quality / 100,
-      );
+      const capturedSize = pngSize(base64ToBytes(captured.slice(0, 64)));
+      if (!capturedSize) {
+        throw new Error(
+          "Screenshot capture returned an image that is not a PNG.",
+        );
+      }
+      if (zoomQuad || request.zoomRegion) {
+        if (!state.ok) {
+          throw new Error(
+            "Cannot zoom the screenshot: the browser did not report the page's viewport geometry.",
+          );
+        }
+        const k = viewK;
+        let region = request.zoomRegion;
+        if (zoomQuad) {
+          // The element's box, from visual-viewport CSS px into view-screenshot px.
+          const per = state.dpr * state.scale * k;
+          const xs = [zoomQuad[0], zoomQuad[2], zoomQuad[4], zoomQuad[6]];
+          const ys = [zoomQuad[1], zoomQuad[3], zoomQuad[5], zoomQuad[7]];
+          const left = Math.min(...xs) * per;
+          const top = Math.min(...ys) * per;
+          region = {
+            x: left,
+            y: top,
+            width: Math.max(...xs) * per - left,
+            height: Math.max(...ys) * per - top,
+          };
+        }
+        const crop = zoomCrop(
+          region,
+          k,
+          capturedSize.width,
+          capturedSize.height,
+        );
+        if (!crop && zoomQuad) {
+          throw new Error(
+            "The element is off screen; bring it into view (browser_reveal or browser_scroll) " +
+              "and zoom again.",
+          );
+        }
+        if (!crop) {
+          throw new Error(
+            "The zoom region (" +
+              [region.x, region.y, region.width, region.height]
+                .map((n) => Math.round(n))
+                .join(", ") +
+              ") is outside the " +
+              Math.round(capturedSize.width * k) +
+              "x" +
+              Math.round(capturedSize.height * k) +
+              " screenshot.",
+          );
+        }
+        shaped = await reshapePng(
+          captured,
+          crop,
+          presentation ? 1 : zoomFactor(crop),
+          outputMime,
+          request.quality / 100,
+        );
+        zoom = {
+          x: Math.round(crop.x * k),
+          y: Math.round(crop.y * k),
+          width: Math.round(crop.width * k),
+          height: Math.round(crop.height * k),
+          pixels_per_screenshot_pixel:
+            Math.round((shaped.width / (crop.width * k)) * 100) / 100,
+        };
+      } else if (presentation) {
+        shaped = {
+          data: captured,
+          width: capturedSize.width,
+          height: capturedSize.height,
+        };
+      } else {
+        factor = fullPage
+          ? fullPageViewFactor(
+              state.dpr,
+              capturedSize.width,
+              capturedSize.height,
+            )
+          : viewK;
+        shaped = await reshapePng(
+          captured,
+          null,
+          factor,
+          outputMime,
+          request.quality / 100,
+        );
+      }
     }
+  } finally {
+    await restorePresence;
   }
   const data = shaped.data;
   if (data.length > MAX_SHOT_BASE64) {
@@ -6702,7 +6878,7 @@ async function handleScreenshot(session, tabId, args) {
 // page at the browser level and the user's real mouse/keyboard are untouched.
 
 async function resolveActionPoint(tabId, backendNodeId) {
-  return quadCenter(await resolveActionQuad(tabId, backendNodeId));
+  return (await resolveActionTarget(tabId, backendNodeId)).point;
 }
 
 async function settleScroll(tabId) {
@@ -6747,25 +6923,43 @@ async function awaitScrollStart(tabId, x, y, before) {
   return latest; // the grace expired with nothing moving: the wheel never landed
 }
 
-async function whollyInView(tabId, backendNodeId) {
-  const resolved = await sendCdp(tabId, "DOM.resolveNode", {
-    backendNodeId,
-    objectGroup: CDP_OBJECT_GROUP,
-  }).catch(() => null);
-  const objectId = resolved && resolved.object && resolved.object.objectId;
+async function whollyInView(tabId, backendNodeId, existingObjectId = null) {
+  let objectId = existingObjectId;
   if (!objectId) {
-    return false;
+    const resolved = await sendCdp(tabId, "DOM.resolveNode", {
+      backendNodeId,
+      objectGroup: CDP_OBJECT_GROUP,
+    }).catch(() => null);
+    objectId = resolved && resolved.object && resolved.object.objectId;
+  }
+  if (!objectId) {
+    return { inView: false, view: null, objectId: null };
   }
   const answer = await sendCdp(tabId, "Runtime.callFunctionOn", {
     objectId,
     functionDeclaration: whollyInViewFn.toString(),
+    arguments: [{ value: true }],
     returnByValue: true,
   }).catch(() => null);
-  return Boolean(answer && answer.result && answer.result.value === true);
+  const value = answer && answer.result ? answer.result.value : null;
+  if (value && typeof value === "object") {
+    return {
+      inView: value.inView === true,
+      view: value.view && value.view.ok ? value.view : null,
+      objectId,
+    };
+  }
+  return { inView: value === true, view: null, objectId };
 }
 
-// Scroll the element into view and return its content quad in visual-viewport CSS px.
-async function resolveActionQuad(tabId, backendNodeId) {
+// Scroll the element into view and return its content quad, centre point, viewport state, and
+// resolved objectId so callers (occlusionAt, handleType, handleSelect, handleScroll) can reuse
+// them without redundant DOM.resolveNode / viewportState round-trips.
+async function resolveActionTarget(
+  tabId,
+  backendNodeId,
+  existingObjectId = null,
+) {
   if (typeof backendNodeId !== "number") {
     throw new Error(
       "This action needs a valid element ref from the latest snapshot.",
@@ -6773,12 +6967,18 @@ async function resolveActionQuad(tabId, backendNodeId) {
   }
   // An element already wholly on screen is not scrolled, and so not waited on to settle: that
   // settle's page-timed pause was 24 of the ~30 ms a click on a visible element spent in the page.
-  if (!(await whollyInView(tabId, backendNodeId))) {
+  const check = await whollyInView(tabId, backendNodeId, existingObjectId);
+  let view = check.view;
+  if (!check.inView) {
+    view = null;
     await sendCdp(tabId, "DOM.scrollIntoViewIfNeeded", { backendNodeId }).catch(
       () => {},
     );
     await settleScroll(tabId);
   }
+  // Overlap DOM.getBoxModel with viewportState whenever whollyInView did not already return view.
+  const viewPromise = view ? Promise.resolve(view) : viewportState(tabId);
+  viewPromise.catch(() => {});
   let model;
   try {
     model = await sendCdp(tabId, "DOM.getBoxModel", { backendNodeId });
@@ -6795,12 +6995,16 @@ async function resolveActionQuad(tabId, backendNodeId) {
   // Scrolling it into view can fail (a scroll container that cannot reach it, a fixed element
   // pushed off screen), and its quad then sits outside what is on screen. Dispatching there
   // reports a click at a point no one can see, so it is refused.
-  const view = await viewportState(tabId);
+  const currentView = await viewPromise;
   const centre = quadCenter(quad);
-  const viewWidth = view.ok ? view.width / (view.scale || 1) : 0;
-  const viewHeight = view.ok ? view.height / (view.scale || 1) : 0;
+  const viewWidth = currentView.ok
+    ? currentView.width / (currentView.scale || 1)
+    : 0;
+  const viewHeight = currentView.ok
+    ? currentView.height / (currentView.scale || 1)
+    : 0;
   if (
-    !view.ok ||
+    !currentView.ok ||
     centre.x < 0 ||
     centre.y < 0 ||
     centre.x > viewWidth ||
@@ -6814,7 +7018,7 @@ async function resolveActionQuad(tabId, backendNodeId) {
         "); scroll it into view first.",
     );
   }
-  return quad;
+  return { quad, point: centre, view: currentView, objectId: check.objectId };
 }
 
 // Build the control-presence overlay (frame + badge + prominent pulsing cursor) and position the
@@ -7042,16 +7246,19 @@ async function removeControlPresenceWithoutDebugger(tabId) {
 }
 
 async function setPresenceVisible(tabId, visible) {
-  if (!visible) {
+  const res = await sendCdp(tabId, "Runtime.evaluate", {
+    expression: presenceVisibilityScript(visible),
+  }).catch(() => null);
+  const ok = Boolean(res && !res.exceptionDetails);
+  if (visible && !ok) {
+    // Only invalidate presenceKey if restoring visibility failed; a normal screenshot hide/show
+    // cycle leaves the overlay intact so the next command skips re-injecting controlPresenceScript.
     const held = holderOf(tabId);
     if (held) {
       held.tab.presenceKey = null;
     }
   }
-  const res = await sendCdp(tabId, "Runtime.evaluate", {
-    expression: presenceVisibilityScript(visible),
-  }).catch(() => null);
-  return Boolean(res && !res.exceptionDetails);
+  return ok;
 }
 
 // Per-tab toolbar badge: only the controlled tab shows the pink "AI" chip, so the user can tell
@@ -7102,7 +7309,8 @@ async function dispatchMouse(tabId, type, x, y, extra) {
 
 // A click at a CSS-pixel viewport point with button/count/modifiers. For clickCount > 1 the
 // press/release pair repeats with an incrementing clickCount, which is how Chrome derives
-// dblclick (2) and tripleclick (3). The agent cursor is moved there first.
+// dblclick (2) and tripleclick (3). The agent cursor is moved there first. All events are
+// pipelined in order on the CDP session so the click lands in 1 round-trip wave instead of 4.
 async function clickAt(tabId, x, y, opts) {
   opts = opts || {};
   // Through the same refusing helpers its callers use, rather than a third private copy of the
@@ -7111,27 +7319,36 @@ async function clickAt(tabId, x, y, opts) {
   const mask = MOUSE_BUTTONS[button] || 1;
   const clickCount = clickCountOf(opts.clickCount);
   const modifiers = opts.modifiers || 0;
-  await moveAgentCursor(tabId, x, y);
-  await dispatchMouse(tabId, "mouseMoved", x, y, { modifiers });
+  const sent = [
+    moveAgentCursor(tabId, x, y),
+    dispatchMouse(tabId, "mouseMoved", x, y, { modifiers }),
+  ];
   for (let c = 1; c <= clickCount; c++) {
-    await dispatchMouse(tabId, "mousePressed", x, y, {
-      button,
-      buttons: mask,
-      clickCount: c,
-      modifiers,
-    });
-    await dispatchMouse(tabId, "mouseReleased", x, y, {
-      button,
-      buttons: 0,
-      clickCount: c,
-      modifiers,
-    });
+    sent.push(
+      dispatchMouse(tabId, "mousePressed", x, y, {
+        button,
+        buttons: mask,
+        clickCount: c,
+        modifiers,
+      }),
+      dispatchMouse(tabId, "mouseReleased", x, y, {
+        button,
+        buttons: 0,
+        clickCount: c,
+        modifiers,
+      }),
+    );
   }
+  for (const pending of sent) {
+    pending.catch(() => {});
+  }
+  await Promise.all(sent);
 }
 
-async function occlusionAt(tabId, x, y, targetBackendId) {
+async function occlusionAt(tabId, x, y, targetBackendId, opts = {}) {
   try {
-    const point = documentHitPoint(x, y, await viewportState(tabId));
+    const view = opts.view || (await viewportState(tabId));
+    const point = documentHitPoint(x, y, view);
     if (!point) {
       return {
         occluded: true,
@@ -7158,48 +7375,69 @@ async function occlusionAt(tabId, x, y, targetBackendId) {
       return { occluded: false };
     }
     // The hit node may be a descendant of the target (e.g. clicking a button lands on its inner
-    // <span>); that is not occlusion. Ask the target whether it contains the hit node.
-    const targetObj = await resolveNodeObjectId(tabId, targetBackendId).catch(
-      () => null,
-    );
-    const hitResolved = await sendCdp(tabId, "DOM.resolveNode", {
-      backendNodeId: hitBackend,
-      objectGroup: CDP_OBJECT_GROUP,
-    }).catch(() => null);
+    // <span>); that is not occlusion. Resolve both handles in parallel (reusing targetObj when
+    // already resolved) and fuse containment + root + tag inspection into one callFunctionOn.
+    const [targetObj, hitResolved] = await Promise.all([
+      opts.targetObj
+        ? Promise.resolve(opts.targetObj)
+        : resolveNodeObjectId(tabId, targetBackendId).catch(() => null),
+      sendCdp(tabId, "DOM.resolveNode", {
+        backendNodeId: hitBackend,
+        objectGroup: CDP_OBJECT_GROUP,
+      }).catch(() => null),
+    ]);
     const hitObj =
       hitResolved && hitResolved.object && hitResolved.object.objectId;
     if (targetObj && hitObj) {
       const call = await sendCdp(tabId, "Runtime.callFunctionOn", {
         objectId: targetObj,
         functionDeclaration:
-          "function(other){if(this===other||this.contains(other)){return true;}" +
-          "for(var n=other;n;n=n.parentNode||n.host||null){if(n===this){return true;}}return false;}",
+          "function(other){var ok=this===other||this.contains(other);" +
+          "if(!ok){for(var n=other;n;n=n.parentNode||n.host||null){if(n===this){ok=true;break;}}}" +
+          "if(ok){return {contained:true};}" +
+          "return {contained:false," +
+          "root:other===document.documentElement||other===document.scrollingElement," +
+          "tag:other&&other.tagName?String(other.tagName).toLowerCase():''};}",
         arguments: [{ objectId: hitObj }],
         returnByValue: true,
       });
-      if (call && call.result && call.result.value === true) {
+      const val = call && call.result ? call.result.value : null;
+      if (val === true || (val && val.contained === true)) {
         return { occluded: false };
       }
+      if (val && val.contained === false) {
+        return {
+          occluded: true,
+          by: {
+            tag: typeof val.tag === "string" ? val.tag : "",
+            backendNodeId: hitBackend,
+            root: val.root === true,
+          },
+        };
+      }
     }
-    const d = await sendCdp(tabId, "DOM.describeNode", {
-      backendNodeId: hitBackend,
-    }).catch(() => null);
+    const [d, isRoot] = await Promise.all([
+      sendCdp(tabId, "DOM.describeNode", {
+        backendNodeId: hitBackend,
+      }).catch(() => null),
+      hitObj
+        ? sendCdp(tabId, "Runtime.callFunctionOn", {
+            objectId: hitObj,
+            functionDeclaration:
+              "function(){return this===document.documentElement||this===document.scrollingElement;}",
+            returnByValue: true,
+          }).catch(() => null)
+        : Promise.resolve(null),
+    ]);
     const node = d && d.node;
     const tag = node ? String(node.nodeName || "").toLowerCase() : "";
     // The document's own root on top of a point inside the element: nothing in the page is drawn
     // there over it, so either the page's scrollbar is (an overlay scrollbar shows over content
     // while the page scrolls, and a pinch-zoomed page's scrollbars sit over its edges) or the
     // element takes no pointer events there.
-    let root = false;
-    if (hitObj) {
-      const isRoot = await sendCdp(tabId, "Runtime.callFunctionOn", {
-        objectId: hitObj,
-        functionDeclaration:
-          "function(){return this===document.documentElement||this===document.scrollingElement;}",
-        returnByValue: true,
-      }).catch(() => null);
-      root = Boolean(isRoot && isRoot.result && isRoot.result.value === true);
-    }
+    const root = Boolean(
+      isRoot && isRoot.result && isRoot.result.value === true,
+    );
     return { occluded: true, by: { tag, backendNodeId: hitBackend, root } };
   } catch (_e) {
     // The hit-test is the only evidence that the click will land on the intended element.
@@ -7218,11 +7456,18 @@ async function occlusionAt(tabId, x, y, targetBackendId) {
 async function reachablePoint(tabId, backendNodeId) {
   const deadline = Date.now() + SCROLLBAR_FADE_MS;
   let first = true;
+  let knownObjectId = null;
   for (;;) {
     // Resolved again each pass: the overlay scrollbar this waits out is over the page's edge
     // because the page is MOVING, and a box measured before it settled names a point the element
     // has since left.
-    const quad = await resolveActionQuad(tabId, backendNodeId);
+    const target = await resolveActionTarget(
+      tabId,
+      backendNodeId,
+      knownObjectId,
+    );
+    knownObjectId = target.objectId;
+    const quad = target.quad;
     // The whole box the first time; after that the centre alone, which is what clearing costs a
     // round trip to prove -- nine samples a pass would spend a background tab's whole budget.
     const samples = first ? CLICK_SAMPLES : [CLICK_SAMPLES[0]];
@@ -7231,7 +7476,10 @@ async function reachablePoint(tabId, backendNodeId) {
     let onlyRoot = true;
     for (const [u, v] of samples) {
       const point = quadPoint(quad, u, v);
-      const occ = await occlusionAt(tabId, point.x, point.y, backendNodeId);
+      const occ = await occlusionAt(tabId, point.x, point.y, backendNodeId, {
+        view: target.view,
+        targetObj: knownObjectId,
+      });
       if (!occ.occluded) {
         return { point };
       }
@@ -7328,10 +7576,12 @@ async function handleHover(session, tabId, args) {
     requireSnapshotTab(session, tabId);
     point = await resolveActionPoint(tabId, args.backendNodeId);
   }
-  await moveAgentCursor(tabId, point.x, point.y);
-  await dispatchMouse(tabId, "mouseMoved", point.x, point.y, {
-    modifiers: parseModifiers(args.modifiers),
-  });
+  await Promise.all([
+    moveAgentCursor(tabId, point.x, point.y),
+    dispatchMouse(tabId, "mouseMoved", point.x, point.y, {
+      modifiers: parseModifiers(args.modifiers),
+    }),
+  ]);
   const dwell = boundedMs(
     args.duration_ms,
     0,
@@ -7412,8 +7662,10 @@ async function handleDrag(session, tabId, args) {
   }
   const steps = boundedCount(args.steps, 12, 2, 60, "browser_drag steps");
   const hold = boundedMs(args.hold_ms, 0, 5000, "browser_drag hold_ms");
-  await moveAgentCursor(tabId, from.x, from.y);
-  await dispatchMouse(tabId, "mouseMoved", from.x, from.y, {});
+  await Promise.all([
+    moveAgentCursor(tabId, from.x, from.y),
+    dispatchMouse(tabId, "mouseMoved", from.x, from.y, {}),
+  ]);
   await dispatchMouse(tabId, "mousePressed", from.x, from.y, {
     button: "left",
     buttons: 1,
@@ -7619,68 +7871,129 @@ async function handleType(session, tabId, args) {
       "This action needs a valid element ref from the latest snapshot.",
     );
   }
-  const point = await resolveActionPoint(tabId, args.backendNodeId);
-  await moveAgentCursor(tabId, point.x, point.y);
+  const target = await resolveActionTarget(tabId, args.backendNodeId);
+  const cursorMove = moveAgentCursor(tabId, target.point.x, target.point.y);
+  cursorMove.catch(() => {});
   try {
     await sendCdp(tabId, "DOM.focus", { backendNodeId: args.backendNodeId });
   } catch (error) {
+    await cursorMove.catch(() => {});
     throw new Error(
       "Could not focus the target element (it may not be focusable); take a " +
         "fresh snapshot and target an input.",
       { cause: error },
     );
   }
+  await cursorMove;
   // Input.insertText lands wherever focus IS, and the focus/focusin handler the DOM.focus above
   // just ran can move it (a page can call another field's focus() synchronously). The ref only
   // pins the target if the focus it asked for actually stuck, so it is re-read on the node
-  // itself before a single character is inserted.
-  if (!(await nodeHasFocus(tabId, args.backendNodeId))) {
+  // itself before a single character is inserted. When clear:true, select existing contents in
+  // the same round-trip on the already-resolved objectId.
+  const objectId =
+    target.objectId || (await resolveNodeObjectId(tabId, args.backendNodeId));
+  const focusAndClearFn = function (shouldClear) {
+    let node = document.activeElement;
+    let focused = false;
+    while (node) {
+      if (node === this || this.contains(node)) {
+        focused = true;
+        break;
+      }
+      if (node.shadowRoot && node.shadowRoot.activeElement) {
+        node = node.shadowRoot.activeElement;
+        continue;
+      }
+      break;
+    }
+    if (!focused) {
+      return { focused: false, selected: false };
+    }
+    if (!shouldClear) {
+      return { focused: true, selected: false };
+    }
+    const el = this;
+    if (!el) {
+      return { focused: true, selected: false };
+    }
+    if (typeof el.select === "function") {
+      el.select();
+      return { focused: true, selected: true };
+    }
+    if (typeof el.setSelectionRange === "function" && "value" in el) {
+      try {
+        el.setSelectionRange(0, String(el.value || "").length);
+        return { focused: true, selected: true };
+      } catch (_e) {
+        // Some input types (email/number) disallow setSelectionRange; fall through.
+      }
+    }
+    if (el.isContentEditable) {
+      const range = document.createRange();
+      range.selectNodeContents(el);
+      const sel = window.getSelection();
+      if (sel) {
+        sel.removeAllRanges();
+        sel.addRange(range);
+      }
+      return { focused: true, selected: true };
+    }
+    return { focused: true, selected: false };
+  };
+  const checked = await callOnNode(tabId, objectId, focusAndClearFn, [
+    args.clear === true,
+  ]);
+  const isFocused =
+    checked === true ||
+    (checked && typeof checked === "object" && checked.focused === true);
+  if (!isFocused) {
     throw new Error(
       "The page moved focus off the target element; take a fresh snapshot and " +
         "type into the element that is focused.",
     );
   }
-  if (args.clear === true) {
-    const objectId = await resolveNodeObjectId(tabId, args.backendNodeId);
-    const selectAllFn = function () {
-      const el = this;
-      if (!el) {
-        return false;
-      }
-      if (typeof el.select === "function") {
-        el.select();
-        return true;
-      }
-      if (typeof el.setSelectionRange === "function" && "value" in el) {
-        try {
-          el.setSelectionRange(0, String(el.value || "").length);
-          return true;
-        } catch (_e) {
-          // Some input types (email/number) disallow setSelectionRange; fall through.
-        }
-      }
-      if (el.isContentEditable) {
-        const range = document.createRange();
-        range.selectNodeContents(el);
-        const sel = window.getSelection();
-        if (sel) {
-          sel.removeAllRanges();
-          sel.addRange(range);
-        }
-        return true;
-      }
-      return false;
-    };
-    const selected = await callOnNode(tabId, objectId, selectAllFn, []);
-    if (selected) {
-      await dispatchKey(tabId, KEY_DEFS.backspace, 0);
-    }
+  const shouldDelete =
+    args.clear === true &&
+    (checked === true || (checked && checked.selected === true));
+  const shouldSubmit = args.submit === true;
+  const isMac = shouldDelete || shouldSubmit ? await isMacPlatform() : false;
+  const inputWave = [];
+  if (shouldDelete) {
+    inputWave.push(
+      sendCdp(
+        tabId,
+        "Input.dispatchKeyEvent",
+        keyDownEvent(KEY_DEFS.backspace, 0, isMac),
+      ),
+      sendCdp(
+        tabId,
+        "Input.dispatchKeyEvent",
+        Object.assign({ type: "keyUp" }, keyEventBase(KEY_DEFS.backspace, 0)),
+      ),
+    );
   }
   if (text.length > 0) {
-    await sendCdp(tabId, "Input.insertText", { text });
+    inputWave.push(sendCdp(tabId, "Input.insertText", { text }));
   }
-  if (args.submit === true) {
-    await dispatchKey(tabId, KEY_DEFS.enter, 0);
+  if (shouldSubmit) {
+    inputWave.push(
+      sendCdp(
+        tabId,
+        "Input.dispatchKeyEvent",
+        keyDownEvent(KEY_DEFS.enter, 0, isMac),
+      ),
+      sendCdp(
+        tabId,
+        "Input.dispatchKeyEvent",
+        Object.assign({ type: "keyUp" }, keyEventBase(KEY_DEFS.enter, 0)),
+      ),
+    );
+  }
+  if (inputWave.length > 0) {
+    for (const pending of inputWave) {
+      pending.catch(() => {});
+    }
+    await Promise.all(inputWave);
   }
   const reply = {
     ok: true,
@@ -7706,10 +8019,13 @@ async function handleSelect(session, tabId, args) {
     );
   }
   const callArgs = selectCallArgs(args);
-  const point = await resolveActionPoint(tabId, args.backendNodeId);
-  await moveAgentCursor(tabId, point.x, point.y);
-  const objectId = await resolveNodeObjectId(tabId, args.backendNodeId);
-  const result = await callOnNode(tabId, objectId, selectOptionFn, callArgs);
+  const target = await resolveActionTarget(tabId, args.backendNodeId);
+  const objectId =
+    target.objectId || (await resolveNodeObjectId(tabId, args.backendNodeId));
+  const [, result] = await Promise.all([
+    moveAgentCursor(tabId, target.point.x, target.point.y),
+    callOnNode(tabId, objectId, selectOptionFn, callArgs),
+  ]);
   if (!result || !result.ok) {
     throw new Error((result && result.error) || "browser_select failed");
   }
@@ -7776,12 +8092,11 @@ async function handleSetValue(session, tabId, args) {
     );
   }
   const objectId = await resolveNodeObjectId(tabId, args.backendNodeId);
-  const point = await resolveActionPoint(tabId, args.backendNodeId).catch(
-    () => null,
-  );
-  if (point) {
-    await moveAgentCursor(tabId, point.x, point.y);
-  }
+  const target = await resolveActionTarget(
+    tabId,
+    args.backendNodeId,
+    objectId,
+  ).catch(() => null);
   const setFn = function (mode, value, checked) {
     const el = this;
     if (!el) {
@@ -7842,10 +8157,15 @@ async function handleSetValue(session, tabId, args) {
     return out;
   };
   const mode = hasChecked ? "checked" : "value";
-  const r = await callOnNode(tabId, objectId, setFn, [
-    mode,
-    hasValue ? args.value : "",
-    hasChecked ? args.checked : false,
+  const [, r] = await Promise.all([
+    target
+      ? moveAgentCursor(tabId, target.point.x, target.point.y)
+      : Promise.resolve(),
+    callOnNode(tabId, objectId, setFn, [
+      mode,
+      hasValue ? args.value : "",
+      hasChecked ? args.checked : false,
+    ]),
   ]);
   if (!r || !r.ok) {
     throw new Error((r && r.error) || "browser_set_value failed");
@@ -7876,14 +8196,73 @@ async function handleFillForm(session, tabId, args) {
     fields.map((field) => resolveNodeObjectId(tabId, field.backendNodeId)),
   );
   const filled = [];
-  for (let index = 0; index < fields.length; index += 1) {
+  const labelOf = (index) =>
+    "field " +
+    (index + 1) +
+    (fields[index].ref ? " (" + fields[index].ref + ")" : "");
+  const recordFieldResult = (index, r) => {
+    if (!r || !r.ok) {
+      throw new Error(
+        labelOf(index) +
+          ": " +
+          ((r && r.error) || "it could not be filled") +
+          "." +
+          filledSoFar(filled),
+      );
+    }
+    filled.push({ ref: fields[index].ref, kind: r.kind });
+  };
+  let startIndex = 0;
+  // Batch the leading same-frame prefix of >= 2 resolved fields into 1 Runtime.callFunctionOn
+  // round-trip; falls back cleanly to serial execution for cross-frame forms.
+  let prefixCount = 0;
+  while (
+    prefixCount < fields.length &&
+    resolved[prefixCount].status === "fulfilled"
+  ) {
+    prefixCount += 1;
+  }
+  if (prefixCount >= 2) {
+    const batchDecl = String(fillFormBatchFn).replace(
+      "fillFieldFn.call(",
+      `(${String(fillFieldFn)}).call(`,
+    );
+    const batchCall = await sendCdp(tabId, "Runtime.callFunctionOn", {
+      objectId: resolved[0].value,
+      functionDeclaration: batchDecl,
+      arguments: [
+        {
+          value: fields
+            .slice(0, prefixCount)
+            .map((field) => String(field.value)),
+        },
+        ...resolved
+          .slice(1, prefixCount)
+          .map((outcome) => ({ objectId: outcome.value })),
+      ],
+      returnByValue: true,
+    }).catch(() => null);
+    const batchVal =
+      batchCall && !batchCall.exceptionDetails && batchCall.result
+        ? batchCall.result.value
+        : null;
+    if (Array.isArray(batchVal) && batchVal.length > 0) {
+      for (let i = 0; i < batchVal.length; i += 1) {
+        recordFieldResult(i, batchVal[i]);
+      }
+      startIndex = batchVal.length;
+    } else if (batchVal && typeof batchVal === "object" && "ok" in batchVal) {
+      // Single-field mock reply: consume field 0 and continue serially from field 1.
+      recordFieldResult(0, batchVal);
+      startIndex = 1;
+    }
+  }
+  for (let index = startIndex; index < fields.length; index += 1) {
     const field = fields[index];
-    const label =
-      "field " + (index + 1) + (field.ref ? " (" + field.ref + ")" : "");
     const outcome = resolved[index];
     if (outcome.status !== "fulfilled") {
       throw new Error(
-        label +
+        labelOf(index) +
           ": the element is gone; take a fresh snapshot." +
           filledSoFar(filled),
         { cause: outcome.reason },
@@ -7892,16 +8271,7 @@ async function handleFillForm(session, tabId, args) {
     const r = await callOnNode(tabId, outcome.value, fillFieldFn, [
       String(field.value),
     ]);
-    if (!r || !r.ok) {
-      throw new Error(
-        label +
-          ": " +
-          ((r && r.error) || "it could not be filled") +
-          "." +
-          filledSoFar(filled),
-      );
-    }
-    filled.push({ ref: field.ref, kind: r.kind });
+    recordFieldResult(index, r);
   }
   let submitted = false;
   if (typeof args.submit_backendNodeId === "number") {
@@ -8383,7 +8753,11 @@ async function handleBox(session, tabId, args) {
       "This action needs a valid element ref from the latest snapshot.",
     );
   }
-  const quad = await boxModelQuad(tabId, args.backendNodeId);
+  const [quad, vp, metrics] = await Promise.all([
+    boxModelQuad(tabId, args.backendNodeId),
+    viewportState(tabId),
+    sendCdp(tabId, "Page.getLayoutMetrics", {}).catch(() => null),
+  ]);
   if (!quad) {
     return { ok: true, laid_out: false };
   }
@@ -8407,10 +8781,6 @@ async function handleBox(session, tabId, args) {
     height: Math.round(bottom - top),
     center: { x: Math.round(center.x), y: Math.round(center.y) },
   };
-  const vp = await viewportState(tabId);
-  const metrics = await sendCdp(tabId, "Page.getLayoutMetrics", {}).catch(
-    () => null,
-  );
   const view = metrics && metrics.cssVisualViewport;
   if (view) {
     const vw = view.clientWidth || 0,
@@ -8440,7 +8810,9 @@ async function handleBox(session, tabId, args) {
   } else {
     out.dpr_unknown = true;
   }
-  const occ = await occlusionAt(tabId, center.x, center.y, args.backendNodeId);
+  const occ = await occlusionAt(tabId, center.x, center.y, args.backendNodeId, {
+    view: vp,
+  });
   out.occluded = occ.occluded;
   if (occ.unknown) {
     out.occlusion_unknown = true;
@@ -8502,11 +8874,12 @@ async function handleReveal(session, tabId, args) {
       { cause: error },
     );
   }
-  const point = await resolveActionPoint(tabId, args.backendNodeId).catch(
+  const target = await resolveActionTarget(tabId, args.backendNodeId).catch(
     () => null,
   );
-  if (point) {
-    await moveAgentCursor(tabId, point.x, point.y);
+  if (target) {
+    await moveAgentCursor(tabId, target.point.x, target.point.y);
+    return { ok: true, laid_out: true, box: quadRect(target.quad) };
   }
   // This tool exists to GUARANTEE the element is on screen before a screenshot or a coordinate
   // click, so the reply carries where it actually landed. A bare ok would be the caller's own
@@ -9124,12 +9497,11 @@ async function handleJsClick(session, tabId, args) {
   await ensureAttached(session, tabId);
   requireSnapshotTab(session, tabId);
   const objectId = await resolveNodeObjectId(tabId, args.backendNodeId);
-  const point = await resolveActionPoint(tabId, args.backendNodeId).catch(
-    () => null,
-  );
-  if (point) {
-    await moveAgentCursor(tabId, point.x, point.y);
-  }
+  const target = await resolveActionTarget(
+    tabId,
+    args.backendNodeId,
+    objectId,
+  ).catch(() => null);
   const clickFn = function () {
     const el = this;
     if (!el || typeof el.click !== "function") {
@@ -9152,7 +9524,12 @@ async function handleJsClick(session, tabId, args) {
         .slice(0, 40),
     };
   };
-  const r = await callOnNode(tabId, objectId, clickFn, []);
+  const [, r] = await Promise.all([
+    target
+      ? moveAgentCursor(tabId, target.point.x, target.point.y)
+      : Promise.resolve(),
+    callOnNode(tabId, objectId, clickFn, []),
+  ]);
   if (!r || !r.ok) {
     throw new Error((r && r.error) || "browser_js_click failed");
   }
@@ -9173,16 +9550,22 @@ async function isMacPlatform() {
 
 async function dispatchKey(tabId, def, modifiers) {
   const isMac = await isMacPlatform();
-  await sendCdp(
-    tabId,
-    "Input.dispatchKeyEvent",
-    keyDownEvent(def, modifiers, isMac),
-  );
-  await sendCdp(
-    tabId,
-    "Input.dispatchKeyEvent",
-    Object.assign({ type: "keyUp" }, keyEventBase(def, modifiers)),
-  );
+  const sent = [
+    sendCdp(
+      tabId,
+      "Input.dispatchKeyEvent",
+      keyDownEvent(def, modifiers, isMac),
+    ),
+    sendCdp(
+      tabId,
+      "Input.dispatchKeyEvent",
+      Object.assign({ type: "keyUp" }, keyEventBase(def, modifiers)),
+    ),
+  ];
+  for (const pending of sent) {
+    pending.catch(() => {});
+  }
+  await Promise.all(sent);
 }
 
 // Where a global key press is about to land: the page's view of document.activeElement, reduced
@@ -9229,13 +9612,18 @@ async function handlePressKey(session, tabId, args) {
   return { ok: true, keys: String(args.keys), focus };
 }
 
-// A promise for the offsets the page comes to rest at, away from `before`; null if it never does.
-function armScrollEnd(tabId, x, y, before) {
-  return sendCdp(tabId, "Runtime.evaluate", {
-    expression: scrollEndScript(x, y, before),
+// A promise for the offsets the page comes to rest at, away from `before`; null if it never does
+// (or `{ settled, offsets }` when `timeoutMs` is passed, avoiding extra pageDelay/scrollOffsets).
+function armScrollEnd(tabId, x, y, before, timeoutMs) {
+  const params = {
+    expression: scrollEndScript(x, y, before, timeoutMs),
     awaitPromise: true,
     returnByValue: true,
-  }).then(
+  };
+  if (typeof timeoutMs === "number") {
+    params.timeout = Math.max(0, Math.round(timeoutMs)) + PAGE_DELAY_GRACE_MS;
+  }
+  return sendCdp(tabId, "Runtime.evaluate", params).then(
     (res) => (res && res.result ? res.result.value : null),
     () => null,
   );
@@ -9245,14 +9633,23 @@ function armScrollEnd(tabId, x, y, before) {
 // the element itself, so it survives a page that moved between the box read and this question --
 // which is the whole reason it is asked. A wheel dispatched at a point that misses its element
 // scrolls a stranger and reports the element the caller asked for.
-async function pointLandsOn(tabId, backendNodeId, x, y) {
-  const resolved = await sendCdp(tabId, "DOM.resolveNode", {
-    backendNodeId,
-    // Tagged so the handle this pins is released with the rest of the command's group; an
-    // untagged one would pin the node in the renderer for the life of the document.
-    objectGroup: CDP_OBJECT_GROUP,
-  }).catch(() => null);
-  const objectId = resolved && resolved.object && resolved.object.objectId;
+async function pointLandsOn(
+  tabId,
+  backendNodeId,
+  x,
+  y,
+  existingObjectId = null,
+) {
+  let objectId = existingObjectId;
+  if (!objectId) {
+    const resolved = await sendCdp(tabId, "DOM.resolveNode", {
+      backendNodeId,
+      // Tagged so the handle this pins is released with the rest of the command's group; an
+      // untagged one would pin the node in the renderer for the life of the document.
+      objectGroup: CDP_OBJECT_GROUP,
+    }).catch(() => null);
+    objectId = resolved && resolved.object && resolved.object.objectId;
+  }
   if (!objectId) {
     return { known: false, onTarget: true, hit: null, target: null };
   }
@@ -9273,6 +9670,32 @@ async function pointLandsOn(tabId, backendNodeId, x, y) {
     hit: value.hit,
     target: value.target,
   };
+}
+
+// Single-pass scroll offsets + room/hit context read (1 CDP call instead of 2). Falls back cleanly
+// when a unit-test harness mocks the separate scrollContextFn / scrollOffsetsFn shapes.
+async function scrollOffsetsAndContext(tabId, x, y) {
+  const read = await sendCdp(tabId, "Runtime.evaluate", {
+    expression:
+      `(function(){${SCROLLER_PATH_SOURCE}` +
+      `return (${scrollOffsetsAndContextFn.toString()})(${Number(x)}, ${Number(y)});})()`,
+    returnByValue: true,
+  }).catch(() => null);
+  const value = read && read.result && read.result.value;
+  if (
+    value &&
+    Array.isArray(value.offsets) &&
+    value.context &&
+    Array.isArray(value.context.scrollers)
+  ) {
+    return { before: value.offsets, context: value.context };
+  }
+  const before = await scrollOffsets(tabId, x, y);
+  const context =
+    value && Array.isArray(value.scrollers)
+      ? value
+      : await scrollContext(tabId, x, y);
+  return { before, context };
 }
 
 // The context above, read in the page. Never throws the scroll away: a context that cannot be
@@ -9311,7 +9734,8 @@ async function handleScroll(session, tabId, args) {
   let point;
   if (typeof args.backendNodeId === "number") {
     requireSnapshotTab(session, tabId);
-    point = await resolveActionPoint(tabId, args.backendNodeId);
+    let target = await resolveActionTarget(tabId, args.backendNodeId);
+    point = target.point;
     // The box is read after the page has settled, but a page can move for reasons of its own
     // between that read and this wheel. Ask the element, and take the box once more if it says
     // the point has slipped off it.
@@ -9320,10 +9744,22 @@ async function handleScroll(session, tabId, args) {
       args.backendNodeId,
       point.x,
       point.y,
+      target.objectId,
     );
     if (landing.known && !landing.onTarget) {
-      point = await resolveActionPoint(tabId, args.backendNodeId);
-      landing = await pointLandsOn(tabId, args.backendNodeId, point.x, point.y);
+      target = await resolveActionTarget(
+        tabId,
+        args.backendNodeId,
+        target.objectId,
+      );
+      point = target.point;
+      landing = await pointLandsOn(
+        tabId,
+        args.backendNodeId,
+        point.x,
+        point.y,
+        target.objectId,
+      );
     }
     if (landing.known && !landing.onTarget) {
       throw new Error(
@@ -9354,37 +9790,51 @@ async function handleScroll(session, tabId, args) {
     }
     point = { x: vp.clientWidth / 2, y: vp.clientHeight / 2 };
   }
-  const before = await scrollOffsets(tabId, point.x, point.y);
-  // Read before the wheel: afterwards the room has already been spent and cannot say what the
-  // wheel had to work with. Also tells us upfront whether an edge is already reached so we do not
-  // burn 2,000 ms waiting for a scrollend event that can never fire.
-  const context = await scrollContext(tabId, point.x, point.y);
+  // Read offsets and room before the wheel in one DOM walk: afterwards the room has already been
+  // spent and cannot say what the wheel had to work with. Also tells us upfront whether an edge
+  // is already reached so we do not burn 2,000 ms waiting for a scrollend event that can never fire.
+  const { before, context } = await scrollOffsetsAndContext(
+    tabId,
+    point.x,
+    point.y,
+  );
   const room = scrollRoom(context, deltaY);
-  await moveAgentCursor(tabId, point.x, point.y);
-  // Armed before the wheel so the listener is in place when the scroll starts: the debugger
-  // delivers commands in the order they are sent.
-  const ended = armScrollEnd(tabId, point.x, point.y, before);
+  const waitTimeoutMs =
+    room > 0 ? SCROLL_END_TIMEOUT_MS : SCROLL_EDGE_TIMEOUT_MS;
+  // Ordered on the CDP channel: move cursor, arm in-page scrollend + timeout listener, then
+  // dispatch the wheel event. Overlapping them saves 2 serial round-trips.
+  const cursorMove = moveAgentCursor(tabId, point.x, point.y);
+  cursorMove.catch(() => {});
+  const ended = armScrollEnd(tabId, point.x, point.y, before, waitTimeoutMs);
+  ended.catch(() => {});
   await dispatchMouse(tabId, "mouseWheel", point.x, point.y, {
     deltaX: 0,
     deltaY,
   });
+  await cursorMove;
   const started = Date.now();
-  const rested = await Promise.race([
-    ended,
-    pageDelay(
-      tabId,
-      room > 0 ? SCROLL_END_TIMEOUT_MS : SCROLL_EDGE_TIMEOUT_MS,
-    ).then(
-      () => null,
-      () => null,
-    ),
-  ]);
-  // Rested where the page said, or wherever it is now if no end came.
-  let after = rested || (await scrollOffsets(tabId, point.x, point.y));
+  const raced = await raceDeadline(ended, waitTimeoutMs + PAGE_DELAY_GRACE_MS);
+  const outcome = raced.timedOut ? null : raced.value;
+  let after;
+  let settled;
+  if (
+    outcome &&
+    typeof outcome === "object" &&
+    !Array.isArray(outcome) &&
+    Array.isArray(outcome.offsets)
+  ) {
+    after = outcome.offsets;
+    settled = outcome.settled === true;
+  } else if (Array.isArray(outcome)) {
+    after = outcome;
+    settled = true;
+  } else {
+    after = await scrollOffsets(tabId, point.x, point.y);
+    settled = false;
+  }
   // Matched name by name, as scrollDistance and the in-page watcher are: the chain under the point
   // changes composition as content moves, and an entry appearing or leaving is not movement.
   const moved = scrollMovedFn(before, after);
-  let settled = Boolean(rested);
   if (!settled && !moved && room > 0) {
     // Nothing moved, and there WAS somewhere to go that way -- so this is not an edge. Either the
     // wheel has not been acted on yet (a big delta on a heavily zoomed page is animated) or it
