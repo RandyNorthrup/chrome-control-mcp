@@ -34,7 +34,7 @@ const LIVE = "only: () => [...sessions][0]";
 
 // Stand in for the offscreen document: record what the worker asked it to do
 // and answer as the real recorder would.
-function bootWorker({ stopAnswer, viewport } = {}) {
+function bootWorker({ stopAnswer, viewport, screenshotData } = {}) {
   const toRecorder = [];
   const cdp = [];
   const cdpParams = [];
@@ -69,6 +69,9 @@ function bootWorker({ stopAnswer, viewport } = {}) {
           String(params && params.expression).includes("devicePixelRatio")
         ) {
           return Promise.resolve({ result: { value: viewport } });
+        }
+        if (screenshotData && method === "Page.captureScreenshot") {
+          return Promise.resolve({ data: screenshotData });
         }
         return Promise.resolve({});
       },
@@ -335,4 +338,26 @@ test("the timeline cannot grow without bound", async () => {
     worker.noteCommandForRecording(session, "b-" + i, "click");
   }
   assert.ok(session.recording.timeline.length < 6000, "the timeline is capped");
+});
+
+test("stopping after zero screencast frames captures a fallback still frame before stop", async () => {
+  const { worker, toRecorder, cdp } = bootWorker({
+    screenshotData: "ZmFrZS1qcGVn",
+  });
+  const session = worker.only();
+  await worker.handleRecordStart(session, 7, { filename: "runs/still.webm" });
+  const stopped = await worker.handleRecordStop(session);
+  assert.equal(stopped.ok, true);
+  const frames = sentTo(toRecorder, "record.frame");
+  assert.equal(frames.length, 1);
+  assert.equal(frames[0].data, "ZmFrZS1qcGVn");
+  assert.ok(
+    cdp.indexOf("Page.captureScreenshot") < cdp.indexOf("Page.stopScreencast"),
+    "fallback frame is captured while screencast is still keeping the tab compositing",
+  );
+  assert.ok(
+    toRecorder.findIndex((m) => m.type === "record.frame") <
+      toRecorder.findIndex((m) => m.type === "record.stop"),
+    "fallback frame is sent to the encoder before stopping it",
+  );
 });

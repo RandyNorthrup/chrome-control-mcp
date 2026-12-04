@@ -1920,15 +1920,20 @@ async function toOffscreen(message) {
 // the capture rather than merely losing a frame.
 async function onScreencastFrame(session, tabId, params) {
   const recording = session.recording;
-  const sessionId =
-    recording && recording.tabId === tabId ? recording.id : null;
+  const active = recording && recording.tabId === tabId ? recording : null;
+  const sessionId = active ? active.id : null;
   try {
     if (sessionId && params && params.data) {
-      await toOffscreen({
+      const drawPromise = toOffscreen({
         type: "record.frame",
         session: sessionId,
         data: params.data,
       });
+      active.inFlight = drawPromise;
+      const drawn = await drawPromise;
+      if (drawn && drawn.ok) {
+        active.frames = (active.frames || 0) + 1;
+      }
     }
   } catch (_e) {
     // A frame that could not be drawn is a gap in the video, not a reason to
@@ -2014,6 +2019,9 @@ async function handleRecordStart(session, tabId, args) {
     tabId,
     startedAt: Date.now(),
     filename,
+    quality: frame.quality,
+    frames: 0,
+    inFlight: Promise.resolve(),
     timeline: [],
   };
   await stopWarmFrames(tabId);
@@ -2046,7 +2054,37 @@ async function handleRecordStop(session) {
     throw new Error("This session is not recording.");
   }
   session.recording = null;
-  await sendCdp(recording.tabId, "Page.stopScreencast", {}).catch(
+  // Let any screencast frame currently being decoded/drawn in the offscreen encoder finish first.
+  await (recording.inFlight || Promise.resolve()).catch(() => undefined);
+  // If a static page or slow headless compositor emitted zero screencast frames before stop,
+  // capture one still frame while the recording's screencast is still keeping the tab compositing
+  // so MediaRecorder encodes a valid non-empty clip instead of failing with zero bytes.
+  if (!recording.frames) {
+    const still = await raceDeadline(
+      sendCdp(
+        recording.tabId,
+        "Page.captureScreenshot",
+        { format: "jpeg", quality: recording.quality || 70 },
+        null,
+      ).catch(() => null),
+      3000,
+    );
+    const data = !still.timedOut && still.value && still.value.data;
+    if (typeof data === "string" && data.length > 0) {
+      const drawn = await toOffscreen({
+        type: "record.frame",
+        session: recording.id,
+        data,
+      }).catch(() => null);
+      if (drawn && drawn.ok) {
+        recording.frames = (recording.frames || 0) + 1;
+        await new Promise((resolve) => {
+          setTimeout(resolve, 150);
+        });
+      }
+    }
+  }
+  await sendCdp(recording.tabId, "Page.stopScreencast", {}, null).catch(
     () => undefined,
   );
   const finished = await toOffscreen({
@@ -3059,19 +3097,26 @@ async function dispatchCommand(session, cmd, args) {
     return await entry.fn(...params);
   };
   try {
-    const run =
-      entry.frames && tabId !== null
-        ? async () => {
-            // Attached first: the cast is a debugger command, and the handler's own attach would
-            // come after it.
-            await ensureAttached(session, tabId);
-            return withFrames(tabId, runTarget, { warm: true });
-          }
-        : runTarget;
-    if (tabId !== null && CHANGE_COMMANDS.has(cmd)) {
-      return await withChanges(session, tabId, args, run);
+    if (entry.frames && tabId !== null) {
+      // Attached first: the cast is a debugger command, and the handler's own attach would
+      // come after it. Start Page.startScreencast in parallel with changeBaseline so Chromium's
+      // compositor begins waking the background tab before the action's input events arrive.
+      await ensureAttached(session, tabId);
+      if (CHANGE_COMMANDS.has(cmd)) {
+        const baselinePromise = changeBaseline(session, tabId);
+        baselinePromise.catch(() => {});
+        return await withFrames(
+          tabId,
+          () => withChanges(session, tabId, args, runTarget, baselinePromise),
+          { warm: true },
+        );
+      }
+      return await withFrames(tabId, runTarget, { warm: true });
     }
-    return await run();
+    if (tabId !== null && CHANGE_COMMANDS.has(cmd)) {
+      return await withChanges(session, tabId, args, runTarget);
+    }
+    return await runTarget();
   } catch (error) {
     throw await explainUnreachablePage(tab, error);
   } finally {
@@ -7874,6 +7919,7 @@ async function resolveActionPoint(tabId, backendNodeId) {
 async function settleScroll(tabId) {
   const compositing = framesForced.has(tabId) || tabIsRecorded(tabId);
   let previous = null;
+  let flushedFrame = false;
   for (let poll = 0; poll < SCROLL_SETTLE_POLLS; poll += 1) {
     const read = await sendCdp(tabId, "Runtime.evaluate", {
       expression:
@@ -7891,21 +7937,22 @@ async function settleScroll(tabId) {
       return;
     }
     previous = now;
-    if (compositing) {
-      // Wait for one animation frame between reads while withFrames is keeping the tab
+    if (compositing && !flushedFrame) {
+      // Wait for one animation frame on the first settle step while withFrames keeps the tab
       // compositing: Blink dispatches pending window/visualViewport scroll events before
-      // requestAnimationFrame callbacks, so agreeing across a frame proves both that scroll
-      // motion stopped and that scroll-driven DOM updates ran -- without background-tab
-      // setTimeout throttling or a separate post-settle flush.
+      // requestAnimationFrame callbacks, so agreeing across that frame proves both that an
+      // instant scroll stopped and that scroll-driven DOM updates ran. Capped once at 200 ms so
+      // a multi-poll animated scroll never multiplies frame-wait timeouts.
+      flushedFrame = true;
       await raceDeadline(
         sendCdp(tabId, "Runtime.evaluate", {
           expression:
             "new Promise(function(resolve){requestAnimationFrame(function(){resolve(true);});})",
           awaitPromise: true,
           returnByValue: true,
-          timeout: 450,
+          timeout: 250,
         }).catch(() => null),
-        350,
+        200,
       );
     } else {
       await pageDelay(tabId, SCROLL_SETTLE_STEP_MS).catch(() => {});
@@ -8357,8 +8404,10 @@ async function clickAt(tabId, x, y, opts) {
   const mask = MOUSE_BUTTONS[button] || 1;
   const clickCount = clickCountOf(opts.clickCount);
   const modifiers = opts.modifiers || 0;
-  await moveAgentCursor(tabId, x, y);
-  const sent = [dispatchMouse(tabId, "mouseMoved", x, y, { modifiers })];
+  const sent = [
+    moveAgentCursor(tabId, x, y),
+    dispatchMouse(tabId, "mouseMoved", x, y, { modifiers }),
+  ];
   for (let c = 1; c <= clickCount; c++) {
     sent.push(
       dispatchMouse(tabId, "mousePressed", x, y, {
