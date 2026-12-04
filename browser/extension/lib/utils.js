@@ -52,8 +52,21 @@ export function consoleArgText(argument) {
   return argument.type ? "[" + argument.type + "]" : "";
 }
 
-// Where a message came from, when CDP says. The top frame is the useful one; the rest is noise in
-// a reply a model has to read.
+// Format one CDP stack callFrame as "[fn@]url:line", or null when it has no URL.
+function formatStackFrame(frame) {
+  if (!frame || !frame.url) {
+    return null;
+  }
+  const loc =
+    boundedText(frame.url, MAX_ENTRY_URL_CHARS) +
+    ":" +
+    ((Number(frame.lineNumber) || 0) + 1);
+  const fn = frame.functionName ? boundedText(frame.functionName, 64) : "";
+  return fn ? fn + "@" + loc : loc;
+}
+
+// Where a message came from, when CDP says. The top frame is kept in `at` for compact replies
+// and backwards compatibility.
 export function topFrameOf(stackTrace) {
   const frames =
     stackTrace && Array.isArray(stackTrace.callFrames)
@@ -68,6 +81,26 @@ export function topFrameOf(stackTrace) {
     ":" +
     ((Number(frame.lineNumber) || 0) + 1)
   );
+}
+
+// Up to `maxFrames` formatted call frames for stack traces on exceptions and console errors.
+// Returns null when fewer than two frames have URLs (the top frame is already carried in `at`).
+export function topFramesOf(stackTrace, maxFrames = 6) {
+  const raw =
+    stackTrace && Array.isArray(stackTrace.callFrames)
+      ? stackTrace.callFrames
+      : [];
+  if (raw.length < 2) {
+    return null;
+  }
+  const out = [];
+  for (let i = 0; i < raw.length && out.length < maxFrames; i += 1) {
+    const formatted = formatStackFrame(raw[i]);
+    if (formatted) {
+      out.push(formatted);
+    }
+  }
+  return out.length > 1 ? out : null;
 }
 
 // Is this URL inline content rather than something fetched over the network?
@@ -683,20 +716,34 @@ export function storageIdFor(url, area) {
 export function cookieView(c) {
   // A value long enough to be sliced is not the value the caller reads back. Chrome's own ~4096
   // byte cookie limit makes the cut rare, but a cap that is silent is a cap that misreports the
-  // day it does bite -- every other capped field in this file says so.
+  // day it does bite -- every other capped field in this file says so. False/null defaults are
+  // omitted to keep cookie jar replies compact.
   const overCap = Boolean(c.value && c.value.length > 4096);
-  return {
+  const view = {
     name: c.name,
     value: overCap ? c.value.slice(0, 4096) : c.value,
-    value_truncated: overCap,
     domain: c.domain,
     path: c.path,
-    secure: Boolean(c.secure),
-    http_only: Boolean(c.httpOnly),
-    same_site: c.sameSite || null,
-    session: Boolean(c.session),
-    expires: c.expirationDate || null,
   };
+  if (overCap) {
+    view.value_truncated = true;
+  }
+  if (c.secure) {
+    view.secure = true;
+  }
+  if (c.httpOnly) {
+    view.http_only = true;
+  }
+  if (c.sameSite) {
+    view.same_site = c.sameSite;
+  }
+  if (c.session) {
+    view.session = true;
+  }
+  if (c.expirationDate) {
+    view.expires = c.expirationDate;
+  }
+  return view;
 }
 
 // A cookie attribute that cannot be honored is not an attribute that may be dropped: scope

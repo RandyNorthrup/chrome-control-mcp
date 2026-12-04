@@ -49,9 +49,45 @@ constexpr int kMaxPdfBase64 = 24 * 1024 * 1024;
 // the way screenshot/PDF replies are capped rather than passed through.
 constexpr int kMaxReplyTextChars = 8 * 1024 * 1024;
 
+// Standalone browser_snapshot and action-embedded snapshots cap their rendered
+// outline at 30,000 characters by default (eliding off-screen regions rather
+// than truncating blindly) so giant pages never flood model context. Callers
+// can still pass an explicit max_chars up to 200,000 on browser_snapshot.
+constexpr int kDefaultSnapshotChars = 30'000;
+
 // Upper bound for a trustworthy domEpoch: within IEEE-754 double exact integer
 // range (2^53). Anything negative, NaN/Inf, fractional, or larger is rejected.
 constexpr double kMaxTrustworthyDomEpoch = 9.0e15;
+
+// Strictly validate RFC 4648 base64 directly on QStringView with zero heap
+// allocations: non-empty, length divisible by 4, standard alphabet
+// [A-Za-z0-9+/], with optional '=' or '==' padding only at the very end.
+bool isValidBase64(QStringView data) {
+  const qsizetype len = data.size();
+  if (len == 0 || (len % 4) != 0) {
+    return false;
+  }
+  const auto isBase64Digit = [](QChar ch) {
+    const char16_t u = ch.unicode();
+    return (u >= u'A' && u <= u'Z') || (u >= u'a' && u <= u'z') ||
+           (u >= u'0' && u <= u'9') || u == u'+' || u == u'/';
+  };
+  const qsizetype body_end = len - 2;
+  for (qsizetype i = 0; i < body_end; ++i) {
+    if (!isBase64Digit(data.at(i))) {
+      return false;
+    }
+  }
+  const QChar c1 = data.at(len - 2);
+  const QChar c2 = data.at(len - 1);
+  if (c2 == QLatin1Char('=')) {
+    return c1 == QLatin1Char('=') || isBase64Digit(c1);
+  }
+  return isBase64Digit(c1) && isBase64Digit(c2);
+}
+
+// 24 PNG header bytes encode to exactly 32 base64 characters (no padding).
+constexpr qsizetype kPngHeaderBase64Chars = 32;
 
 bool domEpochFromJson(const QJsonValue &value, quint64 *out) {
   if (!value.isDouble()) {
@@ -281,17 +317,13 @@ qint64 replyTabId(const QJsonObject &frame) {
   return tabIdFromJson(frame.value(QStringLiteral("tabId")), &tab) ? tab : 0;
 }
 
-// The tab a ref index entry is bound to, or 0 when it is unbound.
-qint64 entryTabId(const QJsonValue &entry) {
-  qint64 tab = 0;
-  return tabIdFromJson(entry.toObject().value(QStringLiteral("tabId")), &tab)
-             ? tab
-             : 0;
-}
-
 // The tab a ref is bound to, or 0 when it is unknown or unbound.
-qint64 refTabId(const QJsonObject &ref_index, const QString &ref) {
-  return entryTabId(ref_index.value(ref));
+qint64 refTabId(const RefIndexMap &ref_map, const QString &ref) {
+  const auto it = ref_map.constFind(ref);
+  if (it == ref_map.constEnd() || !it->has_tab_id || !it->tab_id_valid) {
+    return 0;
+  }
+  return it->tab_id;
 }
 
 // Why a snapshot reply that does not name its tab installs nothing. Refs it
@@ -341,8 +373,34 @@ void BrowserBridgeSession::clearOutstanding() {
 }
 
 void BrowserBridgeSession::clearRefs() {
-  ref_index_ = QJsonObject{};
+  ref_map_.clear();
+  tab_refs_.clear();
+  ref_index_cache_ = QJsonObject{};
+  ref_index_dirty_ = false;
   tabs_.clear(); // no tab has refs, so none has a staleness or a baseline
+}
+
+const QJsonObject &BrowserBridgeSession::refIndex() const {
+  if (ref_index_dirty_) {
+    QJsonObject materialized;
+    for (auto it = ref_map_.constBegin(); it != ref_map_.constEnd(); ++it) {
+      const RefEntry &entry = it.value();
+      QJsonObject obj{{QStringLiteral("backendNodeId"), entry.backend_node_id},
+                      {QStringLiteral("role"), entry.role},
+                      {QStringLiteral("name"), entry.name}};
+      if (entry.has_tab_id) {
+        obj.insert(QStringLiteral("tabId"), entry.tab_id);
+      }
+      materialized.insert(it.key(), obj);
+    }
+    ref_index_cache_ = std::move(materialized);
+    ref_index_dirty_ = false;
+  }
+  return ref_index_cache_;
+}
+
+qint64 BrowserBridgeSession::tabForRef(const QString &ref) const {
+  return refTabId(ref_map_, ref);
 }
 
 void BrowserBridgeSession::onHostConnected() {
@@ -377,8 +435,10 @@ QSet<qint64> BrowserBridgeSession::trackedTabs() const {
   for (auto it = tabs_.constBegin(); it != tabs_.constEnd(); ++it) {
     tracked.insert(it.key());
   }
-  for (auto it = ref_index_.constBegin(); it != ref_index_.constEnd(); ++it) {
-    tracked.insert(entryTabId(it.value()));
+  for (auto it = tab_refs_.constBegin(); it != tab_refs_.constEnd(); ++it) {
+    if (!it.value().isEmpty()) {
+      tracked.insert(it.key());
+    }
   }
   return tracked;
 }
@@ -432,14 +492,16 @@ void BrowserBridgeSession::markAllStale() {
 }
 
 void BrowserBridgeSession::eraseTabRefs(qint64 tab_id) {
-  // Single-pass O(N) rebuild instead of repeated QJsonObject::erase() shifts.
-  QJsonObject kept;
-  for (auto it = ref_index_.constBegin(); it != ref_index_.constEnd(); ++it) {
-    if (entryTabId(it.value()) != tab_id) {
-      kept.insert(it.key(), it.value());
-    }
+  // O(refs in tab) removal via per-tab ref list instead of rebuilding the
+  // entire cross-tab index.
+  const QVector<QString> refs = tab_refs_.take(tab_id);
+  if (refs.isEmpty()) {
+    return;
   }
-  ref_index_ = std::move(kept);
+  for (const QString &ref : refs) {
+    ref_map_.remove(ref);
+  }
+  ref_index_dirty_ = true;
 }
 
 void BrowserBridgeSession::dropTab(qint64 tab_id) {
@@ -500,7 +562,7 @@ BrowserBridgeSession::staleRefError(const QJsonObject &arguments) const {
     }
   }
   for (const QString &ref : refs) {
-    const qint64 tab = refTabId(ref_index_, ref);
+    const qint64 tab = refTabId(ref_map_, ref);
     if (tab != 0 && tabStale(tab)) {
       return QStringLiteral(
                  "The page changed in tab %1 since its last snapshot; call "
@@ -525,7 +587,7 @@ BrowserBridgeSession::argumentsError(const QString &tool,
     return stale;
   }
   const ExtensionCommand command =
-      buildExtensionCommand(tool, arguments, ref_index_);
+      buildExtensionCommandWithRefs(tool, arguments, ref_map_);
   return command.ok ? QString() : command.error;
 }
 
@@ -536,7 +598,7 @@ BrowserBridgeSession::previewCommand(const QString &tool,
     return {};
   }
   const ExtensionCommand command =
-      buildExtensionCommand(tool, arguments, ref_index_);
+      buildExtensionCommandWithRefs(tool, arguments, ref_map_);
   return command.ok ? command.command : QJsonObject{};
 }
 
@@ -556,7 +618,7 @@ BrowserBridgeSession::beginCommand(const QString &tool,
     return refuse(stale);
   }
   const ExtensionCommand command =
-      buildExtensionCommand(tool, arguments, ref_index_);
+      buildExtensionCommandWithRefs(tool, arguments, ref_map_);
   if (!command.ok) {
     return refuse(command.error);
   }
@@ -696,8 +758,8 @@ qint64 BrowserBridgeSession::fillActionSnapshotResult(
   }
   QSet<QString> known;
   bool had_baseline = false;
-  const SnapshotView view =
-      installSnapshot(capture, tab, &known, &had_baseline);
+  SnapshotView view =
+      installSnapshot(capture, tab, &known, &had_baseline, false);
   OutlineOptions options;
   const QString requested_filter =
       sent_args.value(QStringLiteral("snapshot_filter")).toString();
@@ -707,24 +769,38 @@ qint64 BrowserBridgeSession::fillActionSnapshotResult(
   }
   // Cap action-embedded snapshots at 30,000 chars so clicking on a large page
   // with snapshot:true never floods context or triggers file diversion.
-  constexpr int kDefaultActionSnapshotChars = 30'000;
-  if (view.outline.size() > kDefaultActionSnapshotChars || options.any()) {
-    options.max_chars = kDefaultActionSnapshotChars;
+  if (options.any() ||
+      estimateSnapshotOutlineSize(view) > kDefaultSnapshotChars) {
+    options.max_chars = kDefaultSnapshotChars;
   }
   QString rendered;
+  QString shown;
   if (options.any()) {
     const Outline outline = renderOutline(view, options);
-    rendered = outline.error.isEmpty() ? formatOutline(view, tab, outline)
-                                       : formatSnapshot(view, tab);
+    if (outline.error.isEmpty()) {
+      rendered = formatOutline(view, tab, outline);
+      shown = QStringLiteral("ref=%1 depth=%2 filter=%3 max_chars=%4\n")
+                  .arg(options.ref)
+                  .arg(options.depth)
+                  .arg(options.filter)
+                  .arg(options.max_chars) +
+              outline.text;
+    } else {
+      view.outline = buildSnapshotOutline(view);
+      rendered = formatSnapshot(view, tab);
+      shown = view.outline;
+    }
   } else {
+    view.outline = buildSnapshotOutline(view);
     rendered = formatSnapshot(view, tab);
+    shown = view.outline;
   }
-  (void)recordSnapshot(tab, view.outline, view.element_count);
+  (void)recordSnapshot(tab, shown, view.element_count);
   TabRefState &state = trackTab(tab);
   state.last_shown_refs.clear();
-  for (auto it = view.ref_index.constBegin(); it != view.ref_index.constEnd();
-       ++it) {
-    state.last_shown_refs.insert(it.key());
+  state.last_shown_refs.reserve(view.ref_entries.size());
+  for (const auto &[ref, entry] : view.ref_entries) {
+    state.last_shown_refs.insert(ref);
   }
   incoming.text += QLatin1Char('\n') + rendered;
   return tab;
@@ -733,7 +809,8 @@ qint64 BrowserBridgeSession::fillActionSnapshotResult(
 SnapshotView BrowserBridgeSession::installSnapshot(const QJsonObject &capture,
                                                    qint64 tab,
                                                    QSet<QString> *known,
-                                                   bool *had_baseline) {
+                                                   bool *had_baseline,
+                                                   bool build_outline) {
   // Carry THIS tab's previous refs so a node keeps the ref it was already
   // issued: a model holding e29 from an earlier snapshot must not have it
   // silently become a different element because something above it gained a
@@ -743,16 +820,20 @@ SnapshotView BrowserBridgeSession::installSnapshot(const QJsonObject &capture,
   // backendNodeId from the old document does not name the same node in the
   // new one.
   const bool stale = tabStale(tab);
-  QJsonObject carried;
-  QJsonObject other_tabs_refs;
-  for (auto it = ref_index_.constBegin(); it != ref_index_.constEnd(); ++it) {
-    if (entryTabId(it.value()) == tab) {
+  const QVector<QString> previous_refs = tab_refs_.take(tab);
+  QHash<qint64, QString> carried;
+  if (!stale) {
+    carried.reserve(previous_refs.size());
+    known->reserve(previous_refs.size());
+  }
+  for (const QString &ref : previous_refs) {
+    const auto it = ref_map_.find(ref);
+    if (it != ref_map_.end()) {
       if (!stale) {
-        carried.insert(it.key(), it.value());
-        known->insert(it.key());
+        carried.insert(it->backend_node_id, ref);
+        known->insert(ref);
       }
-    } else {
-      other_tabs_refs.insert(it.key(), it.value());
+      ref_map_.erase(it);
     }
   }
   const auto state = tabs_.constFind(tab);
@@ -761,17 +842,26 @@ SnapshotView BrowserBridgeSession::installSnapshot(const QJsonObject &capture,
   // New nodes are numbered above every ref this session has EVER issued, on
   // any tab: a ref that left the index must answer "Unknown element ref", not
   // come back naming a different node.
-  const SnapshotView view =
-      renderSnapshot(capture, carried, ref_high_water_ + 1);
-  // This tab's previous refs are replaced wholesale in a single O(N) pass: a
-  // node that is gone takes its ref with it. Other tabs' refs are untouched.
-  for (auto it = view.ref_index.constBegin(); it != view.ref_index.constEnd();
-       ++it) {
-    QJsonObject entry = it.value().toObject();
-    entry.insert(QStringLiteral("tabId"), tab);
-    other_tabs_refs.insert(it.key(), entry);
+  SnapshotView view =
+      renderSnapshot(capture, carried, ref_high_water_ + 1,
+                     SnapshotRenderOptions{.build_outline = build_outline,
+                                           .build_json_ref_index = false});
+  // Install this tab's new refs in O(N) into the hash map and per-tab ref
+  // list; other tabs' refs remain untouched.
+  QVector<QString> new_tab_refs;
+  new_tab_refs.reserve(view.ref_entries.size());
+  for (const auto &[ref, raw_entry] : view.ref_entries) {
+    RefEntry entry = raw_entry;
+    entry.tab_id = tab;
+    entry.has_tab_id = true;
+    entry.tab_id_valid = true;
+    ref_map_[ref] = std::move(entry);
+    new_tab_refs.append(ref);
   }
-  ref_index_ = std::move(other_tabs_refs);
+  if (!new_tab_refs.isEmpty()) {
+    tab_refs_[tab] = std::move(new_tab_refs);
+  }
+  ref_index_dirty_ = true;
   ref_high_water_ = std::max(ref_high_water_, view.highest_ref);
   trackTab(tab).stale = false;
   return view;
@@ -821,9 +911,10 @@ qint64 BrowserBridgeSession::fillSnapshotResult(quint64 sent_epoch,
   bool had_baseline = false;
   SnapshotView view =
       installSnapshot(frame.value(QStringLiteral("payload")).toObject(), tab,
-                      &known, &had_baseline);
+                      &known, &had_baseline, /*build_outline=*/false);
   // The capture is installed whatever the tool shows of it: a find and a
   // snapshot leave the tab's refs the same, so either serves every later call.
+  // browser_find reads view.lines directly and never needs view.outline.
   if (sent_tool == QLatin1String("browser_find")) {
     FindQuery query;
     (void)findQueryFrom(sent_args, &query); // checked when it was sent
@@ -832,6 +923,15 @@ qint64 BrowserBridgeSession::fillSnapshotResult(quint64 sent_epoch,
   }
   OutlineOptions options;
   (void)outlineOptionsFrom(sent_args, &options); // checked when it was sent
+  // Default standalone browser_snapshot to a 30,000-character cap when the
+  // caller did not pass max_chars and the outline exceeds the default budget
+  // (or when other outline options are active, where renderOutline elides only
+  // if the filtered result still exceeds 30,000 chars).
+  if (options.max_chars == 0 &&
+      (options.any() ||
+       estimateSnapshotOutlineSize(view) > kDefaultSnapshotChars)) {
+    options.max_chars = kDefaultSnapshotChars;
+  }
   Outline outline;
   if (options.any()) {
     outline = renderOutline(view, options);
@@ -840,6 +940,8 @@ qint64 BrowserBridgeSession::fillSnapshotResult(quint64 sent_epoch,
       incoming.error = outline.error;
       return tab;
     }
+  } else {
+    view.outline = buildSnapshotOutline(view);
   }
   // What the next if_changed compares against: the outline as shown, under
   // the options it was shown with -- the same page shown another way is not
@@ -858,9 +960,9 @@ qint64 BrowserBridgeSession::fillSnapshotResult(quint64 sent_epoch,
   const int repeats = recordSnapshot(tab, shown, view.element_count);
   TabRefState &state = trackTab(tab);
   state.last_shown_refs.clear();
-  for (auto it = view.ref_index.constBegin(); it != view.ref_index.constEnd();
-       ++it) {
-    state.last_shown_refs.insert(it.key());
+  state.last_shown_refs.reserve(view.ref_entries.size());
+  for (const auto &[ref, entry] : view.ref_entries) {
+    state.last_shown_refs.insert(ref);
   }
   const bool if_changed =
       sent_args.value(QStringLiteral("if_changed")).toBool();
@@ -1081,29 +1183,42 @@ void BrowserBridgeSession::fillScreenshotResult(const QJsonObject &payload,
                                     "full page.");
     return;
   }
-  // Strictly decode the payload before handing it to the client: a frame whose
-  // "data" is not valid base64 is refused with an honest error rather than
-  // forwarded as an opaque, unusable image block. AbortOnBase64DecodingErrors
-  // rejects any stray non-base64 byte.
-  const auto decoded = QByteArray::fromBase64Encoding(
-      data.toLatin1(),
-      QByteArray::Base64Encoding | QByteArray::AbortOnBase64DecodingErrors);
-  if (!decoded) {
+  // Strictly validate base64 in place with zero heap allocations before
+  // handing the payload to the client or decoding it to disk.
+  if (!isValidBase64(data)) {
     incoming.is_error = true;
     incoming.error =
         QStringLiteral("The browser returned a malformed screenshot payload.");
     return;
   }
-  // Decided by what this server asked for, not by what came back.
+  // Decided by what this server asked for, not by what came back. Full base64
+  // decoding is needed only when saving a presentation PNG to disk.
   if (sent_args.value(QStringLiteral("purpose")).toString() ==
       QLatin1String("presentation")) {
+    const auto decoded = QByteArray::fromBase64Encoding(
+        data.toLatin1(),
+        QByteArray::Base64Encoding | QByteArray::AbortOnBase64DecodingErrors);
+    if (!decoded) {
+      incoming.is_error = true;
+      incoming.error = QStringLiteral(
+          "The browser returned a malformed screenshot payload.");
+      return;
+    }
     saveScreenshot(*decoded, payload, incoming);
     return;
   }
   incoming.image_base64 = data;
   incoming.image_mime =
       sanitizedImageMime(payload.value(QStringLiteral("mimeType")).toString());
-  incoming.text = screenshotSummary(*decoded, incoming.image_mime, tab_id);
+  // For PNG views/zooms, decode only the 32-char (24-byte) IHDR prefix instead
+  // of allocating and decoding a multi-megabyte full-frame PNG buffer.
+  QByteArray header_bytes;
+  if (incoming.image_mime == QLatin1String("image/png") &&
+      data.size() >= kPngHeaderBase64Chars) {
+    header_bytes =
+        QByteArray::fromBase64(data.first(kPngHeaderBase64Chars).toLatin1());
+  }
+  incoming.text = screenshotSummary(header_bytes, incoming.image_mime, tab_id);
   // A zoom is a different image from the view whose pixels browser_click_at
   // reads: say which part of that view it shows, and at what magnification.
   const QJsonObject zoom = payload.value(QStringLiteral("zoom")).toObject();

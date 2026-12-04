@@ -6,6 +6,8 @@ import {
   AX_VALUE_MAX_CHARS,
   INTERACTABLE_ROLES,
   MAX_CAPTURE_NODES,
+  MAX_FILE_INPUT_NODES,
+  MAX_MEDIA_NODES,
   MAX_OMITTED_FRAMES,
   POINTER_HANDLER_ATTRS,
   STRUCTURAL_ROLES,
@@ -24,7 +26,11 @@ export function axValue(v) {
 // costs nothing and removes the question.
 export function indexProps(properties) {
   const map = Object.create(null);
-  for (const p of properties || []) {
+  if (!properties || properties.length === 0) {
+    return map;
+  }
+  for (let i = 0; i < properties.length; i += 1) {
+    const p = properties[i];
     if (p && p.name && p.value) {
       map[p.name] = p.value.value;
     }
@@ -361,11 +367,28 @@ export function axNodeToCapture(node, depth, boundsByBackend, wiredByBackend) {
     return null;
   }
   const role = axValue(node.role).toLowerCase();
-  const name = axValue(node.name);
+  // Blink emits one InlineTextBox per wrapped line inside StaticText; C++ always drops them as
+  // parent repetition, so discarding them here preserves node budget and shrinks IPC frames.
+  if (role === "inlinetextbox") {
+    return null;
+  }
   const props = indexProps(node.properties);
-  const focusable = props.focusable === true;
+  if (props.hidden === true) {
+    return null;
+  }
   const backend =
     typeof node.backendDOMNodeId === "number" ? node.backendDOMNodeId : null;
+  const box = backend === null ? null : boundsByBackend.get(backend);
+  if (
+    box &&
+    typeof box.width === "number" &&
+    typeof box.height === "number" &&
+    (box.width <= 0 || box.height <= 0)
+  ) {
+    return null;
+  }
+  const name = axValue(node.name);
+  const focusable = props.focusable === true;
   const byRole =
     INTERACTABLE_ROLES.has(role) || (focusable && !STRUCTURAL_ROLES.has(role));
   // What the page wired to the pointer, for the elements whose role and focusability say
@@ -373,7 +396,7 @@ export function axNodeToCapture(node, depth, boundsByBackend, wiredByBackend) {
   const wired =
     byRole || !hasUsableBox(boundsByBackend, backend)
       ? null
-      : wiredByBackend.get(backend) || null;
+      : (wiredByBackend && wiredByBackend.get(backend)) || null;
   const interactable = byRole || wired !== null;
   // Structural, unnamed, non-interactable filler is dropped by the C++ renderer anyway
   // (roleIsStructuralNoise); not emitting it here keeps the node budget for content the
@@ -386,7 +409,7 @@ export function axNodeToCapture(node, depth, boundsByBackend, wiredByBackend) {
     name,
     depth,
     interactable,
-    visible: props.hidden !== true,
+    visible: true,
   };
   if (wired !== null) {
     // Why this one carries a ref when its role says "generic". The renderer whitelists the
@@ -417,11 +440,16 @@ export function axRootsOf(axNodes) {
 // the LAST child is walked first and its subtree can spend the whole node budget, truncating an
 // earlier sibling out of the outline while `truncated` gives no hint which part is missing.
 export function pushChildren(stack, node, byId, depth) {
-  const kids = (node.childIds || [])
-    .map((cid) => byId.get(cid))
-    .filter(Boolean);
-  for (let i = kids.length - 1; i >= 0; i--) {
-    stack.push({ node: kids[i], depth: depth + 1 });
+  const childIds = node.childIds;
+  if (!childIds || childIds.length === 0) {
+    return;
+  }
+  const nextDepth = depth + 1;
+  for (let i = childIds.length - 1; i >= 0; i -= 1) {
+    const child = byId.get(childIds[i]);
+    if (child) {
+      stack.push({ node: child, depth: nextDepth });
+    }
   }
 }
 
@@ -464,13 +492,150 @@ export function walkAxTree(roots, byId, boundsByBackend, wiredByBackend) {
 
 export function buildNodes(axTree, boundsByBackend, wiredByBackend) {
   const axNodes = (axTree && axTree.nodes) || [];
-  const byId = new Map(axNodes.map((n) => [n.nodeId, n]));
+  const byId = new Map();
+  for (let i = 0; i < axNodes.length; i += 1) {
+    byId.set(axNodes[i].nodeId, axNodes[i]);
+  }
   return walkAxTree(
     axRootsOf(axNodes),
     byId,
     boundsByBackend,
     wiredByBackend || new Map(),
   );
+}
+
+function snapshotAttrMap(pairs, strings) {
+  const attrs = Object.create(null);
+  if (!pairs) {
+    return attrs;
+  }
+  for (let i = 0; i + 1 < pairs.length; i += 2) {
+    const key = strings[pairs[i]];
+    if (typeof key === "string") {
+      attrs[key.toLowerCase()] = String(strings[pairs[i + 1]] ?? "");
+    }
+  }
+  return attrs;
+}
+
+// Extract <audio>, <video>, and hidden <input type="file"> directly from the DOMSnapshot that
+// captureSnapshot already fetched, avoiding Wave 2 DOM.getDocument / querySelectorAll /
+// describeNode CDP round-trips. Returns null when the snapshot lacks nodeName arrays (e.g.
+// minimal unit-test mocks), signalling the caller to fall back to DOM queries.
+export function extractSnapshotMediaAndFileInputs(snapshot, existing) {
+  const docs = snapshot && snapshot.documents;
+  if (
+    !Array.isArray(docs) ||
+    docs.length === 0 ||
+    !docs.every((d) => d && d.nodes && Array.isArray(d.nodes.nodeName))
+  ) {
+    return null;
+  }
+  const strings = snapshot.strings || [];
+  const tagByIndex = new Map();
+  for (let i = 0; i < strings.length; i += 1) {
+    const raw = strings[i];
+    if (typeof raw !== "string" || raw.length !== 5) {
+      continue;
+    }
+    const lower = raw.toLowerCase();
+    if (lower === "audio" || lower === "video" || lower === "input") {
+      tagByIndex.set(i, lower);
+    }
+  }
+  if (tagByIndex.size === 0) {
+    return { mediaNodes: [], fileNodes: [], truncated: false };
+  }
+  const have = new Set();
+  for (const n of existing) {
+    if (typeof n.backendNodeId === "number") {
+      have.add(n.backendNodeId);
+    }
+  }
+  const mediaNodes = [];
+  const fileNodes = [];
+  const mediaBudget = Math.max(
+    0,
+    Math.min(MAX_MEDIA_NODES, MAX_CAPTURE_NODES - existing.length),
+  );
+  let mediaTruncated = false;
+  let fileTruncated = false;
+  for (const doc of docs) {
+    const nodes = doc.nodes;
+    const nodeNames = nodes.nodeName || [];
+    const backendIds = nodes.backendNodeId || [];
+    const attrLists = nodes.attributes || [];
+    for (let i = 0; i < nodeNames.length; i += 1) {
+      const tag = tagByIndex.get(nodeNames[i]);
+      if (!tag) {
+        continue;
+      }
+      const backend = backendIds[i];
+      if (typeof backend !== "number" || have.has(backend)) {
+        continue;
+      }
+      if (tag === "audio" || tag === "video") {
+        if (mediaNodes.length >= mediaBudget) {
+          mediaTruncated = true;
+          continue;
+        }
+        const attrs = snapshotAttrMap(attrLists[i], strings);
+        mediaNodes.push({
+          role: tag,
+          name: attrs["aria-label"] || attrs.title || tag,
+          depth: 0,
+          interactable: true,
+          visible: true,
+          backendNodeId: backend,
+        });
+        have.add(backend);
+      } else {
+        const attrs = snapshotAttrMap(attrLists[i], strings);
+        if (
+          String(attrs.type || "")
+            .trim()
+            .toLowerCase() !== "file"
+        ) {
+          continue;
+        }
+        if (fileNodes.length >= MAX_FILE_INPUT_NODES) {
+          fileTruncated = true;
+          continue;
+        }
+        fileNodes.push({
+          role: "filechooser",
+          name:
+            attrs["aria-label"] ||
+            attrs.title ||
+            attrs.name ||
+            attrs.id ||
+            "file input",
+          depth: 0,
+          interactable: true,
+          visible: true,
+          hidden_input: true,
+          accepts: attrs.accept || "",
+          multiple: Object.prototype.hasOwnProperty.call(attrs, "multiple"),
+          backendNodeId: backend,
+        });
+        have.add(backend);
+      }
+    }
+  }
+  const remainingBudget = Math.max(
+    0,
+    MAX_CAPTURE_NODES - existing.length - mediaNodes.length,
+  );
+  const keptFiles =
+    fileNodes.length > remainingBudget
+      ? fileNodes.slice(0, remainingBudget)
+      : fileNodes;
+  return {
+    mediaNodes,
+    fileNodes: keptFiles,
+    truncated:
+      mediaTruncated || fileTruncated || keptFiles.length < fileNodes.length,
+  };
 }
 
 // Count every frame in the tree Chrome reports for the tab.

@@ -19,6 +19,7 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <csignal>
 #include <cstring>
 #include <mutex>
@@ -121,7 +122,7 @@ class WakePipe {
 public:
   WakePipe() {
 #ifdef __linux__
-    if (::pipe2(ends_.data(), O_CLOEXEC) != 0) {
+    if (::pipe2(ends_.data(), O_CLOEXEC | O_NONBLOCK) != 0) {
       ends_ = {-1, -1};
     }
 #else
@@ -130,6 +131,14 @@ public:
     } else {
       setCloseOnExec(ends_.at(0));
       setCloseOnExec(ends_.at(1));
+      for (const int end : ends_) {
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg)
+        const int flags = fcntl(end, F_GETFL);
+        if (flags >= 0) {
+          // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg)
+          (void)fcntl(end, F_SETFL, flags | O_NONBLOCK);
+        }
+      }
     }
 #endif
   }
@@ -151,6 +160,22 @@ public:
       // One byte is all it takes; a pipe full of them still wakes the loop, so
       // a short or failed write changes nothing.
       [[maybe_unused]] const ssize_t written = ::write(ends_.at(1), &byte, 1);
+    }
+  }
+  void drain() const {
+    if (ends_.at(0) < 0) {
+      return;
+    }
+    std::array<char, 64> scratch{};
+    while (true) {
+      const ssize_t got = ::read(ends_.at(0), scratch.data(), scratch.size());
+      if (got > 0) {
+        continue;
+      }
+      if (got < 0 && errno == EINTR) {
+        continue;
+      }
+      break;
     }
   }
 
@@ -306,6 +331,159 @@ bool awaitRawBrowserReply(NativeIpcHandle pipe,
 
   reader.join();
   return socket_ok && read_ok;
+}
+
+void runRawRelayLoop(NativeIpcHandle pipe, const BrowserRawReadFn &browser_read,
+                     const BrowserRawWriteFn &browser_write,
+                     std::chrono::milliseconds cancel_poll) {
+  // Reuse one persistent browser-reply reader thread and one non-blocking
+  // WakePipe across the entire session instead of spawning/joining a thread
+  // and creating/closing two pipe FDs on every command.
+  std::mutex state_mutex;
+  std::condition_variable state_cv;
+  bool stop = false;
+  bool work_ready = false;
+  bool read_ok = false;
+  std::atomic<bool> finished{true};
+  QByteArray *active_reply = nullptr;
+  RelayRawProgressQueue progress;
+  const WakePipe replied;
+
+  std::thread reader([&] {
+    while (true) {
+      QByteArray *target = nullptr;
+      {
+        std::unique_lock<std::mutex> lock(state_mutex);
+        state_cv.wait(lock, [&] { return work_ready || stop; });
+        if (stop) {
+          return;
+        }
+        target = active_reply;
+        work_ready = false;
+      }
+      const bool ok =
+          readRawBrowserReplyPastProgress(browser_read, &progress, target);
+      {
+        const std::lock_guard<std::mutex> lock(state_mutex);
+        read_ok = ok;
+        finished.store(true, std::memory_order_release);
+      }
+      replied.wake();
+      state_cv.notify_one();
+    }
+  });
+
+  const auto stop_reader = [&] {
+    {
+      const std::lock_guard<std::mutex> lock(state_mutex);
+      stop = true;
+    }
+    state_cv.notify_one();
+    if (reader.joinable()) {
+      reader.join();
+    }
+  };
+
+  while (true) {
+    QByteArray raw_command;
+    if (!relayReadRawPipeFrame(pipe, &raw_command,
+                               static_cast<quint32>(kMaxHostToBrowserBytes))) {
+      break;
+    }
+    if (!browser_write(raw_command)) {
+      break;
+    }
+    // Reset per-exchange progress and wake the idle worker thread for the
+    // matching browser reply.
+    QByteArray raw_reply;
+    {
+      const std::lock_guard<std::mutex> progress_lock(progress.m_mutex);
+      progress.m_frames.clear();
+      progress.m_seen = 0;
+    }
+    replied.drain();
+    finished.store(false, std::memory_order_release);
+    {
+      const std::lock_guard<std::mutex> lock(state_mutex);
+      active_reply = &raw_reply;
+      read_ok = false;
+      work_ready = true;
+    }
+    state_cv.notify_one();
+
+    // Poll the bridge socket for cancel frames and the shared wake pipe for
+    // instant reply notification, forwarding any queued progress beats.
+    bool socket_ok = true;
+    bool cancel_sent = false;
+    bool browser_write_failed = false;
+    while (!finished.load(std::memory_order_acquire)) {
+      if (!drainRawProgressToPipe(pipe, &progress)) {
+        socket_ok = false;
+        break;
+      }
+      std::array<pollfd, 2> descriptors{pollfd{pipe, POLLIN, 0},
+                                        pollfd{replied.readEnd(), POLLIN, 0}};
+      const nfds_t watched = replied.readEnd() >= 0 ? 2 : 1;
+      const int ready = poll(descriptors.data(), watched,
+                             static_cast<int>(cancel_poll.count()));
+      if (ready < 0 && errno == EINTR) {
+        continue;
+      }
+      if (ready < 0) {
+        socket_ok = false;
+        break;
+      }
+      if (ready == 0) {
+        continue;
+      }
+      const pollfd &socket = descriptors.at(0);
+      if (pollReported(socket.revents, POLLIN)) {
+        QByteArray raw_frame;
+        if (!relayReadRawPipeFrame(
+                pipe, &raw_frame,
+                static_cast<quint32>(kMaxHostToBrowserBytes)) ||
+            !relayRawFrameIsCancel(raw_frame)) {
+          socket_ok = false;
+          break;
+        }
+        if (!browser_write(raw_frame)) {
+          browser_write_failed = true;
+          socket_ok = false;
+          break;
+        }
+        cancel_sent = true;
+        continue;
+      }
+      if (pollReportedEnd(socket.revents)) {
+        socket_ok = false;
+        break;
+      }
+    }
+
+    if (!socket_ok && !cancel_sent && !browser_write_failed &&
+        !finished.load(std::memory_order_acquire)) {
+      (void)browser_write(encodeFrame(
+          QJsonObject{{QStringLiteral("type"), QStringLiteral("cancel")}}));
+    }
+
+    // Wait for the worker thread to finish touching raw_reply before writing
+    // or tearing down the loop.
+    bool exchange_read_ok = false;
+    {
+      std::unique_lock<std::mutex> lock(state_mutex);
+      state_cv.wait(lock,
+                    [&] { return finished.load(std::memory_order_acquire); });
+      exchange_read_ok = read_ok;
+    }
+    if (!socket_ok || !exchange_read_ok) {
+      break;
+    }
+    if (!relayWriteRawPipeFrame(pipe, raw_reply)) {
+      break;
+    }
+  }
+
+  stop_reader();
 }
 
 NativeIpcHandle browserStdInHandle() { return STDIN_FILENO; }

@@ -154,6 +154,7 @@ private slots:
   void buildCommand_recordStartRejectsUnsafeFilename();
   void renderFind_rejectsReDoSVerbsAndBackreferences();
   void buildCommand_batch5CompoundOptionsAndEnums();
+  void buildCommand_batch1v118DiagnosticFiltersAndCatalogDiet();
 };
 
 void BrowserContractTests::
@@ -2575,6 +2576,54 @@ void BrowserContractTests::buildCommand_batch5CompoundOptionsAndEnums() {
     }
   }
   QVERIFY2(enum_props >= 14, qPrintable(QString::number(enum_props)));
+}
+
+void BrowserContractTests::
+    buildCommand_batch1v118DiagnosticFiltersAndCatalogDiet() {
+  // browser_console source + text filters translate cleanly.
+  const ExtensionCommand console_cmd = buildExtensionCommand(
+      QStringLiteral("browser_console"),
+      QJsonObject{{QStringLiteral("level"), QStringLiteral("error")},
+                  {QStringLiteral("source"), QStringLiteral("exception")},
+                  {QStringLiteral("text"), QStringLiteral("TypeError")}},
+      {});
+  QVERIFY2(console_cmd.ok, qPrintable(console_cmd.error));
+  QCOMPARE(console_cmd.command.value(QStringLiteral("source")).toString(),
+           QStringLiteral("exception"));
+  QCOMPARE(console_cmd.command.value(QStringLiteral("text")).toString(),
+           QStringLiteral("TypeError"));
+
+  // browser_network url_contains, resource_type, and method filters translate.
+  const ExtensionCommand net_cmd = buildExtensionCommand(
+      QStringLiteral("browser_network"),
+      QJsonObject{{QStringLiteral("url_contains"), QStringLiteral("/api/")},
+                  {QStringLiteral("resource_type"), QStringLiteral("fetch")},
+                  {QStringLiteral("method"), QStringLiteral("POST")}},
+      {});
+  QVERIFY2(net_cmd.ok, qPrintable(net_cmd.error));
+  QCOMPARE(net_cmd.command.value(QStringLiteral("url_contains")).toString(),
+           QStringLiteral("/api/"));
+  QCOMPARE(net_cmd.command.value(QStringLiteral("resource_type")).toString(),
+           QStringLiteral("fetch"));
+  QCOMPARE(net_cmd.command.value(QStringLiteral("method")).toString(),
+           QStringLiteral("POST"));
+
+  // browser_storage prefix filter translates cleanly.
+  const ExtensionCommand store_cmd = buildExtensionCommand(
+      QStringLiteral("browser_storage"),
+      QJsonObject{{QStringLiteral("action"), QStringLiteral("keys")},
+                  {QStringLiteral("prefix"), QStringLiteral("auth_")}},
+      {});
+  QVERIFY2(store_cmd.ok, qPrintable(store_cmd.error));
+  QCOMPARE(store_cmd.command.value(QStringLiteral("prefix")).toString(),
+           QStringLiteral("auth_"));
+
+  // Catalog diet round 2 trims self-evident property prose while keeping every
+  // schema constraint intact (< 26.5 KB compact JSON for all 49 browser tools).
+  const QByteArray json =
+      QJsonDocument(browserToolCatalog()).toJson(QJsonDocument::Compact);
+  QVERIFY2(json.size() < 26500,
+           qPrintable(QStringLiteral("catalog size: %1").arg(json.size())));
 }
 
 QTEST_MAIN(BrowserContractTests)

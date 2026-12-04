@@ -329,13 +329,17 @@ BrowserBridgePipeServer::sendCommandAwaitReply(quint64 connection_id,
   // cppcheck's single-threaded flow cannot see that cross-thread write.
   // cppcheck-suppress knownConditionTrueFalse
   if (got_response) {
-    result = connection->response;
+    result = std::move(connection->response);
   } else {
     result = Exchange{.ok = false,
                       .reply = {},
                       .error = QStringLiteral(
                           "Browser connection closed before it replied.")};
   }
+  // Drop large screenshot/PDF/snapshot payloads immediately so the idle
+  // connection slot does not pin 12-18 MB of JSON in RAM between commands.
+  connection->response = {};
+  connection->request_frame = {};
   connection->has_request = false;
   connection->in_flight = false;
   connection->has_response = false;
@@ -571,7 +575,8 @@ void BrowserBridgePipeServer::serveConnected(Connection &connection) {
       }
       continue;
     }
-    const QJsonObject request = connection.request_frame;
+    const QJsonObject request = std::move(connection.request_frame);
+    connection.request_frame = {};
     connection.has_request = false;
     lock.unlock();
 
@@ -611,16 +616,17 @@ void BrowserBridgePipeServer::serveConnected(Connection &connection) {
       }
     } else {
       result.ok = true;
-      result.reply = reply;
+      result.reply = std::move(reply);
     }
 
     lock.lock();
-    connection.response = result;
+    connection.response = std::move(result);
     connection.has_response = true;
+    const bool keep_alive = connection.response.ok;
     cv_.notify_all();
     lock.unlock();
 
-    if (!result.ok) {
+    if (!keep_alive) {
       return; // I/O failure: tear down this connection
     }
   }

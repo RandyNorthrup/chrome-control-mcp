@@ -510,6 +510,7 @@ private slots:
   void browserPresence_invalidInputIsClosed();
   void browserPresence_oneClosedLookEndsNothing();
   void relayPumpOnceRaw_forwardsProgressAndLargeReplyZeroParse();
+  void runRawRelayLoop_reusesPersistentReaderAcrossCommands();
 };
 
 void BrowserBridgeRelayTests::relayConnect_rejectsForeignServerPid() {
@@ -2219,6 +2220,85 @@ void BrowserBridgeRelayTests::
            8192);
   closeNativeIpcHandle(pipe);
   server.stop();
+}
+
+void BrowserBridgeRelayTests::
+    runRawRelayLoop_reusesPersistentReaderAcrossCommands() {
+  QTemporaryDir dir;
+  BrowserBridgePipeServer server(
+      serverOptions(dir.filePath(QStringLiteral("r.json"))));
+  QString error;
+  QVERIFY2(server.start(&error), qPrintable(error));
+  QString token;
+  int protocol = 0;
+  const NativeIpcHandle pipe = relayConnect(
+      dir.filePath(QStringLiteral("r.json")), &token, &protocol, &error);
+  QVERIFY(pipe != kInvalidNativeIpcHandle);
+  QVERIFY2(relayHandshake(pipe, token, protocol, &error), qPrintable(error));
+  QVERIFY(server.waitForClientConnected(std::chrono::milliseconds(5000)));
+
+  std::mutex queue_mutex;
+  std::condition_variable queue_cv;
+  std::vector<QByteArray> replies;
+  std::thread::id first_reader_thread;
+  bool same_reader_thread = true;
+  int commands_seen = 0;
+
+  std::thread relay([&] {
+    chrome_control_mcp::runRawRelayLoop(
+        pipe,
+        [&](QByteArray *out) {
+          std::unique_lock<std::mutex> lock(queue_mutex);
+          queue_cv.wait(lock, [&] { return !replies.empty(); });
+          if (first_reader_thread == std::thread::id{}) {
+            first_reader_thread = std::this_thread::get_id();
+          } else if (first_reader_thread != std::this_thread::get_id()) {
+            same_reader_thread = false;
+          }
+          *out = std::move(replies.front());
+          replies.erase(replies.begin());
+          return true;
+        },
+        [&](const QByteArray &raw_cmd) {
+          QJsonObject parsed;
+          if (!chrome_control_mcp::parseFrameBody(
+                  raw_cmd.mid(chrome_control_mcp::kNativeFrameHeaderBytes),
+                  &parsed)) {
+            return false;
+          }
+          const QString id = parsed.value(QStringLiteral("id")).toString();
+          const QByteArray reply = chrome_control_mcp::encodeFrame(QJsonObject{
+              {QStringLiteral("type"), QStringLiteral("result")},
+              {QStringLiteral("id"), id},
+              {QStringLiteral("payload"),
+               QJsonObject{{QStringLiteral("seq"), ++commands_seen}}}});
+          {
+            const std::lock_guard<std::mutex> lock(queue_mutex);
+            replies.push_back(reply);
+          }
+          queue_cv.notify_one();
+          return true;
+        });
+  });
+
+  for (int i = 1; i <= 4; ++i) {
+    const auto exchange = server.sendCommandAwaitReply(
+        QJsonObject{{QStringLiteral("type"), QStringLiteral("command")},
+                    {QStringLiteral("id"), QStringLiteral("loop-%1").arg(i)},
+                    {QStringLiteral("cmd"), QStringLiteral("tabs")}});
+    QVERIFY2(exchange.ok, qPrintable(exchange.error));
+    QCOMPARE(exchange.reply.value(QStringLiteral("payload"))
+                 .toObject()
+                 .value(QStringLiteral("seq"))
+                 .toInt(),
+             i);
+  }
+
+  server.stop();
+  relay.join();
+  closeNativeIpcHandle(pipe);
+  QVERIFY(same_reader_thread);
+  QCOMPARE(commands_seen, 4);
 }
 
 int main(int argc, char *argv[]) {

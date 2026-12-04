@@ -31,14 +31,16 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <iostream>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <thread>
 #include <utility>
 
-#ifndef Q_OS_WIN
+#ifdef Q_OS_WIN
+#include <io.h>
+#else
 #include <cerrno>
 #include <poll.h>
 #include <unistd.h>
@@ -77,8 +79,10 @@ bool stdinReadExact(char *buffer, qsizetype size) {
   qsizetype offset = 0;
   while (offset < size) {
 #ifdef Q_OS_WIN
-    std::cin.read(buffer + offset, static_cast<std::streamsize>(size - offset));
-    const std::streamsize received = std::cin.gcount();
+    const auto chunk = static_cast<unsigned int>(std::min<qsizetype>(
+        size - offset,
+        static_cast<qsizetype>(std::numeric_limits<int>::max())));
+    const int received = _read(_fileno(stdin), buffer + offset, chunk);
     if (received <= 0) {
       return false;
     }
@@ -747,9 +751,7 @@ int runBrowserRelay() {
   // to reconcile for nothing. It writes through the same stdout lock as the
   // raw pump.
   BridgeServerWatcher watcher(offered, liveServerIds, watcher_writer);
-  while (relayPumpOnceRaw(pipe, raw_reader, raw_writer)) {
-    // keep pumping until either side closes
-  }
+  runRawRelayLoop(pipe, raw_reader, raw_writer);
   // The pipe first: the watcher never touches it, and the server should get
   // its endpoint back even if joining the watcher has to wait out a write.
   closeNativeIpcHandle(pipe);
