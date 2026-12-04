@@ -1095,6 +1095,8 @@ QString argSemanticError(const QString &key, const QJsonValue &value) {
                ? QString()
                : QStringLiteral("tab_id must be a positive integer");
   }
+  // Frame IDs come from browser_frames and must be printable, bounded tokens
+  // so control characters cannot corrupt snapshot headers or CDP params.
   if (key == QLatin1String("frame_id")) {
     const QString frame = value.toString();
     if (frame.isEmpty() || frame.size() > 256 ||
@@ -1106,6 +1108,7 @@ QString argSemanticError(const QString &key, const QJsonValue &value) {
     }
     return QString();
   }
+  // Pointer input, scroll edges, typing cadence, and network/download bounds.
   if (key == QLatin1String("button")) {
     return buttonSemanticError(value);
   }
@@ -1150,6 +1153,7 @@ QString argSemanticError(const QString &key, const QJsonValue &value) {
                ? QString()
                : QStringLiteral("download_id must be a positive integer");
   }
+  // Device emulation, throttling, and PDF print margin constraints.
   if (key == QLatin1String("color_scheme")) {
     const QString v = value.toString();
     return v == QLatin1String("light") || v == QLatin1String("dark") ||
@@ -1196,6 +1200,8 @@ QString argSemanticError(const QString &key, const QJsonValue &value) {
                ? QString()
                : QStringLiteral("%1 must be between 0 and 20 inches").arg(key);
   }
+  // Recording resolution, screenshot purpose, navigation wait, and embedded
+  // action snapshot filter modes.
   if (key == QLatin1String("resolution")) {
     const QString resolution = value.toString();
     return resolution == QLatin1String("standard") ||
@@ -2466,6 +2472,8 @@ QString applyWindowExtra(const QJsonObject &arguments) {
 
 QString applyToolExtras(const QString &tool, const QJsonObject &arguments,
                         const RefIndexMap &ref_index, QJsonObject &command) {
+  // Multi-field form fill and optional profile selection come first because
+  // they validate cross-tab/cross-frame bindings up front.
   if (tool == QLatin1String("browser_fill_form")) {
     return applyFillFormFields(arguments, ref_index, command);
   }
@@ -2475,6 +2483,7 @@ QString applyToolExtras(const QString &tool, const QJsonObject &arguments,
       return profile;
     }
   }
+  // Navigation and window lifecycle tools enforce safe http(s) URL schemes.
   if (tool == QLatin1String("browser_navigate")) {
     return navigationUrlError(arguments.value(QStringLiteral("url")).toString(),
                               tool, true);
@@ -2492,6 +2501,7 @@ QString applyToolExtras(const QString &tool, const QJsonObject &arguments,
       return applyWindowExtra(arguments);
     }
   }
+  // Input, wait, emulation, print, tab-grouping, and screenshot validation.
   if (tool == QLatin1String("browser_type")) {
     return applyTypeExtra(arguments);
   }
@@ -2529,6 +2539,8 @@ QString applyToolExtras(const QString &tool, const QJsonObject &arguments,
     return downloadFilenameError(filename,
                                  QStringLiteral("browser_record_start"));
   }
+  // Snapshot, find, read, drag, select, file transfer, clipboard, and tab
+  // selection rules.
   if (tool == QLatin1String("browser_find")) {
     FindQuery query;
     return findQueryFrom(arguments, &query);

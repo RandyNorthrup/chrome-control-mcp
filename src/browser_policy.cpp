@@ -440,6 +440,8 @@ bool appendAuditRecord(const QString &log_path, const AuditRecord &record,
   if (cleaned.isEmpty()) {
     return false;
   }
+  // Build one compact JSONL audit event, normalizing any target URL down to its
+  // scheme://host[:port] origin so query tokens or paths are never logged.
   QJsonObject entry{
       {QStringLiteral("ts"),
        QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs)},
@@ -471,6 +473,8 @@ bool appendAuditRecord(const QString &log_path, const AuditRecord &record,
   QByteArray line = QJsonDocument(entry).toJson(QJsonDocument::Compact);
   line.append('\n');
 
+  // Serialize under an in-process mutex so concurrent callers never interleave
+  // partial JSON lines, creating missing parent directories first.
   const std::scoped_lock lock(auditMutex());
   const QFileInfo info(cleaned);
   const QDir parent = info.dir();
@@ -480,6 +484,8 @@ bool appendAuditRecord(const QString &log_path, const AuditRecord &record,
     return false;
   }
 #ifdef Q_OS_WIN
+  // Refuse symlink or junction targets so a local attacker cannot redirect
+  // audit appends onto an arbitrary file.
   if (info.isSymLink() || info.isJunction()) {
     setError(error_out, QStringLiteral("Refusing to append to symlinked audit "
                                        "log: %1")
@@ -499,6 +505,8 @@ bool appendAuditRecord(const QString &log_path, const AuditRecord &record,
   }
   return true;
 #else
+  // Open atomically without following symlinks, verify the descriptor is a
+  // regular file, clamp permissions to 0600, and write the full line cleanly.
   const QByteArray native = QFile::encodeName(cleaned);
   int flags = O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC;
 #ifdef O_NOFOLLOW

@@ -166,7 +166,7 @@ struct ServeState {
   std::deque<QJsonObject> pending;
   QJsonValue active_id;
   std::shared_ptr<std::atomic<bool>> active_cancel;
-  BrowserControl *browser{nullptr};
+  std::weak_ptr<BrowserControl> browser;
   bool eof{false};
   bool abnormal_read{false};
   bool stop_requested{false};
@@ -269,8 +269,8 @@ void runStdinReaderLoop(const std::shared_ptr<ServeState> &state) {
           // Cancel the actively executing tool call and wake any blocked
           // bridge pipe read immediately.
           state->active_cancel->store(true, std::memory_order_release);
-          if (state->browser != nullptr) {
-            state->browser->cancelActiveCommand();
+          if (const auto live_browser = state->browser.lock()) {
+            live_browser->cancelActiveCommand();
           }
         } else {
           // Drop any matching request still waiting in the FIFO queue so it
@@ -310,9 +310,10 @@ void runStdinReaderLoop(const std::shared_ptr<ServeState> &state) {
 // `notifications/cancelled` even while a long-running browser tool is blocked
 // on the pipe, while requests themselves execute strictly FIFO on this thread.
 // Returns true on clean EOF and false on abnormal teardown.
-bool serveRequests(BrowserControl *browser_ptr, const McpServerPolicy &policy) {
+bool serveRequests(const std::shared_ptr<BrowserControl> &browser,
+                   const McpServerPolicy &policy) {
   const auto state = std::make_shared<ServeState>();
-  state->browser = browser_ptr;
+  state->browser = browser;
 
   std::thread reader_thread([state] { runStdinReaderLoop(state); });
 
@@ -356,7 +357,7 @@ bool serveRequests(BrowserControl *browser_ptr, const McpServerPolicy &policy) {
     };
 
     const std::optional<QJsonObject> response =
-        handleRequest(msg, browser_ptr, policy, call_ctx);
+        handleRequest(msg, browser.get(), policy, call_ctx);
 
     {
       const std::lock_guard<std::mutex> lock(state->mutex);
@@ -378,10 +379,10 @@ bool serveRequests(BrowserControl *browser_ptr, const McpServerPolicy &policy) {
 
   bool reader_finished = false;
   {
-    // Clear browser pointer before returning so a detached reader on a broken
-    // stdout pipe can never dereference a destroyed BrowserControl.
+    // Clear browser weak_ptr before returning so a detached reader on a broken
+    // stdout pipe cannot signal cancellation during teardown.
     const std::lock_guard<std::mutex> lock(state->mutex);
-    state->browser = nullptr;
+    state->browser.reset();
     state->stop_requested = true;
     reader_finished = state->eof || state->abnormal_read;
   }
@@ -807,20 +808,19 @@ int runMcpProcess(int argc, char *const *argv) {
     }
   }
 
-  chrome_control_mcp::BrowserControl browser;
+  const auto browser = std::make_shared<chrome_control_mcp::BrowserControl>();
   if (policy.origin_policy.active()) {
-    browser.setOriginPolicy(policy.origin_policy.toWireJson());
+    browser->setOriginPolicy(policy.origin_policy.toWireJson());
   }
   QString browser_error;
-  if (!browser.start(&browser_error)) {
+  if (!browser->start(&browser_error)) {
     std::cerr << "browser control unavailable for now: "
               << browser_error.toStdString()
               << " (retried on the next browser tool call)\n";
   }
-  chrome_control_mcp::BrowserControl *const browser_ptr = &browser;
 
-  const bool clean_exit = serveRequests(browser_ptr, policy);
-  browser.stop();
+  const bool clean_exit = serveRequests(browser, policy);
+  browser->stop();
   // A clean EOF (the gateway closed our stdin) exits 0; an abnormal teardown --
   // an oversized line that desynchronized the stream, or a failed response
   // write -- exits non-zero so the parent gateway can distinguish a normal
