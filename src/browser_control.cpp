@@ -236,12 +236,15 @@ bool BrowserControl::isCancelled() const {
 
 void BrowserControl::awaitAttachingRelay() const {
   const auto deadline = Clock::now() + relay_attach_wait_;
-  while (Clock::now() < deadline && !isCancelled()) {
+  for (;;) {
+    const auto now = Clock::now();
+    if (now >= deadline || isCancelled()) {
+      return;
+    }
     const auto remaining =
-        std::chrono::duration_cast<std::chrono::milliseconds>(deadline -
-                                                              Clock::now());
+        std::chrono::ceil<std::chrono::milliseconds>(deadline - now);
     const auto slice = std::min(remaining, kRelayAttachPoll);
-    if (slice.count() <= 0 || pipe_.waitForClientConnected(slice)) {
+    if (pipe_.waitForClientConnected(slice)) {
       return;
     }
   }
