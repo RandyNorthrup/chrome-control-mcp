@@ -207,6 +207,7 @@ private slots:
   void batch1_v118SnapshotDefaultCapO1RefsAndScreenshotFastValidation();
   void batch4_v118MultiFindActionSnapshotsNamedFilesAndClipboardImage();
   void batch5_v118OopifFramesPerFrameRefPreservationAndBinding();
+  void v1181_staleRefTabMismatchAgentReleaseAndClippedScreenshot();
 };
 
 void BrowserBridgeTests::beginCommand_refusedWhenNotConnected() {
@@ -2001,6 +2002,113 @@ void BrowserBridgeTests::
                    QStringLiteral("browser_click"),
                    QJsonObject{{QStringLiteral("ref"), QStringLiteral("e3")}})
                .ok);
+}
+
+void BrowserBridgeTests::
+    v1181_staleRefTabMismatchAgentReleaseAndClippedScreenshot() {
+  BrowserBridgeSession session;
+  session.onHostConnected();
+
+  // Snapshot two tabs belonging to two agents: tab 101 (e1/e2) and tab 202
+  // (e3/e4).
+  const QString snap101 = snapshotTab(
+      session,
+      twoButtonPayload(10, QStringLiteral("Post"), 11, QStringLiteral("Draft")),
+      101, 1);
+  const QString ref101 = refFor(snap101, QStringLiteral("Post"));
+  QVERIFY(!ref101.isEmpty());
+  const QString snap202 = snapshotTab(
+      session,
+      twoButtonPayload(20, QStringLiteral("Like"), 21, QStringLiteral("Share")),
+      202, 1);
+  const QString ref202 = refFor(snap202, QStringLiteral("Like"));
+  QVERIFY(!ref202.isEmpty());
+
+  // P0 #1: Advance tab 202's DOM epoch so ref202 is now stale. Passing ref202
+  // with tab_id: 101 MUST report the tab-mismatch error rather than telling the
+  // tab-101 caller that tab 202 changed.
+  const auto nav202 = session.beginCommand(
+      QStringLiteral("browser_navigate"),
+      QJsonObject{{QStringLiteral("tab_id"), 202},
+                  {QStringLiteral("url"), QStringLiteral("https://b.test/2")}});
+  QVERIFY2(nav202.ok, qPrintable(nav202.error));
+  (void)session.onReply(tabFrame(frameId(nav202), QStringLiteral("navigate"),
+                                 QJsonObject{{QStringLiteral("ok"), true}}, 202,
+                                 2));
+  QVERIFY(session.tabStale(202));
+
+  const auto cross_tab =
+      session.beginCommand(QStringLiteral("browser_click"),
+                           QJsonObject{{QStringLiteral("tab_id"), 101},
+                                       {QStringLiteral("ref"), ref202}});
+  QVERIFY(!cross_tab.ok);
+  QVERIFY2(cross_tab.error.contains(QStringLiteral("belongs to tab 202")) &&
+               cross_tab.error.contains(QStringLiteral("tab_id 101")),
+           qPrintable(cross_tab.error));
+
+  // #5: Calling with ref202 on its own tab reports staleness and recommends
+  // browser_find or browser_snapshot.
+  const auto stale_same_tab =
+      session.beginCommand(QStringLiteral("browser_click"),
+                           QJsonObject{{QStringLiteral("ref"), ref202}});
+  QVERIFY(!stale_same_tab.ok);
+  QVERIFY2(stale_same_tab.error.contains(
+               QStringLiteral("page changed in tab 202")) &&
+               stale_same_tab.error.contains(
+                   QStringLiteral("browser_find or browser_snapshot")),
+           qPrintable(stale_same_tab.error));
+
+  // Re-snapshot tab 202 so both tabs have live refs before testing agent
+  // release.
+  const QString snap202_live = snapshotTab(
+      session,
+      twoButtonPayload(20, QStringLiteral("Like"), 21, QStringLiteral("Share")),
+      202, 2);
+  const QString ref202_live = refFor(snap202_live, QStringLiteral("Like"));
+  QVERIFY(!ref202_live.isEmpty());
+
+  // #2: Releasing agent "alpha" (tab 101) when another agent still holds tab
+  // 202 drops ONLY tab 101's refs via goneTabIds and leaves tab 202 live.
+  const auto rel = session.beginCommand(
+      QStringLiteral("browser_release"),
+      QJsonObject{{QStringLiteral("agent"), QStringLiteral("alpha")}});
+  QVERIFY2(rel.ok, qPrintable(rel.error));
+  QCOMPARE(rel.frame.value(QStringLiteral("agent")).toString(),
+           QStringLiteral("alpha"));
+  QJsonObject rel_frame =
+      resultFrame(frameId(rel), QStringLiteral("release"),
+                  QJsonObject{{QStringLiteral("ok"), true},
+                              {QStringLiteral("released"), QJsonArray{101}},
+                              {QStringLiteral("tabs_still_held"), 0},
+                              {QStringLiteral("other_agents_tabs_held"), 1}});
+  rel_frame.insert(QStringLiteral("goneTabIds"), QJsonArray{101});
+  const auto rel_in = session.onReply(rel_frame);
+  QVERIFY(!rel_in.is_error);
+  QVERIFY(!session.refIndex().contains(ref101));
+  QVERIFY(session.refIndex().contains(ref202_live));
+
+  // #11: Screenshot reply with zoom.clipped appends a clipping note.
+  const auto shot =
+      session.beginCommand(QStringLiteral("browser_screenshot"),
+                           QJsonObject{{QStringLiteral("tab_id"), 202},
+                                       {QStringLiteral("ref"), ref202_live}});
+  QVERIFY2(shot.ok, qPrintable(shot.error));
+  QJsonObject shot_payload = screenshotPayload(pngHeaderBase64(120, 80));
+  shot_payload.insert(QStringLiteral("zoom"),
+                      QJsonObject{{QStringLiteral("x"), 0},
+                                  {QStringLiteral("y"), 0},
+                                  {QStringLiteral("width"), 120},
+                                  {QStringLiteral("height"), 80},
+                                  {QStringLiteral("clipped"), true},
+                                  {QStringLiteral("clipped_edges"),
+                                   QJsonArray{QStringLiteral("top"),
+                                              QStringLiteral("right")}}});
+  const auto shot_in = session.onReply(tabFrame(
+      frameId(shot), QStringLiteral("screenshot"), shot_payload, 202, 2));
+  QVERIFY(!shot_in.is_error);
+  QVERIFY2(shot_in.text.contains(QStringLiteral("extends past the viewport")) &&
+               shot_in.text.contains(QStringLiteral("top/right")),
+           qPrintable(shot_in.text));
 }
 
 QTEST_MAIN(BrowserBridgeTests)

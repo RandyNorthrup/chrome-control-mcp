@@ -157,6 +157,8 @@ private slots:
   void buildCommand_batch1v118DiagnosticFiltersAndCatalogDiet();
   void buildCommand_batch4v118AutomationCompleteness();
   void buildCommand_batch5v118OopifFramesAndFrameId();
+  void renderSnapshot_v1181ProbeFixesPlaceholderNestingAndFrames();
+  void buildCommand_v1181ReportFixesContractsAndFormatting();
 };
 
 void BrowserContractTests::
@@ -2080,8 +2082,9 @@ void BrowserContractTests::catalog_releaseIsAdvertisedWithItsArguments() {
   QVERIFY(schema.value(QStringLiteral("required")).toArray().isEmpty());
   const QJsonObject properties =
       schema.value(QStringLiteral("properties")).toObject();
-  QCOMPARE(properties.keys(), (QStringList{QStringLiteral("keep_open"),
-                                           QStringLiteral("tab_id")}));
+  QCOMPARE(properties.keys(),
+           (QStringList{QStringLiteral("agent"), QStringLiteral("keep_open"),
+                        QStringLiteral("tab_id")}));
   QCOMPARE(properties.value(QStringLiteral("keep_open"))
                .toObject()
                .value(QStringLiteral("type"))
@@ -2323,7 +2326,9 @@ void BrowserContractTests::catalog_agentOnExactlyNewTabAndSelectTab() {
     }
   }
   QCOMPARE(advertised, (QSet<QString>{QStringLiteral("browser_new_tab"),
-                                      QStringLiteral("browser_select_tab")}));
+                                      QStringLiteral("browser_release"),
+                                      QStringLiteral("browser_select_tab"),
+                                      QStringLiteral("browser_tabs")}));
   const QJsonObject agent = properties.value(QStringLiteral("browser_new_tab"))
                                 .value(QStringLiteral("agent"))
                                 .toObject();
@@ -3048,6 +3053,196 @@ void BrowserContractTests::buildCommand_batch5v118OopifFramesAndFrameId() {
                         {QStringLiteral("value"), QStringLiteral("other")}}}}},
            combined_refs)
            .ok);
+}
+
+void BrowserContractTests::
+    renderSnapshot_v1181ProbeFixesPlaceholderNestingAndFrames() {
+  // P1: Placeholder renders in state suffix only when distinct from name.
+  QJsonObject unnamed_input =
+      node(101, QStringLiteral("textbox"), QString(), true);
+  unnamed_input.insert(QStringLiteral("editable"), true);
+  unnamed_input.insert(QStringLiteral("placeholder"), QStringLiteral("Filter"));
+  QJsonObject matching_input =
+      node(102, QStringLiteral("textbox"), QStringLiteral("Filter"), true);
+  matching_input.insert(QStringLiteral("editable"), true);
+  matching_input.insert(QStringLiteral("placeholder"),
+                        QStringLiteral("Filter"));
+  const SnapshotView ph_view = renderSnapshot(QJsonObject{
+      {QStringLiteral("nodes"), QJsonArray{unnamed_input, matching_input}}});
+  QVERIFY2(ph_view.outline.contains(QStringLiteral("placeholder=Filter")),
+           qPrintable(ph_view.outline));
+  QCOMPARE(ph_view.outline.count(QStringLiteral("placeholder=Filter")), 1);
+
+  // P2: Dropped non-renderable wrapper must NOT re-parent its deeper child
+  // onto the preceding sibling.
+  QJsonObject mdn_link =
+      node(201, QStringLiteral("link"), QStringLiteral("MDN"), true);
+  mdn_link.insert(QStringLiteral("depth"), 2);
+  QJsonObject dropped_wrapper =
+      node(202, QStringLiteral("generic"), QString(), false);
+  dropped_wrapper.insert(QStringLiteral("depth"), 2);
+  QJsonObject nav =
+      node(203, QStringLiteral("navigation"), QStringLiteral("Main"), false);
+  nav.insert(QStringLiteral("depth"), 3);
+  QJsonObject nav_item =
+      node(204, QStringLiteral("link"), QStringLiteral("HTML"), true);
+  nav_item.insert(QStringLiteral("depth"), 4);
+  const SnapshotView tree_view = renderSnapshot(
+      QJsonObject{{QStringLiteral("nodes"),
+                   QJsonArray{mdn_link, dropped_wrapper, nav, nav_item}}});
+  QCOMPARE(tree_view.lines.size(), 3);
+  QCOMPARE(tree_view.lines.at(0).name, QStringLiteral("MDN"));
+  QCOMPARE(tree_view.lines.at(0).depth, 0);
+  QCOMPARE(tree_view.lines.at(1).role, QStringLiteral("navigation"));
+  QCOMPARE(tree_view.lines.at(1).parent, -1);
+  QCOMPARE(tree_view.lines.at(1).depth, 0);
+  QCOMPARE(tree_view.lines.at(2).parent, 1);
+  QCOMPARE(tree_view.lines.at(2).depth, 1);
+
+  // P4: browser_frames accepts full_urls:bool and rejects wrong type; omitted
+  // frame URLs trim huge query strings.
+  const ExtensionCommand frames_full = buildExtensionCommand(
+      QStringLiteral("browser_frames"),
+      QJsonObject{{QStringLiteral("full_urls"), true}}, {});
+  QVERIFY2(frames_full.ok, qPrintable(frames_full.error));
+  QCOMPARE(frames_full.command.value(QStringLiteral("full_urls")).toBool(),
+           true);
+  QVERIFY(!buildExtensionCommand(QStringLiteral("browser_frames"),
+                                 QJsonObject{{QStringLiteral("full_urls"),
+                                              QStringLiteral("yes")}},
+                                 {})
+               .ok);
+
+  const QString long_runner =
+      QStringLiteral("https://abc.mdnplay.dev/runner.html?state=") +
+      QString(400, QLatin1Char('x'));
+  const SnapshotView omitted_view = renderSnapshot(
+      QJsonObject{{QStringLiteral("omittedFrames"), QJsonArray{long_runner}},
+                  {QStringLiteral("nodes"), QJsonArray{mdn_link}}});
+  QVERIFY(omitted_view.outline.contains(
+      QStringLiteral("https://abc.mdnplay.dev/runner.html?state=")));
+  QVERIFY(omitted_view.outline.contains(QStringLiteral("\u2026")));
+  QVERIFY(!omitted_view.outline.contains(QString(200, QLatin1Char('x'))));
+}
+
+void BrowserContractTests::
+    buildCommand_v1181ReportFixesContractsAndFormatting() {
+  // #2: browser_tabs and browser_release accept and validate optional agent.
+  const ExtensionCommand tabs_agent = buildExtensionCommand(
+      QStringLiteral("browser_tabs"),
+      QJsonObject{{QStringLiteral("agent"), QStringLiteral(" social ")}}, {});
+  QVERIFY2(tabs_agent.ok, qPrintable(tabs_agent.error));
+  QCOMPARE(tabs_agent.command.value(QStringLiteral("agent")).toString(),
+           QStringLiteral("social"));
+  const ExtensionCommand rel_agent = buildExtensionCommand(
+      QStringLiteral("browser_release"),
+      QJsonObject{{QStringLiteral("agent"), QStringLiteral("social")},
+                  {QStringLiteral("keep_open"), true}},
+      {});
+  QVERIFY2(rel_agent.ok, qPrintable(rel_agent.error));
+  QCOMPARE(rel_agent.command.value(QStringLiteral("agent")).toString(),
+           QStringLiteral("social"));
+  QVERIFY(!buildExtensionCommand(QStringLiteral("browser_release"),
+                                 QJsonObject{{QStringLiteral("agent"), 123}},
+                                 {})
+               .ok);
+
+  // #14: browser_read all:true requires selector.
+  const ExtensionCommand read_all = buildExtensionCommand(
+      QStringLiteral("browser_read"),
+      QJsonObject{{QStringLiteral("selector"), QStringLiteral("article")},
+                  {QStringLiteral("all"), true}},
+      {});
+  QVERIFY2(read_all.ok, qPrintable(read_all.error));
+  QCOMPARE(read_all.command.value(QStringLiteral("all")).toBool(), true);
+  chrome_control_mcp::browser::ReadRequest rr;
+  QVERIFY(!chrome_control_mcp::browser::readRequestFrom(
+               QJsonObject{{QStringLiteral("all"), true}}, &rr)
+               .isEmpty());
+  QVERIFY(!buildExtensionCommand(QStringLiteral("browser_read"),
+                                 QJsonObject{{QStringLiteral("all"), true}}, {})
+               .ok);
+
+  // #17/#19: browser_wait_for case_sensitive, exclude_editable, and combined
+  // selector + text.
+  const ExtensionCommand wait_combo = buildExtensionCommand(
+      QStringLiteral("browser_wait_for"),
+      QJsonObject{{QStringLiteral("selector"), QStringLiteral("main")},
+                  {QStringLiteral("text"), QStringLiteral("Posted")},
+                  {QStringLiteral("case_sensitive"), true},
+                  {QStringLiteral("exclude_editable"), true}},
+      {});
+  QVERIFY2(wait_combo.ok, qPrintable(wait_combo.error));
+  QCOMPARE(wait_combo.command.value(QStringLiteral("selector")).toString(),
+           QStringLiteral("main"));
+  QCOMPARE(wait_combo.command.value(QStringLiteral("text")).toString(),
+           QStringLiteral("Posted"));
+  QCOMPARE(wait_combo.command.value(QStringLiteral("case_sensitive")).toBool(),
+           true);
+  QCOMPARE(
+      wait_combo.command.value(QStringLiteral("exclude_editable")).toBool(),
+      true);
+  QVERIFY(!buildExtensionCommand(
+               QStringLiteral("browser_wait_for"),
+               QJsonObject{{QStringLiteral("selector"), QStringLiteral("main")},
+                           {QStringLiteral("case_sensitive"), true}},
+               {})
+               .ok);
+  QVERIFY(!buildExtensionCommand(
+               QStringLiteral("browser_wait_for"),
+               QJsonObject{{QStringLiteral("selector"), QStringLiteral("main")},
+                           {QStringLiteral("exclude_editable"), true}},
+               {})
+               .ok);
+  QVERIFY(!buildExtensionCommand(
+               QStringLiteral("browser_wait_for"),
+               QJsonObject{{QStringLiteral("selector"), QStringLiteral("main")},
+                           {QStringLiteral("url"), QStringLiteral("/done")}},
+               {})
+               .ok);
+
+  // #25b: browser_console all_history flag.
+  const ExtensionCommand con_all = buildExtensionCommand(
+      QStringLiteral("browser_console"),
+      QJsonObject{{QStringLiteral("all_history"), true}}, {});
+  QVERIFY2(con_all.ok, qPrintable(con_all.error));
+  QCOMPARE(con_all.command.value(QStringLiteral("all_history")).toBool(), true);
+  QVERIFY(!buildExtensionCommand(QStringLiteral("browser_console"),
+                                 QJsonObject{{QStringLiteral("all_history"),
+                                              QStringLiteral("true")}},
+                                 {})
+               .ok);
+
+  // #20a & #21b: browser_find role-only and include:["href"].
+  const ExtensionCommand find_role = buildExtensionCommand(
+      QStringLiteral("browser_find"),
+      QJsonObject{
+          {QStringLiteral("role"), QStringLiteral("textbox")},
+          {QStringLiteral("include"), QJsonArray{QStringLiteral("href")}}},
+      {});
+  QVERIFY2(find_role.ok, qPrintable(find_role.error));
+  QVERIFY(!buildExtensionCommand(
+               QStringLiteral("browser_find"),
+               QJsonObject{{QStringLiteral("role"), QStringLiteral("link")},
+                           {QStringLiteral("include"),
+                            QJsonArray{QStringLiteral("bogus")}}},
+               {})
+               .ok);
+
+  // #21a: Value preview preserves commas and parentheses via quoting while
+  // keeping plain values unquoted.
+  QJsonObject price =
+      node(301, QStringLiteral("textbox"), QStringLiteral("Price"), true);
+  price.insert(QStringLiteral("value"), QStringLiteral("1,234 (USD)"));
+  QJsonObject qty =
+      node(302, QStringLiteral("textbox"), QStringLiteral("Qty"), true);
+  qty.insert(QStringLiteral("value"), QStringLiteral("7"));
+  const SnapshotView val_view = renderSnapshot(
+      QJsonObject{{QStringLiteral("nodes"), QJsonArray{price, qty}}});
+  QVERIFY2(val_view.outline.contains(QStringLiteral("value=\"1,234 (USD)\"")),
+           qPrintable(val_view.outline));
+  QVERIFY2(val_view.outline.contains(QStringLiteral("value=7")),
+           qPrintable(val_view.outline));
 }
 
 QTEST_MAIN(BrowserContractTests)

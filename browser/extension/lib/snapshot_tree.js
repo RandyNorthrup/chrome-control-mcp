@@ -221,7 +221,84 @@ export function buildBoundsMap(snapshot) {
   return map;
 }
 
-// The backend ids of the main document's nodes. DOMSnapshot lists the main frame's document
+// Extract non-empty `placeholder` attributes from DOMSnapshot keyed by backendNodeId so inputs
+// without an accessible name stay searchable via browser_find and visible in snapshots with zero
+// extra CDP round-trips.
+export function buildPlaceholderMap(snapshot) {
+  const map = new Map();
+  const strings = (snapshot && snapshot.strings) || [];
+  const placeholderIndices = new Set();
+  for (let i = 0; i < strings.length; i += 1) {
+    const raw = strings[i];
+    if (typeof raw === "string" && raw.toLowerCase() === "placeholder") {
+      placeholderIndices.add(i);
+    }
+  }
+  if (placeholderIndices.size === 0) {
+    return map;
+  }
+  for (const doc of (snapshot && snapshot.documents) || []) {
+    const nodes = (doc && doc.nodes) || {};
+    const backendIds = nodes.backendNodeId || [];
+    const attrLists = nodes.attributes || [];
+    for (let i = 0; i < backendIds.length; i += 1) {
+      const backend = backendIds[i];
+      const attrs = attrLists[i];
+      if (typeof backend !== "number" || !attrs || map.has(backend)) {
+        continue;
+      }
+      for (let j = 0; j + 1 < attrs.length; j += 2) {
+        if (placeholderIndices.has(attrs[j])) {
+          const val = String(strings[attrs[j + 1]] ?? "").trim();
+          if (val) {
+            map.set(backend, val.slice(0, AX_VALUE_MAX_CHARS));
+          }
+          break;
+        }
+      }
+    }
+  }
+  return map;
+}
+
+// Extract non-empty `href` attributes from DOMSnapshot keyed by backendNodeId so
+// browser_find include:["href"] returns link targets with zero extra CDP round-trips.
+export function buildHrefMap(snapshot) {
+  const map = new Map();
+  const strings = (snapshot && snapshot.strings) || [];
+  const hrefIndices = new Set();
+  for (let i = 0; i < strings.length; i += 1) {
+    const raw = strings[i];
+    if (typeof raw === "string" && raw.toLowerCase() === "href") {
+      hrefIndices.add(i);
+    }
+  }
+  if (hrefIndices.size === 0) {
+    return map;
+  }
+  for (const doc of (snapshot && snapshot.documents) || []) {
+    const nodes = (doc && doc.nodes) || {};
+    const backendIds = nodes.backendNodeId || [];
+    const attrLists = nodes.attributes || [];
+    for (let i = 0; i < backendIds.length; i += 1) {
+      const backend = backendIds[i];
+      const attrs = attrLists[i];
+      if (typeof backend !== "number" || !attrs || map.has(backend)) {
+        continue;
+      }
+      for (let j = 0; j + 1 < attrs.length; j += 2) {
+        if (hrefIndices.has(attrs[j])) {
+          const val = String(strings[attrs[j + 1]] ?? "").trim();
+          if (val && !/^javascript:/i.test(val)) {
+            map.set(backend, val.slice(0, 512));
+          }
+          break;
+        }
+      }
+    }
+  }
+  return map;
+}
 // first; a same-process subframe's layout boxes are in its own document's coordinates, so only
 // these can be compared with the viewport.
 export function mainDocumentBackends(snapshot) {
@@ -365,7 +442,14 @@ export function hasUsableBox(boundsByBackend, backend) {
   return Boolean(box) && box.width > 0 && box.height > 0;
 }
 
-export function axNodeToCapture(node, depth, boundsByBackend, wiredByBackend) {
+export function axNodeToCapture(
+  node,
+  depth,
+  boundsByBackend,
+  wiredByBackend,
+  placeholderByBackend = null,
+  hrefByBackend = null,
+) {
   if (node.ignored) {
     return null;
   }
@@ -419,14 +503,29 @@ export function axNodeToCapture(node, depth, boundsByBackend, wiredByBackend) {
     // three values; it is never shown as free text.
     rec.wired = wired;
   }
+  const placeholder =
+    (typeof props.placeholder === "string" && props.placeholder.trim()) ||
+    (backend !== null &&
+      placeholderByBackend &&
+      placeholderByBackend.get(backend)) ||
+    "";
+  if (placeholder) {
+    rec.placeholder = placeholder.slice(0, AX_VALUE_MAX_CHARS);
+  }
+  if (role === "link" && backend !== null && hrefByBackend) {
+    const href = hrefByBackend.get(backend);
+    if (href) {
+      rec.href = href;
+    }
+  }
   axApplyGeometry(node, boundsByBackend, rec);
   axApplyStateFlags(props, role, rec);
   axApplyValueFields(node, props, rec);
   return rec;
 }
 
-// Walk the AX tree in document (pre-order) order, tracking depth, emitting the capture
-// nodes the C++ renderSnapshot consumes.
+// Walk the AX tree in document (pre-order) order, tracking true kept-ancestor links and emitting
+// the capture nodes the C++ renderSnapshot consumes.
 // The roots of the AX tree are the nodes no other node lists as a child.
 export function axRootsOf(axNodes) {
   const childOf = new Set();
@@ -442,58 +541,201 @@ export function axRootsOf(axNodes) {
 // to come off in document order -- the same reason the roots are seeded in reverse. Pushed forward,
 // the LAST child is walked first and its subtree can spend the whole node budget, truncating an
 // earlier sibling out of the outline while `truncated` gives no hint which part is missing.
-export function pushChildren(stack, node, byId, depth) {
+export function pushChildren(
+  stack,
+  node,
+  byId,
+  parentIdx,
+  ancestorOnscreen = null,
+) {
   const childIds = node.childIds;
   if (!childIds || childIds.length === 0) {
     return;
   }
-  const nextDepth = depth + 1;
   for (let i = childIds.length - 1; i >= 0; i -= 1) {
     const child = byId.get(childIds[i]);
     if (child) {
-      stack.push({ node: child, depth: nextDepth });
+      stack.push({ node: child, parentIdx, ancestorOnscreen });
     }
   }
 }
 
-// Depth-first walk of the seeded roots, emitting capture records in document order. The emitted cap
-// (MAX_CAPTURE_NODES) does not bound the WALK on its own -- axNodeToCapture drops unnamed structural
-// filler, so a tree of a million <div>s is traversed in full while `out` stays tiny, a
-// page-controlled way to hold the single command channel busy past the transport deadline. The
-// visit cap bounds that; either bound biting leaves the stack non-empty, reporting the outline as
-// partial rather than whole.
-export function walkAxTree(roots, byId, boundsByBackend, wiredByBackend) {
+function boxIntersectsRect(box, rect) {
+  return (
+    box.x + box.width > rect.x &&
+    box.x < rect.x + rect.width &&
+    box.y + box.height > rect.y &&
+    box.y < rect.y + rect.height
+  );
+}
+
+// Classify one AX node's viewport visibility for budget prioritization:
+// 2 = directly bounded on-screen, 1 = unbounded child of an on-screen ancestor, 0 = off-screen.
+function nodeViewportTier(
+  node,
+  boundsByBackend,
+  mainBackends,
+  rect,
+  ancestorOnscreen,
+) {
+  if (!rect) {
+    return { tier: 0, onscreen: ancestorOnscreen };
+  }
+  const backend =
+    typeof node.backendDOMNodeId === "number" ? node.backendDOMNodeId : null;
+  const box = backend === null ? null : boundsByBackend.get(backend);
+  if (box && (!mainBackends || mainBackends.has(backend))) {
+    const inside = boxIntersectsRect(box, rect);
+    return { tier: inside ? 2 : 0, onscreen: inside };
+  }
+  return {
+    tier: ancestorOnscreen === true ? 1 : 0,
+    onscreen: ancestorOnscreen,
+  };
+}
+
+// Mark one node and its kept-ancestor chain as selected, up to MAX_CAPTURE_NODES.
+function selectWithAncestors(idx, parentIndices, selected, remaining) {
+  const chain = [];
+  for (let cur = idx; cur >= 0 && !selected[cur]; cur = parentIndices[cur]) {
+    chain.push(cur);
+  }
+  const take = Math.min(chain.length, remaining);
+  for (let k = 0; k < take; k += 1) {
+    selected[chain[k]] = 1;
+  }
+  return take;
+}
+
+// Select up to MAX_CAPTURE_NODES records from `all`, prioritizing directly on-screen elements
+// (and their ancestor containers) first so visible controls are never truncated away on large
+// pages, then filling any remaining budget in document order. Recomputes exact kept-ancestor
+// depths so C++ rawParents never nests siblings under one another.
+function finalizeCapturedNodes(all, parentIndices, tiers, prioritizeViewport) {
+  const n = all.length;
+  if (n <= MAX_CAPTURE_NODES) {
+    const depthOf = new Int32Array(n);
+    for (let i = 0; i < n; i += 1) {
+      const p = parentIndices[i];
+      const depth = p < 0 ? 0 : depthOf[p] + 1;
+      depthOf[i] = depth;
+      all[i].depth = depth;
+    }
+    return all;
+  }
+  const selected = new Uint8Array(n);
+  let count = 0;
+  if (prioritizeViewport) {
+    for (let targetTier = 2; targetTier >= 1; targetTier -= 1) {
+      for (let i = 0; i < n && count < MAX_CAPTURE_NODES; i += 1) {
+        if (tiers[i] === targetTier && !selected[i]) {
+          count += selectWithAncestors(
+            i,
+            parentIndices,
+            selected,
+            MAX_CAPTURE_NODES - count,
+          );
+        }
+      }
+    }
+  }
+  for (let i = 0; i < n && count < MAX_CAPTURE_NODES; i += 1) {
+    if (!selected[i]) {
+      selected[i] = 1;
+      count += 1;
+    }
+  }
   const out = [];
+  const depthOf = new Int32Array(n);
+  for (let i = 0; i < n; i += 1) {
+    if (!selected[i]) {
+      continue;
+    }
+    let p = parentIndices[i];
+    while (p >= 0 && !selected[p]) {
+      p = parentIndices[p];
+    }
+    const depth = p < 0 ? 0 : depthOf[p] + 1;
+    depthOf[i] = depth;
+    all[i].depth = depth;
+    out.push(all[i]);
+  }
+  return out;
+}
+
+// Depth-first walk of the seeded roots, emitting capture records in document order with exact
+// kept-ancestor depths. When a viewport rect is provided, the walk scans up to `maxVisits` nodes
+// before capping to MAX_CAPTURE_NODES so visible elements late in DOM order (e.g. a sidebar filter
+// box on a long docs page) are never dropped ahead of off-screen content.
+export function walkAxTree(
+  roots,
+  byId,
+  boundsByBackend,
+  wiredByBackend,
+  viewport = null,
+  placeholderByBackend = null,
+  hrefByBackend = null,
+) {
+  const all = [];
+  const parentIndices = [];
+  const tiers = [];
   const seen = new Set();
   const stack = [];
-  for (let i = roots.length - 1; i >= 0; i--) {
-    stack.push({ node: roots[i], depth: 0 });
+  const rect = viewport && viewport.rect ? viewport.rect : null;
+  const mainBackends =
+    viewport && viewport.mainBackends ? viewport.mainBackends : null;
+  for (let i = roots.length - 1; i >= 0; i -= 1) {
+    stack.push({ node: roots[i], parentIdx: -1, ancestorOnscreen: null });
   }
   let visited = 0;
-  const maxVisits = 20 * MAX_CAPTURE_NODES;
-  while (
-    stack.length &&
-    out.length < MAX_CAPTURE_NODES &&
-    visited < maxVisits
-  ) {
-    visited++;
-    const { node, depth } = stack.pop();
+  const maxVisits = 30 * MAX_CAPTURE_NODES;
+  while (stack.length && visited < maxVisits) {
+    if (rect === null && all.length >= MAX_CAPTURE_NODES) {
+      break;
+    }
+    visited += 1;
+    const { node, parentIdx, ancestorOnscreen } = stack.pop();
     if (!node || seen.has(node.nodeId)) {
       continue;
     }
     seen.add(node.nodeId);
-    const rec = axNodeToCapture(node, depth, boundsByBackend, wiredByBackend);
+    const vis = nodeViewportTier(
+      node,
+      boundsByBackend,
+      mainBackends,
+      rect,
+      ancestorOnscreen,
+    );
+    const rec = axNodeToCapture(
+      node,
+      0,
+      boundsByBackend,
+      wiredByBackend,
+      placeholderByBackend,
+      hrefByBackend,
+    );
+    let nextParent = parentIdx;
     if (rec) {
-      out.push(rec);
+      nextParent = all.length;
+      all.push(rec);
+      parentIndices.push(parentIdx);
+      tiers.push(vis.tier);
     }
-    pushChildren(stack, node, byId, depth);
+    pushChildren(stack, node, byId, nextParent, vis.onscreen);
   }
-  // A non-empty stack means we hit a cap and dropped the rest of the tree; the caller must tell the
-  // model the outline is partial rather than present it as whole.
-  return { nodes: out, truncated: stack.length > 0 };
+  const truncated = stack.length > 0 || all.length > MAX_CAPTURE_NODES;
+  const nodes = finalizeCapturedNodes(all, parentIndices, tiers, rect !== null);
+  return { nodes, truncated };
 }
 
-export function buildNodes(axTree, boundsByBackend, wiredByBackend) {
+export function buildNodes(
+  axTree,
+  boundsByBackend,
+  wiredByBackend,
+  viewport = null,
+  placeholderByBackend = null,
+  hrefByBackend = null,
+) {
   const axNodes = (axTree && axTree.nodes) || [];
   const byId = new Map();
   for (let i = 0; i < axNodes.length; i += 1) {
@@ -504,6 +746,9 @@ export function buildNodes(axTree, boundsByBackend, wiredByBackend) {
     byId,
     boundsByBackend,
     wiredByBackend || new Map(),
+    viewport,
+    placeholderByBackend,
+    hrefByBackend,
   );
 }
 
@@ -783,6 +1028,78 @@ function capFrameText(value, maxChars) {
   return text.length > maxChars ? text.slice(0, maxChars) : text;
 }
 
+const MAX_FRAME_PATH_CHARS = 120;
+const MAX_FRAME_QUERY_CHARS = 80;
+const MAX_FRAME_HASH_CHARS = 40;
+const MAX_NON_HTTP_FRAME_URL_CHARS = 160;
+
+// Trim long query/fragment strings (and overly long paths or data URLs) in
+// browser_frames output so base64 runner states do not burn thousands of tokens
+// by default. Callers that need the complete URL can pass full_urls: true.
+export function shortenFrameUrl(rawUrl, fullUrls = false) {
+  const capped = capFrameText(rawUrl, MAX_TAB_URL_CHARS);
+  if (fullUrls || !capped) {
+    return { url: capped, shortened: false };
+  }
+  if (!/^https?:\/\//i.test(capped)) {
+    if (capped.length <= MAX_NON_HTTP_FRAME_URL_CHARS) {
+      return { url: capped, shortened: false };
+    }
+    return {
+      url: capped.slice(0, MAX_NON_HTTP_FRAME_URL_CHARS) + "\u2026",
+      shortened: true,
+    };
+  }
+  let parsed;
+  try {
+    parsed = new URL(capped);
+  } catch (_e) {
+    return { url: capped, shortened: false };
+  }
+  let shortened = false;
+  let pathname = parsed.pathname || "";
+  if (pathname.length > MAX_FRAME_PATH_CHARS) {
+    pathname = pathname.slice(0, MAX_FRAME_PATH_CHARS) + "\u2026";
+    shortened = true;
+  }
+  let search = parsed.search || "";
+  if (search.length > MAX_FRAME_QUERY_CHARS + 1) {
+    search = search.slice(0, MAX_FRAME_QUERY_CHARS + 1) + "\u2026";
+    shortened = true;
+  }
+  let hash = parsed.hash || "";
+  if (hash.length > MAX_FRAME_HASH_CHARS + 1) {
+    hash = hash.slice(0, MAX_FRAME_HASH_CHARS + 1) + "\u2026";
+    shortened = true;
+  }
+  return {
+    url: parsed.origin + pathname + search + hash,
+    shortened,
+  };
+}
+
+function isInheritedOriginUrl(url) {
+  const trimmed = typeof url === "string" ? url.trim() : "";
+  return trimmed === "" || /^about:(blank|srcdoc)$/i.test(trimmed);
+}
+
+// Read the document's own title from the AX tree root (RootWebArea) with zero
+// extra CDP round-trips; returns "" when the frame has no <title>.
+export function axRootTitle(axTree) {
+  const nodes = (axTree && axTree.nodes) || [];
+  for (let i = 0; i < nodes.length; i += 1) {
+    const node = nodes[i];
+    if (!node) {
+      continue;
+    }
+    const role = axValue(node.role).toLowerCase();
+    if (role === "rootwebarea" || role === "webarea") {
+      return axValue(node.name).trim();
+    }
+  }
+  return "";
+}
+
 // Flatten a CDP Page.getFrameTree plus any attached OOPIF child sessions and optional nested
 // child frame trees into a bounded list for browser_frames.
 export function flattenFrameTree(
@@ -790,11 +1107,16 @@ export function flattenFrameTree(
   childSessions = null,
   childTrees = null,
   maxFrames = MAX_LIST_FRAMES,
+  options = null,
 ) {
+  const fullUrls = Boolean(options && options.fullUrls === true);
   const frames = [];
   const seen = new Set();
+  const originById = new Map();
   let truncated = false;
+  let urlsShortened = false;
   const mainFrame = rootTree && rootTree.frame ? rootTree.frame : null;
+  const mainFrameId = mainFrame && mainFrame.id ? String(mainFrame.id) : "";
   const mainOrigin = mainFrame
     ? mainFrame.securityOrigin && mainFrame.securityOrigin !== "://"
       ? mainFrame.securityOrigin
@@ -815,24 +1137,45 @@ export function flattenFrameTree(
       return;
     }
     const child = childSessions ? childSessions.get(id) : null;
-    const url = capFrameText(
-      rawFrame.url || (child && child.url) || "",
-      MAX_TAB_URL_CHARS,
-    );
-    const origin =
+    const rawUrl = rawFrame.url || (child && child.url) || "";
+    const shaped = shortenFrameUrl(rawUrl, fullUrls);
+    if (shaped.shortened) {
+      urlsShortened = true;
+    }
+    const isMain =
+      frames.length === 0 &&
+      (!mainFrameId || id === mainFrameId) &&
+      !rawFrame.parentId &&
+      !parentOverride;
+    let parentId = String(rawFrame.parentId || parentOverride || "");
+    if (!isMain && !parentId && mainFrameId && id !== mainFrameId) {
+      parentId = mainFrameId;
+    }
+    let origin =
       rawFrame.securityOrigin && rawFrame.securityOrigin !== "://"
         ? capFrameText(rawFrame.securityOrigin, 256)
-        : originFromFrameUrl(url) || (child && child.origin) || "";
-    const parentId = String(rawFrame.parentId || parentOverride || "");
-    const isMain = frames.length === 0 && !parentId;
+        : originFromFrameUrl(rawUrl) || (child && child.origin) || "";
+    if (!origin && isInheritedOriginUrl(rawUrl)) {
+      const parentChild =
+        parentId && childSessions ? childSessions.get(parentId) : null;
+      origin =
+        (parentId && originById.get(parentId)) ||
+        (parentChild && parentChild.origin) ||
+        mainOrigin ||
+        "";
+    }
+    if (origin) {
+      originById.set(id, origin);
+    }
     const oopif = Boolean(child);
     const crossOrigin = isMain
       ? false
-      : oopif ||
-        (Boolean(origin) && Boolean(mainOrigin) && origin !== mainOrigin);
+      : origin && mainOrigin
+        ? origin !== mainOrigin
+        : oopif;
     const entry = {
       frame_id: id,
-      url,
+      url: shaped.url,
       origin,
       cross_origin: crossOrigin,
       oopif,
@@ -890,7 +1233,7 @@ export function flattenFrameTree(
       );
     }
   }
-  return { frames, count: frames.length, truncated };
+  return { frames, count: frames.length, truncated, urlsShortened };
 }
 
 // Restrict a multi-document DOMSnapshot to the single document matching @p frameId.

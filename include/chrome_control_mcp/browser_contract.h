@@ -40,11 +40,15 @@ struct SnapshotLine {
   QString text;
   QString role;
   QString name;
+  QString placeholder;
   QString value;
+  QString href;
+  QString visible_text;
   QString ref;
   qsizetype parent{-1};
   int depth{0};
   bool interactable{false};
+  bool editable{false};
   bool offscreen{false};
 };
 
@@ -119,6 +123,8 @@ struct Outline {
   QString text;
   int shown{0};
   int total{0};
+  int elements{0};
+  bool scoped_ref{false};
   QString error;
 };
 
@@ -133,6 +139,7 @@ struct FindQuery {
   QString regex;
   QString role;
   int max_results{10};
+  bool include_href{false};
 };
 
 /// Which part of a page browser_read returns: `max_chars` characters from

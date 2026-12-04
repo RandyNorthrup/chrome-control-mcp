@@ -99,6 +99,9 @@ const EXPORTED = [
   "extractSnapshotMediaAndFileInputs",
   "flattenFrameTree",
   "filterSnapshotToFrame",
+  "buildPlaceholderMap",
+  "shortenFrameUrl",
+  "axRootTitle",
   "parseOriginPolicy",
   "mergeOriginPolicies",
   "checkOriginPolicy",
@@ -5585,4 +5588,1351 @@ test("Batch 6 v1.18: origin policy matching, intersective managed+server merge, 
   });
   assert.equal(toggled.ok, true);
   assert.equal(toggled.paused, true);
+});
+
+test("v1.18.1 P1 & P2: viewport-first capture budget, placeholder extraction, and sibling nesting after dropped containers", () => {
+  // P2: Siblings whose wrapper containers are dropped must keep identical depth (never nest under
+  // the preceding sibling even when the second sibling sits deeper in the raw AX tree).
+  const p2Ax = {
+    nodes: [
+      {
+        nodeId: "root",
+        role: { value: "RootWebArea" },
+        name: { value: "MDN" },
+        childIds: ["logoWrap", "navOuter"],
+      },
+      {
+        nodeId: "logoWrap",
+        role: { value: "generic" },
+        name: { value: "" },
+        childIds: ["logoLink"],
+      },
+      {
+        nodeId: "logoLink",
+        role: { value: "link" },
+        name: { value: "MDN" },
+        backendDOMNodeId: 10,
+        childIds: [],
+      },
+      {
+        nodeId: "navOuter",
+        role: { value: "generic" },
+        name: { value: "" },
+        childIds: ["navInner"],
+      },
+      {
+        nodeId: "navInner",
+        role: { value: "generic" },
+        name: { value: "" },
+        childIds: ["nav"],
+      },
+      {
+        nodeId: "nav",
+        role: { value: "navigation" },
+        name: { value: "Main" },
+        backendDOMNodeId: 11,
+        childIds: ["navLink"],
+      },
+      {
+        nodeId: "navLink",
+        role: { value: "link" },
+        name: { value: "HTML" },
+        backendDOMNodeId: 12,
+        childIds: [],
+      },
+    ],
+  };
+  const p2Bounds = new Map([
+    [10, { x: 10, y: 10, width: 60, height: 24 }],
+    [11, { x: 100, y: 10, width: 400, height: 24 }],
+    [12, { x: 110, y: 10, width: 50, height: 24 }],
+  ]);
+  const p2Built = crossRealm(w.buildNodes(p2Ax, p2Bounds, new Map()));
+  const byName = new Map(p2Built.nodes.map((n) => [n.name, n]));
+  const rootNode = p2Built.nodes.find((n) => n.role === "rootwebarea");
+  assert.equal(rootNode.depth, 0);
+  // logoLink ("MDN" link) and nav ("Main") are both depth 1 children of root; nav must NOT be depth 2.
+  const mdnLink = p2Built.nodes.find(
+    (n) => n.role === "link" && n.name === "MDN",
+  );
+  assert.equal(mdnLink.depth, 1);
+  assert.equal(byName.get("Main").depth, mdnLink.depth);
+  assert.equal(byName.get("HTML").depth, 2);
+
+  // P1: On a large page exceeding MAX_CAPTURE_NODES, visible elements late in DOM order (e.g.
+  // MDN's left sidebar filter input) and their placeholder + landmark ancestor are preserved first.
+  const childIds = [];
+  const axNodes = [
+    {
+      nodeId: "root",
+      role: { value: "RootWebArea" },
+      name: { value: "Docs" },
+      childIds,
+    },
+  ];
+  const bounds = new Map();
+  const mainBackends = new Set();
+  const offCount = w.MAX_CAPTURE_NODES + 400;
+  for (let i = 0; i < offCount; i += 1) {
+    const id = "off-" + i;
+    const backend = 1000 + i;
+    childIds.push(id);
+    axNodes.push({
+      nodeId: id,
+      role: { value: "link" },
+      name: { value: "Offscreen Item " + i },
+      backendDOMNodeId: backend,
+      childIds: [],
+    });
+    bounds.set(backend, { x: 300, y: 3000 + i * 24, width: 120, height: 20 });
+    mainBackends.add(backend);
+  }
+  childIds.push("sidebar");
+  axNodes.push(
+    {
+      nodeId: "sidebar",
+      role: { value: "complementary" },
+      name: { value: "Sidebar" },
+      backendDOMNodeId: 9001,
+      childIds: ["filterInput", "sidebarItem"],
+    },
+    {
+      nodeId: "filterInput",
+      role: { value: "textbox" },
+      name: { value: "" },
+      backendDOMNodeId: 9002,
+      childIds: [],
+    },
+    {
+      nodeId: "sidebarItem",
+      role: { value: "link" },
+      name: { value: "<iframe>" },
+      backendDOMNodeId: 9003,
+      childIds: [],
+    },
+  );
+  bounds.set(9001, { x: 0, y: 80, width: 260, height: 600 });
+  bounds.set(9002, { x: 16, y: 100, width: 220, height: 32 });
+  bounds.set(9003, { x: 16, y: 150, width: 220, height: 24 });
+  mainBackends.add(9001);
+  mainBackends.add(9002);
+  mainBackends.add(9003);
+
+  const placeholderSnapshot = {
+    strings: ["", "placeholder", "Filter"],
+    documents: [
+      {
+        nodes: {
+          backendNodeId: [9002],
+          attributes: [[1, 2]],
+        },
+      },
+    ],
+  };
+  const placeholders = w.buildPlaceholderMap(placeholderSnapshot);
+  assert.equal(placeholders.get(9002), "Filter");
+
+  const viewport = {
+    rect: { x: 0, y: 0, width: 1567, height: 704 },
+    mainBackends,
+  };
+  const built = crossRealm(
+    w.buildNodes({ nodes: axNodes }, bounds, new Map(), viewport, placeholders),
+  );
+  assert.equal(built.truncated, true);
+  assert.equal(built.nodes.length, w.MAX_CAPTURE_NODES);
+  const filterNode = built.nodes.find((n) => n.backendNodeId === 9002);
+  assert.ok(
+    filterNode,
+    "on-screen sidebar filter input must survive truncation",
+  );
+  assert.equal(filterNode.placeholder, "Filter");
+  const sidebarNode = built.nodes.find((n) => n.backendNodeId === 9001);
+  assert.ok(sidebarNode, "ancestor landmark of visible input must survive");
+  assert.equal(filterNode.depth, sidebarNode.depth + 1);
+  assert.ok(
+    built.nodes.some((n) => n.backendNodeId === 9003),
+    "visible sidebar link must survive truncation",
+  );
+});
+
+test("v1.18.1 P4 & P5: browser_frames URL shortening, full_urls, parent_frame_id fallback, and srcdoc inherited origin", () => {
+  const longQuery = "state=" + "A".repeat(650);
+  const longUrl = "https://abc.mdnplay.dev/runner.html?" + longQuery;
+  const shortened = crossRealm(w.shortenFrameUrl(longUrl, false));
+  assert.equal(shortened.shortened, true);
+  assert.ok(
+    shortened.url.startsWith("https://abc.mdnplay.dev/runner.html?state="),
+  );
+  assert.ok(shortened.url.endsWith("\u2026"));
+  assert.ok(shortened.url.length < 130);
+
+  const full = crossRealm(w.shortenFrameUrl(longUrl, true));
+  assert.equal(full.shortened, false);
+  assert.equal(full.url, longUrl);
+
+  const rootTree = {
+    frame: {
+      id: "MAIN-1",
+      url: "https://developer.mozilla.org/en-US/docs/Web/HTML/Reference/Elements/iframe",
+      securityOrigin: "https://developer.mozilla.org",
+    },
+    childFrames: [
+      {
+        frame: {
+          id: "SRCDOC-MAIN",
+          parentId: "MAIN-1",
+          url: "about:srcdoc",
+          securityOrigin: "://",
+        },
+        childFrames: [],
+      },
+    ],
+  };
+  const childSessions = new Map([
+    [
+      "RUNNER-1",
+      {
+        sessionId: "sess-runner",
+        frameId: "RUNNER-1",
+        parentFrameId: "", // simulates top-level OOPIF attached without parentFrameId
+        url: longUrl,
+        origin: "https://abc.mdnplay.dev",
+      },
+    ],
+  ]);
+  const childTrees = new Map([
+    [
+      "RUNNER-1",
+      {
+        frame: {
+          id: "RUNNER-1",
+          url: longUrl,
+          securityOrigin: "https://abc.mdnplay.dev",
+        },
+        childFrames: [
+          {
+            frame: {
+              id: "SRCDOC-RUNNER",
+              parentId: "RUNNER-1",
+              url: "about:srcdoc",
+              securityOrigin: "://",
+            },
+            childFrames: [],
+          },
+        ],
+      },
+    ],
+  ]);
+  // Add SRCDOC-RUNNER under childSessions? No, it is a child inside RUNNER-1's frameTree.
+  // When RUNNER-1 is not in rootTree.childFrames, flattenFrameTree appends RUNNER-1 from childSessions.
+  const listed = crossRealm(
+    w.flattenFrameTree(rootTree, childSessions, childTrees, 100, {
+      fullUrls: false,
+    }),
+  );
+  assert.equal(listed.urlsShortened, true);
+  const byId = new Map(listed.frames.map((f) => [f.frame_id, f]));
+  assert.equal(byId.get("MAIN-1").parent_frame_id, undefined);
+  assert.equal(byId.get("SRCDOC-MAIN").parent_frame_id, "MAIN-1");
+  assert.equal(byId.get("SRCDOC-MAIN").origin, "https://developer.mozilla.org");
+  assert.equal(byId.get("SRCDOC-MAIN").cross_origin, false);
+  // Top-level OOPIF missing parentId inherits MAIN-1 as its parent_frame_id.
+  assert.equal(byId.get("RUNNER-1").parent_frame_id, "MAIN-1");
+  assert.ok(byId.get("RUNNER-1").url.endsWith("\u2026"));
+
+  const listedFull = crossRealm(
+    w.flattenFrameTree(rootTree, childSessions, childTrees, 100, {
+      fullUrls: true,
+    }),
+  );
+  assert.equal(listedFull.urlsShortened, false);
+  const runnerFull = listedFull.frames.find((f) => f.frame_id === "RUNNER-1");
+  assert.equal(runnerFull.url, longUrl);
+});
+
+test("v1.18.1 P3, P6, P7: nested OOPIF element screenshot, translated click coords & in-frame changes, and frame headers", async () => {
+  // Minimal 1x1 valid PNG (base64) for Page.captureScreenshot mock.
+  const tinyPngBase64 =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+  // Build a valid 600x400 PNG header (only PNG IHDR dimensions are read by pngSize; reshapePng mocked below).
+  const pngHeader = Buffer.from(tinyPngBase64, "base64");
+  const fakePng = Buffer.from(pngHeader);
+  fakePng.writeUInt32BE(800, 16);
+  fakePng.writeUInt32BE(600, 20);
+  const fakeShotBase64 = fakePng.toString("base64");
+
+  const cdpCalls = [];
+  let debuggerEventListener = null;
+  let osmChangesCount = 5;
+  const worker = loadWorkerFrom(
+    [
+      "makeSession",
+      "makeTabState",
+      "globalThis",
+      "captureSnapshot",
+      "handleRead",
+      "dispatchCommand",
+    ],
+    {
+      "tabs.get": async (id) => ({
+        id,
+        windowId: 1,
+        active: true,
+        url: "https://developer.mozilla.org/iframe",
+        title: "<iframe>: The Inline Frame element - MDN",
+      }),
+      "windows.get": async () => ({ id: 1, state: "normal", focused: true }),
+      "debugger.onEvent.addListener": (fn) => {
+        debuggerEventListener = fn;
+      },
+      "debugger.sendCommand": async (target, method, params) => {
+        const sid = target.sessionId || null;
+        cdpCalls.push({ sessionId: sid, method, params });
+        if (method === "Page.getFrameTree") {
+          if (sid === "sess-osm") {
+            return {
+              frameTree: {
+                frame: {
+                  id: "OSM-1",
+                  url: "https://www.openstreetmap.org/export/embed.html",
+                  securityOrigin: "https://www.openstreetmap.org",
+                },
+                childFrames: [],
+              },
+            };
+          }
+          return {
+            frameTree: {
+              frame: {
+                id: "MAIN-1",
+                url: "https://developer.mozilla.org/iframe",
+                securityOrigin: "https://developer.mozilla.org",
+              },
+              childFrames: [],
+            },
+          };
+        }
+        if (method === "DOM.getFrameOwner") {
+          if (sid === null && params.frameId === "RUNNER-1") {
+            return { backendNodeId: 1001 };
+          }
+          if (sid === "sess-runner" && params.frameId === "OSM-1") {
+            return { backendNodeId: 2001 };
+          }
+        }
+        if (method === "DOM.getBoxModel") {
+          if (sid === null && params.backendNodeId === 1001) {
+            // Runner iframe sits at (100, 120) size 400x300 in top-level viewport.
+            return {
+              model: { content: [100, 120, 500, 120, 500, 420, 100, 420] },
+            };
+          }
+          if (sid === "sess-runner" && params.backendNodeId === 2001) {
+            // OSM iframe sits at (20, 30) size 320x220 inside Runner.
+            return { model: { content: [20, 30, 340, 30, 340, 250, 20, 250] } };
+          }
+          if (sid === "sess-osm" && params.backendNodeId === 899) {
+            // Zoom Out button at (240, 40) size 20x28 inside OSM (center: 250, 54).
+            return { model: { content: [240, 40, 260, 40, 260, 68, 240, 68] } };
+          }
+        }
+        if (method === "DOM.resolveNode") {
+          return { object: { objectId: "obj-" + params.backendNodeId } };
+        }
+        if (method === "DOM.getNodeForLocation") {
+          return { backendNodeId: 899 };
+        }
+        if (method === "Runtime.callFunctionOn") {
+          return { result: { value: true } };
+        }
+        if (method === "Input.dispatchMouseEvent") {
+          if (sid === "sess-osm" && params.type === "mouseReleased") {
+            osmChangesCount += 3;
+          }
+          return {};
+        }
+        if (method === "Page.captureScreenshot") {
+          if (sid !== null) {
+            throw new Error(
+              '{"code":-32000,"message":"Command can only be executed on top-level targets"}',
+            );
+          }
+          return { data: fakeShotBase64 };
+        }
+        if (method === "DOMSnapshot.captureSnapshot") {
+          return {
+            strings: ["", "BUTTON"],
+            documents: [
+              {
+                documentURL: 0,
+                nodes: {
+                  nodeName: [1],
+                  backendNodeId: [899],
+                  attributes: [[]],
+                  parentIndex: [-1],
+                },
+                layout: {
+                  nodeIndex: [0],
+                  bounds: [[240, 40, 20, 28]],
+                  styles: [[]],
+                },
+              },
+            ],
+          };
+        }
+        if (method === "Accessibility.getFullAXTree") {
+          return {
+            nodes: [
+              {
+                nodeId: "root",
+                role: { value: "RootWebArea" },
+                name: { value: "" },
+                childIds: ["btn"],
+              },
+              {
+                nodeId: "btn",
+                role: { value: "button" },
+                name: { value: "Zoom Out" },
+                backendDOMNodeId: 899,
+                properties: [],
+              },
+            ],
+          };
+        }
+        if (method === "Runtime.evaluate") {
+          const expr = String(params.expression || "");
+          if (expr.includes("__chrome_control_mcp_changes__")) {
+            if (sid === "sess-osm") {
+              const withFocus = expr.includes("read(true)");
+              return {
+                result: {
+                  value: {
+                    count: osmChangesCount,
+                    styleCount: 0,
+                    quietMs: 500,
+                    elements: 40,
+                    focusId: withFocus ? 2 : 1,
+                    focus: withFocus
+                      ? { role: "button", name: "Zoom Out" }
+                      : null,
+                  },
+                },
+              };
+            }
+            // Outer top-level page saw zero mutations and focused the runner iframe.
+            return {
+              result: {
+                value: {
+                  count: 0,
+                  styleCount: 0,
+                  quietMs: 500,
+                  elements: 500,
+                  focusId: 1,
+                  focus: { role: "iframe", name: "runner" },
+                },
+              },
+            };
+          }
+          if (expr.includes("visualViewport")) {
+            return {
+              result: {
+                value: {
+                  dpr: 1,
+                  sx: 0,
+                  sy: 0,
+                  href:
+                    sid === "sess-osm"
+                      ? "https://www.openstreetmap.org/export/embed.html"
+                      : "https://developer.mozilla.org/iframe",
+                  title: sid === "sess-osm" ? "" : "MDN",
+                  iw: sid === "sess-osm" ? 320 : 800,
+                  ih: sid === "sess-osm" ? 220 : 600,
+                  vs: 1,
+                  vl: 0,
+                  vt: 0,
+                },
+              },
+            };
+          }
+          if (expr.includes("pageReadFn")) {
+            return {
+              result: {
+                value: {
+                  content: "OpenStreetMap contributors",
+                  total: 26,
+                  title: "",
+                  url: "https://www.openstreetmap.org/export/embed.html",
+                },
+              },
+            };
+          }
+          return { result: { value: true } };
+        }
+        return {};
+      },
+    },
+  );
+  const session = worker.makeSession();
+  const tab = worker.makeTabState(40, "opened");
+  tab.attached = true;
+  tab.mainFrameId = "MAIN-1";
+  tab.lastPresenceGen = session.commandGeneration;
+  session.tabs.set(40, tab);
+  session.currentTabId = 40;
+  worker.globalThis.sessions.add(session);
+
+  // Attach RUNNER-1 under root, then nested OSM-1 under RUNNER-1.
+  debuggerEventListener({ tabId: 40 }, "Target.attachedToTarget", {
+    sessionId: "sess-runner",
+    targetInfo: {
+      targetId: "RUNNER-1",
+      type: "iframe",
+      url: "https://abc.mdnplay.dev/runner.html",
+    },
+  });
+  debuggerEventListener(
+    { tabId: 40, sessionId: "sess-runner" },
+    "Target.attachedToTarget",
+    {
+      sessionId: "sess-osm",
+      targetInfo: {
+        targetId: "OSM-1",
+        type: "iframe",
+        url: "https://www.openstreetmap.org/export/embed.html",
+      },
+    },
+  );
+  assert.equal(tab.childSessions.get("RUNNER-1").parentFrameId, "MAIN-1");
+  assert.equal(tab.childSessions.get("OSM-1").parentFrameId, "RUNNER-1");
+  // P6: enableChildFrameDomains installs domChangesScript into child OOPIF sessions.
+  assert.ok(
+    cdpCalls.some(
+      (c) =>
+        c.sessionId === "sess-osm" &&
+        c.method === "Page.addScriptToEvaluateOnNewDocument" &&
+        String(c.params.source || "").includes(
+          "__chrome_control_mcp_changes__",
+        ),
+    ),
+  );
+
+  // P7: Snapshot of OOPIF with no <title> reports empty title, NOT the 170-char URL.
+  const snap = crossRealm(
+    await worker.captureSnapshot(session, 40, { frame_id: "OSM-1" }),
+  );
+  assert.equal(snap.title, "");
+  assert.equal(snap.url, "https://www.openstreetmap.org/export/embed.html");
+
+  // P7: browser_read on OOPIF reports scope:"frame" and frame's own title (not top-level MDN title).
+  const readRes = crossRealm(
+    await worker.handleRead(session, 40, { frame_id: "OSM-1" }),
+  );
+  assert.equal(readRes.scope, "frame");
+  assert.equal(readRes.title, "");
+  assert.equal(readRes.url, "https://www.openstreetmap.org/export/embed.html");
+
+  // P6: Clicking inside nested OOPIF reports top-level x/y + frame_x/frame_y, in-frame dom change,
+  // and in-frame focused element (not outer "iframe runner").
+  const clickRes = crossRealm(
+    await worker.dispatchCommand(session, "click", {
+      tab_id: 40,
+      frame_id: "OSM-1",
+      backendNodeId: 899,
+    }),
+  );
+  assert.equal(clickRes.ok, true);
+  assert.equal(clickRes.frame_x, 250);
+  assert.equal(clickRes.frame_y, 54);
+  assert.equal(clickRes.x, 370); // 250 + 20 (OSM in runner) + 100 (runner in page)
+  assert.equal(clickRes.y, 204); // 54 + 30 (OSM in runner) + 120 (runner in page)
+  assert.equal(clickRes.changes.dom, "some");
+  assert.equal(clickRes.changes.focus, 'button "Zoom Out"');
+
+  // P3: Element screenshot inside nested OOPIF captures on top-level target (sessionId: null)
+  // and translates crop coordinates through both enclosing iframes.
+  const shotCallsBefore = cdpCalls.filter(
+    (c) => c.method === "Page.captureScreenshot",
+  ).length;
+  // Stub OffscreenCanvas / createImageBitmap minimally? No: Node has no createImageBitmap,
+  // so verify captureScreenshot runs on top-level target (sessionId: null) without throwing -32000.
+  try {
+    await worker.dispatchCommand(session, "screenshot", {
+      tab_id: 40,
+      frame_id: "OSM-1",
+      backendNodeId: 899,
+      purpose: "presentation",
+    });
+  } catch (err) {
+    // In Node (without OffscreenCanvas/createImageBitmap), reshapePng fails AFTER top-level
+    // Page.captureScreenshot succeeds — assert it NEVER fails with CDP -32000 top-level error!
+    assert.doesNotMatch(
+      String(err.message || err),
+      /top-level targets|-32000/i,
+    );
+  }
+  const shotCalls = cdpCalls.filter(
+    (c) => c.method === "Page.captureScreenshot",
+  );
+  assert.equal(shotCalls.length, shotCallsBefore + 1);
+  assert.equal(shotCalls[shotCalls.length - 1].sessionId, null);
+});
+
+test("v1.18.1 P8 & P9: browser_wait_for timeout diagnostics and handleType target replacement notice", async () => {
+  const worker = loadWorkerFrom(
+    [
+      "makeSession",
+      "makeTabState",
+      "globalThis",
+      "handleWaitFor",
+      "handleType",
+    ],
+    {
+      "runtime.getPlatformInfo": async () => ({ os: "win" }),
+      "tabs.get": async (id) => ({
+        id,
+        windowId: 1,
+        url: "https://news.ycombinator.com/?p=2",
+        title: "Hacker News",
+      }),
+      "debugger.sendCommand": async (_target, method, params) => {
+        if (method === "Page.getLayoutMetrics") {
+          return {
+            cssVisualViewport: { clientWidth: 1280, clientHeight: 720 },
+          };
+        }
+        if (method === "DOM.getBoxModel") {
+          return { model: { content: [10, 10, 210, 10, 210, 40, 10, 40] } };
+        }
+        if (method === "DOM.resolveNode") {
+          return { object: { objectId: "obj-search" } };
+        }
+        if (method === "Runtime.callFunctionOn") {
+          const decl = String(params.functionDeclaration || "");
+          if (decl.includes("isConnected")) {
+            return {
+              result: {
+                value: {
+                  replaced: true,
+                  focus_moved: true,
+                  active_focus: { role: "combobox", name: "Search Wikipedia" },
+                },
+              },
+            };
+          }
+          return { result: { value: { focused: true, selected: false } } };
+        }
+        if (method === "Runtime.evaluate") {
+          const expr = String(params.expression || "");
+          if (expr.includes("devicePixelRatio")) {
+            return {
+              result: {
+                value: {
+                  dpr: 1,
+                  sx: 0,
+                  sy: 0,
+                  href: "https://en.wikipedia.org/wiki/Main_Page",
+                  title: "Wikipedia",
+                  iw: 1280,
+                  ih: 720,
+                  vs: 1,
+                  vl: 0,
+                  vt: 0,
+                },
+              },
+            };
+          }
+          // bodyContainsText returns false so wait_for times out.
+          return { result: { value: false } };
+        }
+        return {};
+      },
+    },
+  );
+  const session = worker.makeSession();
+  const tab = worker.makeTabState(50, "opened");
+  tab.attached = true;
+  tab.lastSnapshotEpoch = tab.domEpoch;
+  session.tabs.set(50, tab);
+  session.currentTabId = 50;
+  worker.globalThis.sessions.add(session);
+
+  // P8: Timeout includes live url, title, and per-entry any condition status.
+  const waitRes = crossRealm(
+    await worker.handleWaitFor(session, 50, {
+      any: [{ url_regex: "news\\?p=2" }, { text: "Nonexistent Banner" }],
+      timeout_ms: 40,
+    }),
+  );
+  assert.equal(waitRes.ok, true);
+  assert.equal(waitRes.satisfied, false);
+  assert.equal(waitRes.timed_out, true);
+  assert.equal(waitRes.url, "https://news.ycombinator.com/?p=2");
+  assert.equal(waitRes.title, "Hacker News");
+  assert.deepEqual(waitRes.conditions, [
+    { index: 0, matched: false, url_regex: "news\\?p=2" },
+    { index: 1, matched: false, text: "Nonexistent Banner" },
+  ]);
+
+  // P9: Typing into an input that swaps out during typing reports target_replaced and new focus.
+  const typeRes = crossRealm(
+    await worker.handleType(session, 50, {
+      backendNodeId: 1243,
+      text: "Rust programming",
+      keystroke: true,
+    }),
+  );
+  assert.equal(typeRes.ok, true);
+  assert.equal(typeRes.typed, 16);
+  assert.equal(typeRes.target_replaced, true);
+  assert.equal(typeRes.focused, 'combobox "Search Wikipedia"');
+  assert.match(typeRes.note, /replaced during typing.*Search Wikipedia/i);
+});
+
+test("v1.18.1 Report #2 & #4: agent-scoped tabs/release and SPA navigation preserves domEpoch and refs", async () => {
+  let debuggerEventListener = null;
+  const closedTabs = [];
+  const tabsList = [
+    {
+      id: 10,
+      windowId: 1,
+      index: 0,
+      active: false,
+      url: "https://x.com/home",
+      title: "X",
+    },
+    {
+      id: 20,
+      windowId: 1,
+      index: 1,
+      active: true,
+      url: "https://bsky.app/",
+      title: "Bluesky",
+    },
+    {
+      id: 30,
+      windowId: 1,
+      index: 2,
+      active: false,
+      url: "https://example.com/",
+      title: "User Tab",
+    },
+  ];
+  const worker = loadWorkerFrom(
+    [
+      "makeSession",
+      "makeTabState",
+      "globalThis",
+      "handleListTabs",
+      "handleRelease",
+      "summarizeChanges",
+    ],
+    {
+      "debugger.onEvent.addListener": (fn) => {
+        debuggerEventListener = fn;
+      },
+      "tabs.query": async () =>
+        tabsList.filter((t) => !closedTabs.includes(t.id)),
+      "tabs.get": async (id) =>
+        tabsList.find((t) => t.id === id && !closedTabs.includes(t.id)) || null,
+      "tabs.remove": async (ids) => {
+        for (const id of Array.isArray(ids) ? ids : [ids]) {
+          closedTabs.push(id);
+        }
+      },
+      "windows.getLastFocused": async () => ({ id: 1, focused: true }),
+    },
+  );
+  const session = worker.makeSession();
+  session.sessionWindowId = 1;
+  const tabAlpha = worker.makeTabState(10, "opened");
+  tabAlpha.agent = "alpha";
+  tabAlpha.attached = true;
+  tabAlpha.domEpoch = 3;
+  const tabBeta = worker.makeTabState(20, "opened");
+  tabBeta.agent = "beta";
+  tabBeta.attached = true;
+  session.tabs.set(10, tabAlpha);
+  session.tabs.set(20, tabBeta);
+  session.currentTabId = 20;
+  worker.globalThis.sessions.add(session);
+
+  // #2: browser_tabs({ agent: "alpha" }) partitions own vs sibling agent tabs;
+  // unscoped browser_tabs({}) lists shared_session_agents.
+  const listed = crossRealm(
+    await worker.handleListTabs(session, { agent: "alpha" }),
+  );
+  assert.deepEqual(
+    listed.your_tabs.map((t) => t.tab_id),
+    [10],
+  );
+  assert.deepEqual(
+    listed.other_agent_tabs.map((t) => t.tab_id),
+    [20],
+  );
+  const betaRow = listed.tabs.find((t) => t.id === 20);
+  assert.equal(betaRow.held_by_other_agent, "beta");
+
+  const unscoped = crossRealm(await worker.handleListTabs(session, {}));
+  assert.deepEqual(unscoped.shared_session_agents, ["alpha", "beta"]);
+
+  // #4: SPA Page.navigatedWithinDocument increments spaNavCount, NOT domEpoch.
+  assert.equal(tabAlpha.spaNavCount, 0);
+  debuggerEventListener({ tabId: 10 }, "Page.navigatedWithinDocument", {
+    frameId: "MAIN",
+    url: "https://x.com/explore",
+  });
+  assert.equal(tabAlpha.domEpoch, 3);
+  assert.equal(tabAlpha.spaNavCount, 1);
+  // summarizeChanges reports dom:"some" + url (NOT "new document").
+  const spaChanges = crossRealm(
+    worker.summarizeChanges(
+      {
+        epoch: 3,
+        spaNavCount: 0,
+        url: "https://x.com/home",
+        title: "X",
+        dialogs: 0,
+        errors: 0,
+        page: { count: 0, elements: 200, focusId: 1 },
+      },
+      {
+        epoch: 3,
+        spaNavCount: 1,
+        url: "https://x.com/explore",
+        title: "X",
+        dialogs: 0,
+        errors: 0,
+        page: { count: 0, elements: 200, focusId: 1 },
+      },
+    ),
+  );
+  assert.equal(spaChanges.dom, "some");
+  assert.equal(spaChanges.url, "https://x.com/explore");
+
+  // #2: browser_release({ agent: "alpha" }) releases ONLY alpha's tab and keeps beta's tab held.
+  const released = crossRealm(
+    await worker.handleRelease(session, { agent: "alpha" }),
+  );
+  assert.equal(released.ok, true);
+  assert.deepEqual(released.closed, [10]);
+  assert.equal(released.tabs_still_held, 0);
+  assert.equal(released.other_agents_tabs_held, 1);
+  assert.equal(session.tabs.has(10), false);
+  assert.equal(session.tabs.has(20), true);
+});
+
+test("v1.18.1 Report #6, #7a, #24a, #25a, #25b, #25d: scroll loading, js_click settle, coords, contentEditable, console epoch", async () => {
+  const cdpCalls = [];
+  const worker = loadWorkerFrom(
+    [
+      "makeSession",
+      "makeTabState",
+      "globalThis",
+      "handleScroll",
+      "handleJsClick",
+      "handleClick",
+      "handleClickAt",
+      "handleGetValue",
+      "handleConsole",
+      "recordConsole",
+    ],
+    {
+      "runtime.getPlatformInfo": async () => ({ os: "win" }),
+      "tabs.get": async (id) => ({
+        id,
+        windowId: 1,
+        url: "https://app.test/",
+        title: "App",
+      }),
+      "debugger.sendCommand": async (_target, method, params) => {
+        cdpCalls.push({ method, params });
+        if (method === "DOM.resolveNode") {
+          return { object: { objectId: "obj-1" } };
+        }
+        if (method === "DOM.getNodeForLocation") {
+          return { backendNodeId: 15 };
+        }
+        if (method === "DOM.getBoxModel") {
+          return { model: { content: [100, 50, 200, 50, 200, 90, 100, 90] } };
+        }
+        if (method === "Page.getLayoutMetrics") {
+          return {
+            cssVisualViewport: { clientWidth: 1200, clientHeight: 800 },
+          };
+        }
+        if (method === "Runtime.callFunctionOn") {
+          const decl = String(params.functionDeclaration || "");
+          if (decl.includes("isContentEditable")) {
+            return {
+              result: {
+                value: {
+                  ok: true,
+                  value: "First paragraph\n\nSecond paragraph",
+                  tag: "div",
+                  contenteditable: true,
+                },
+              },
+            };
+          }
+          if (decl.includes("click(")) {
+            return {
+              result: { value: { ok: true, clicked: true, tag: "button" } },
+            };
+          }
+          return { result: { value: true } };
+        }
+        if (method === "Runtime.evaluate") {
+          const expr = String(params.expression || "");
+          if (expr.includes("scrollOffsetsAndContextFn")) {
+            return {
+              result: {
+                value: {
+                  offsets: [["document", 0, 1200]],
+                  context: {
+                    hit: "div.feed-card",
+                    scrollers: [["document", 1200, 1200, 0, 0]],
+                  },
+                },
+              },
+            };
+          }
+          if (expr.includes("scrollToEdgeFn")) {
+            return { result: { value: { at_edge: true, room: 0 } } };
+          }
+          if (expr.includes("scrollOffsetsFn")) {
+            return {
+              result: { value: [["document", 0, 1200]] },
+            };
+          }
+          if (
+            expr.includes("devicePixelRatio") ||
+            expr.includes("visualViewport")
+          ) {
+            return {
+              result: {
+                value: {
+                  dpr: 1,
+                  sx: 0,
+                  sy: 0,
+                  href: "https://app.test/",
+                  title: "App",
+                  iw: 1200,
+                  ih: 800,
+                  vs: 1,
+                  vl: 0,
+                  vt: 0,
+                },
+              },
+            };
+          }
+          return { result: { value: { ok: true } } };
+        }
+        return {};
+      },
+    },
+  );
+  const session = worker.makeSession();
+  const tab = worker.makeTabState(60, "opened");
+  tab.attached = true;
+  tab.domEpoch = 2;
+  tab.lastSnapshotEpoch = 2;
+  // Simulate a 0.5x scaled screenshot (1200x800 CSS -> 600x400 image) for #24a.
+  tab.lastShot = {
+    tabId: 60,
+    fullPage: false,
+    dpr: 1,
+    scale: 1,
+    factor: 0.5,
+    offsetX: 0,
+    offsetY: 0,
+    scrollX: 0,
+    scrollY: 0,
+    width: 1200,
+    height: 800,
+    href: "https://app.test/",
+    epoch: 2,
+  };
+  session.tabs.set(60, tab);
+  session.currentTabId = 60;
+  worker.globalThis.sessions.add(session);
+
+  // #6 & #25d: to:"bottom" while a feed fetch is inflight sets at_edge:false, loading:true,
+  // and omits spurious center-point `hit`.
+  tab.inflightRequests.add("req-feed");
+  const scrollRes = crossRealm(
+    await worker.handleScroll(session, 60, { to: "bottom" }),
+  );
+  tab.inflightRequests.clear();
+  assert.equal(scrollRes.ok, true);
+  assert.equal(scrollRes.at_edge, false);
+  assert.equal(scrollRes.loading, true);
+  assert.equal(scrollRes.hit, undefined);
+
+  // #7a: handleJsClick executes el.click() and settles briefly.
+  const jsClickRes = crossRealm(
+    await worker.handleJsClick(session, 60, { backendNodeId: 15 }),
+  );
+  assert.equal(jsClickRes.ok, true);
+  assert.equal(jsClickRes.tag, "button");
+
+  // #24a: handleClick reports screenshot_x/y when lastShot was scaled; handleClickAt reports css_x/y.
+  const clickRes = crossRealm(
+    await worker.handleClick(session, 60, { backendNodeId: 15 }),
+  );
+  assert.equal(clickRes.x, 150);
+  assert.equal(clickRes.y, 70);
+  assert.equal(clickRes.screenshot_x, 75);
+  assert.equal(clickRes.screenshot_y, 35);
+
+  const clickAtRes = crossRealm(
+    await worker.handleClickAt(session, 60, {
+      x: 100,
+      y: 50,
+      coordinate_space: "screenshot",
+    }),
+  );
+  assert.equal(clickAtRes.x, 100);
+  assert.equal(clickAtRes.y, 50);
+  assert.equal(clickAtRes.css_x, 200);
+  assert.equal(clickAtRes.css_y, 100);
+
+  // #25a: handleGetValue on contentEditable preserves paragraph breaks via innerText.
+  const valRes = crossRealm(
+    await worker.handleGetValue(session, 60, { backendNodeId: 15 }),
+  );
+  assert.equal(valRes.value, "First paragraph\n\nSecond paragraph");
+  assert.equal(valRes.contenteditable, true);
+
+  // #25b: recordConsole stamps epoch and trims frames to 3; handleConsole filters prior pages by default.
+  tab.domEpoch = 1;
+  worker.recordConsole(tab, {
+    level: "error",
+    text: "Old page error",
+    source: "console",
+  });
+  tab.domEpoch = 2;
+  worker.recordConsole(tab, {
+    level: "error",
+    text: "Current error",
+    source: "console",
+    frames: [
+      "a (app.js:1)",
+      "b (app.js:2)",
+      "c (app.js:3)",
+      "d (app.js:4)",
+      "e (app.js:5)",
+    ],
+  });
+  const conCurrent = crossRealm(await worker.handleConsole(session, 60, {}));
+  assert.equal(conCurrent.entries.length, 1);
+  assert.equal(conCurrent.prior_pages_omitted, 1);
+  assert.match(conCurrent.entries[0].text, /Current error/);
+  assert.equal(conCurrent.entries[0].frames.length, 3);
+
+  const conAll = crossRealm(
+    await worker.handleConsole(session, 60, { all_history: true }),
+  );
+  assert.equal(conAll.entries.length, 2);
+  assert.equal(conAll.prior_pages_omitted, undefined);
+});
+
+test("v1.18.1 Report #8, #13, #14, #15, #16, #17, #19, #20d: shadow-piercing pageReadFn, empty note, wait_for, media fallback", async () => {
+  // Exercise pageReadFn directly against a realistic minimal DOM with shadowRoot, <script>,
+  // aria-hidden, sr-only spam, zero-width chars, repeated single-word lines, and hidden+visible selectors.
+  const linkChildren = (parent, kids) => {
+    parent.childNodes = kids;
+    parent.firstChild = kids[0] || null;
+    for (let i = 0; i < kids.length; i += 1) {
+      kids[i].nextSibling = kids[i + 1] || null;
+    }
+    return parent;
+  };
+  const makeNode = (opts) => {
+    const node = {
+      nodeType: 1,
+      tagName: (opts.tag || "DIV").toUpperCase(),
+      shadowRoot: opts.shadowRoot || null,
+      getAttribute: (k) =>
+        opts.attrs && k in opts.attrs ? opts.attrs[k] : null,
+      getBoundingClientRect: () =>
+        opts.rect || { width: 200, height: 24, top: 0, left: 0 },
+      innerHTML: opts.innerHTML || "",
+      outerHTML: opts.outerHTML || "",
+      _style: opts.style || {},
+    };
+    return linkChildren(node, opts.children || []);
+  };
+  const textNode = (v) => ({ nodeType: 3, nodeValue: v, nextSibling: null });
+
+  const shadowPost = makeNode({
+    tag: "DIV",
+    children: [textNode("Inside Shadow Post")],
+  });
+  const shadowHost = makeNode({
+    tag: "SHREDDIT-POST",
+    shadowRoot: linkChildren({ nodeType: 11 }, [shadowPost]),
+  });
+  const scriptEl = makeNode({
+    tag: "SCRIPT",
+    children: [textNode("window.__secret_bundle = 123;")],
+  });
+  const hiddenSpam = makeNode({
+    tag: "SPAN",
+    attrs: { "aria-hidden": "true" },
+    children: [textNode("Aria Hidden Noise")],
+  });
+  const srOnlySpam = makeNode({
+    tag: "SPAN",
+    rect: { width: 1, height: 1 },
+    style: { position: "absolute", overflow: "hidden" },
+    children: [textNode("Facebook")],
+  });
+  const repeatedLines = Array.from({ length: 6 }, () =>
+    makeNode({ tag: "P", children: [textNode("Facebook\u200B")] }),
+  );
+  const hiddenMatch = makeNode({
+    tag: "ARTICLE",
+    rect: { width: 0, height: 0 },
+    style: { display: "none" },
+    children: [textNode("Hidden stale match")],
+  });
+  const visibleMatch1 = makeNode({
+    tag: "ARTICLE",
+    children: [textNode("Visible match 1")],
+  });
+  const visibleMatch2 = makeNode({
+    tag: "ARTICLE",
+    children: [textNode("Visible match 2")],
+  });
+  const bodyEl = makeNode({
+    tag: "BODY",
+    children: [
+      scriptEl,
+      hiddenSpam,
+      srOnlySpam,
+      shadowHost,
+      ...repeatedLines,
+      hiddenMatch,
+      visibleMatch1,
+      visibleMatch2,
+    ],
+  });
+
+  const fakeGetComputedStyle = (targetEl) => ({
+    display: targetEl._style?.display || "block",
+    visibility: targetEl._style?.visibility || "visible",
+    opacity: targetEl._style?.opacity || "1",
+    position: targetEl._style?.position || "static",
+    overflow: targetEl._style?.overflow || "visible",
+    clip: targetEl._style?.clip || "auto",
+    clipPath: targetEl._style?.clipPath || "none",
+    fontSize: targetEl._style?.fontSize || "14px",
+  });
+  const fakeDocument = {
+    nodeType: 9,
+    title: "Test Feed",
+    readyState: "complete",
+    body: bodyEl,
+    documentElement: bodyEl,
+    getElementById: () => null,
+    querySelector: (sel) => (sel === "main" ? null : null),
+    querySelectorAll: (sel) =>
+      sel === "article" ? [hiddenMatch, visibleMatch1, visibleMatch2] : [],
+  };
+  const worker = loadWorkerFrom(
+    [
+      "pageReadFn",
+      "makeSession",
+      "makeTabState",
+      "globalThis",
+      "handleRead",
+      "handleWaitFor",
+      "handleMedia",
+    ],
+    {
+      "tabs.get": async (id) => ({
+        id,
+        windowId: 1,
+        url: "https://feed.test/",
+        title: "Feed",
+      }),
+      "debugger.sendCommand": async (_target, method, params) => {
+        if (method === "Runtime.evaluate") {
+          const expr = String(params.expression || "");
+          if (expr.includes("pageReadFn") || expr.includes("presenceIds")) {
+            return {
+              result: {
+                value: {
+                  content: "",
+                  total: 0,
+                  title: "Feed",
+                  url: "https://feed.test/",
+                  readyState: "complete",
+                },
+              },
+            };
+          }
+          return { result: { value: false } };
+        }
+        if (method === "DOM.resolveNode") {
+          return { object: { objectId: "obj-container" } };
+        }
+        if (method === "Runtime.callFunctionOn") {
+          // #20d: handleMedia container fallback resolves nested <video>.
+          assert.match(String(params.functionDeclaration || ""), /shadowRoot/);
+          return {
+            result: {
+              value: {
+                ok: true,
+                paused: false,
+                currentTime: 12.5,
+                duration: 60,
+                muted: false,
+                volume: 1,
+                rate: 1,
+              },
+            },
+          };
+        }
+        return {};
+      },
+    },
+  );
+  worker.globalThis.document = fakeDocument;
+  worker.globalThis.getComputedStyle = fakeGetComputedStyle;
+
+  // #8, #13, #16: full read pierces shadowRoot, drops <script>/aria-hidden/sr-only,
+  // strips zero-width chars, and collapses 6 repeated "Facebook" lines into 1.
+  const full = crossRealm(
+    worker.pageReadFn("text", "full", "", 0, 8000, [], false),
+  );
+  assert.match(full.content, /Inside Shadow Post/);
+  assert.doesNotMatch(full.content, /__secret_bundle/);
+  assert.doesNotMatch(full.content, /Aria Hidden Noise/);
+  assert.doesNotMatch(full.content, /\u200B/);
+  const fbMatches = full.content.match(/Facebook/g) || [];
+  assert.equal(fbMatches.length, 1);
+
+  // #14: selector prefers visible match over hidden match and reports matched/visible_matched.
+  const single = crossRealm(
+    worker.pageReadFn("text", "selector", "article", 0, 8000, [], false),
+  );
+  assert.equal(single.matched, 3);
+  assert.equal(single.visible_matched, 2);
+  assert.match(single.content, /Visible match 1/);
+  assert.doesNotMatch(single.content, /Hidden stale match/);
+
+  // #14: all:true joins all visible matches.
+  const allRes = crossRealm(
+    worker.pageReadFn("text", "selector", "article", 0, 8000, [], true),
+  );
+  assert.match(allRes.content, /Visible match 1/);
+  assert.match(allRes.content, /Visible match 2/);
+
+  // #15: handleRead emits an actionable note when mode:"main" returns empty content.
+  const session = worker.makeSession();
+  const tab = worker.makeTabState(70, "opened");
+  tab.attached = true;
+  tab.lastSnapshotEpoch = tab.domEpoch;
+  session.tabs.set(70, tab);
+  session.currentTabId = 70;
+  worker.globalThis.sessions.add(session);
+
+  const emptyRead = crossRealm(
+    await worker.handleRead(session, 70, { mode: "main" }),
+  );
+  assert.equal(emptyRead.content, "");
+  assert.match(emptyRead.note, /empty or minimal|still be rendering/i);
+
+  // #19: handleWaitFor network_idle timeout includes result:"timeout" and inflight_requests.
+  tab.networkInstrumented = true;
+  tab.inflightRequests.add("req-stream-1");
+  const idleTimeout = crossRealm(
+    await worker.handleWaitFor(session, 70, {
+      network_idle: true,
+      timeout_ms: 40,
+    }),
+  );
+  tab.inflightRequests.clear();
+  assert.equal(idleTimeout.timed_out, true);
+  assert.equal(idleTimeout.result, "timeout");
+  assert.equal(idleTimeout.inflight_requests, 1);
+
+  // #20d: handleMedia succeeds when given a container ref wrapping a shadow <video>.
+  const mediaRes = crossRealm(
+    await worker.handleMedia(session, 70, {
+      backendNodeId: 901,
+      action: "state",
+    }),
+  );
+  assert.equal(mediaRes.ok, true);
+  assert.equal(mediaRes.paused, false);
+  assert.equal(mediaRes.currentTime, 12.5);
+});
+
+test("v1.18.1 Report #12 & #12b: presence overlay is top-frame-only, CSP-safe via insertCSS, and filters overlay CSP errors", async () => {
+  const insertedCss = [];
+  const worker = loadWorkerFrom(
+    [
+      "PRESENCE_OVERLAY_CSS",
+      "controlPresenceScript",
+      "presenceOnNewDocumentScript",
+      "cursorNudgeScript",
+      "presenceVisibilityScript",
+      "ensurePresenceCss",
+      "makeTabState",
+      "recordConsole",
+    ],
+    {
+      "scripting.insertCSS": async (opts) => {
+        insertedCss.push(opts);
+      },
+    },
+  );
+
+  // #12b: Static CSS sheet exists and covers data-ccm-color + data-ccm-hidden.
+  assert.match(worker.PRESENCE_OVERLAY_CSS, /data-ccm-hidden/);
+  assert.match(worker.PRESENCE_OVERLAY_CSS, /data-ccm-color=['"]blue['"]/);
+
+  // #12 & #12b: Presence scripts bail out inside iframes and inject ZERO <style> or inline cssText.
+  const presenceJs = worker.controlPresenceScript(120, 80, {
+    color: "blue",
+    label: "AI",
+  });
+  const onNewDocJs = worker.presenceOnNewDocumentScript(1);
+  const nudgeJs = worker.cursorNudgeScript(200, 150);
+  const visJs = worker.presenceVisibilityScript(true);
+
+  for (const script of [presenceJs, onNewDocJs, nudgeJs, visJs]) {
+    assert.match(script, /window\.top/);
+    assert.doesNotMatch(script, /createElement\(['"]style['"]\)/);
+    assert.doesNotMatch(script, /style\.cssText/);
+  }
+  assert.match(presenceJs, /data-ccm-color/);
+  assert.match(visJs, /data-ccm-hidden/);
+
+  // #12 & #12b: ensurePresenceCss injects into top frame ONLY (allFrames: false) via chrome.scripting.insertCSS.
+  await worker.ensurePresenceCss(99);
+  assert.equal(insertedCss.length, 1);
+  assert.deepEqual(crossRealm(insertedCss[0].target), {
+    tabId: 99,
+    allFrames: false,
+  });
+  assert.equal(insertedCss[0].css, worker.PRESENCE_OVERLAY_CSS);
+
+  // #12b: recordConsole drops any CSP error triggered by the extension overlay id, keeping real page errors.
+  const tab = worker.makeTabState(99, "opened");
+  worker.recordConsole(tab, {
+    level: "error",
+    text: "Refused to apply inline style because it violates the following Content Security Policy directive: style-src 'self' (__chrome_control_mcp_presence_)",
+    source: "security",
+  });
+  worker.recordConsole(tab, {
+    level: "error",
+    text: "TypeError: Cannot read properties of null",
+    source: "exception",
+  });
+  assert.equal(tab.consoleEntries.length, 1);
+  assert.match(tab.consoleEntries[0].text, /TypeError/);
 });
