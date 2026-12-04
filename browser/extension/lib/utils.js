@@ -689,6 +689,8 @@ export function compileSafeUrlRegex(pattern) {
     }
   }
   try {
+    // Pattern length, backreferences, and nested quantifiers are rejected above.
+    // nosemgrep: javascript.lang.security.audit.detect-non-literal-regexp.detect-non-literal-regexp
     return new RegExp(pattern, "i");
   } catch (error) {
     throw new Error(
