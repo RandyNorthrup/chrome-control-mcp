@@ -68,6 +68,7 @@ import {
   UNFOCUSED_CAPTURE_DEADLINE_MS,
   UPLOAD_TTL_MS,
   VERSION_PATTERN,
+  VIEW_MAX_EDGE_PX,
   WARM_FRAMES_LEASE_MS,
 } from "./lib/constants.js";
 import {
@@ -2596,13 +2597,62 @@ async function changesSince(session, tabId, before) {
   if (!tab) {
     return { changes: {}, page: null }; // the action let the tab go; nothing about it is the agent's to report
   }
-  const navigated = tab.domEpoch !== before.epoch;
-  const [info, page] = await Promise.all([
+  const initiallyNavigated = tab.domEpoch !== before.epoch;
+  let [info, page] = await Promise.all([
     tabInfo(tabId).catch(() => null),
     // summarizeChanges returns immediately with dom: "new document" when domEpoch moved;
     // skip the wasted Runtime.evaluate against the outgoing/incoming document.
-    navigated ? Promise.resolve(null) : readPageChanges(tabId, true),
+    initiallyNavigated ? Promise.resolve(null) : readPageChanges(tabId, true),
   ]);
+  // A fast click that triggers a navigation can bump domEpoch just as tabInfo reads the
+  // outgoing URL/title, or before the new document's <title> parses. Re-read briefly so
+  // changes.url and changes.title are reported reliably alongside dom: "new document".
+  if (tab.domEpoch !== before.epoch) {
+    page = null;
+    if (!info || info.url === before.url || info.title === before.title) {
+      const deadline = Date.now() + 400;
+      for (;;) {
+        const raw = await chrome.tabs.get(tabId).catch(() => null);
+        if (raw && typeof raw.url === "string") {
+          info = {
+            url: raw.url,
+            title: typeof raw.title === "string" ? raw.title : "",
+          };
+        }
+        const urlChanged = Boolean(info && info.url && info.url !== before.url);
+        const titleReady = Boolean(
+          info &&
+          info.title &&
+          info.title !== before.title &&
+          info.title !== info.url,
+        );
+        if (
+          (urlChanged && titleReady) ||
+          (raw && raw.status === "complete" && urlChanged) ||
+          Date.now() >= deadline
+        ) {
+          break;
+        }
+        await new Promise((resolve) => {
+          setTimeout(resolve, 15);
+        });
+      }
+      if (!info || info.url === before.url || info.title === before.title) {
+        const doc = await sendCdp(tabId, "Runtime.evaluate", {
+          expression:
+            "({url:String(location.href||''),title:String(document.title||'')})",
+          returnByValue: true,
+        }).catch(() => null);
+        const val = doc && doc.result ? doc.result.value : null;
+        if (val && typeof val === "object") {
+          info = {
+            url: val.url || (info ? info.url : ""),
+            title: val.title || (info ? info.title : ""),
+          };
+        }
+      }
+    }
+  }
   const changes = summarizeChanges(before, {
     epoch: tab.domEpoch,
     url: info ? info.url : undefined,
@@ -7500,9 +7550,10 @@ async function handleScreenshot(session, tabId, args) {
   const viewK = state.ok ? viewFactor(state) : 1;
   const pageZoom =
     metrics && metrics.cssVisualViewport && metrics.cssVisualViewport.zoom;
-  // On unpinched 100%-zoom HiDPI or wide viewports (viewK < 1), let Chrome scale and encode
-  // directly in Skia via clip.scale instead of pulling a full-resolution PNG through JS
-  // base64 + OffscreenCanvas. Non-100% browser zoom and pinched views keep the reshapePng path.
+  // On unpinched 100%-zoom integer-DPR HiDPI viewports that fit within VIEW_MAX_EDGE_PX (e.g.
+  // 2x Retina 1440x900), let Chrome scale and encode directly in Skia via clip.scale instead of
+  // pulling a full-resolution PNG through JS base64 + OffscreenCanvas. Fractional DPRs and wide
+  // clamped viewports keep reshapePng so unpinched and pinched dimensions match to the exact pixel.
   const directNativeScaled =
     !presentation &&
     !fullPage &&
@@ -7510,6 +7561,9 @@ async function handleScreenshot(session, tabId, args) {
     !request.zoomRegion &&
     state.ok &&
     viewK < 1 &&
+    Number.isInteger(state.dpr) &&
+    state.width <= VIEW_MAX_EDGE_PX &&
+    state.height <= VIEW_MAX_EDGE_PX &&
     Math.abs(state.scale - 1) <= 0.001 &&
     pageZoom > 0 &&
     Math.abs(pageZoom - 1) <= 0.001;
@@ -7841,6 +7895,14 @@ async function settleScroll(tabId) {
       return;
     }
     if (previous && now.every((value, index) => value === previous[index])) {
+      // Flush one animation frame (capped at 50 ms) so Blink dispatches pending window/visualViewport
+      // scroll events before the action returns and callers inspect scroll-driven DOM state.
+      await sendCdp(tabId, "Runtime.evaluate", {
+        expression:
+          "new Promise(function(resolve){var done=false;var fin=function(){if(!done){done=true;resolve(true);}};setTimeout(fin,50);requestAnimationFrame(function(){setTimeout(fin,0);});})",
+        awaitPromise: true,
+        returnByValue: true,
+      }).catch(() => {});
       return;
     }
     previous = now;
@@ -8549,12 +8611,13 @@ async function handleHover(session, tabId, args) {
     requireSnapshotTab(session, tabId);
     point = await resolveActionPoint(tabId, args.backendNodeId);
   }
-  await Promise.all([
-    moveAgentCursor(tabId, point.x, point.y),
-    dispatchMouse(tabId, "mouseMoved", point.x, point.y, {
-      modifiers: parseModifiers(args.modifiers),
-    }),
-  ]);
+  // Move the on-page cursor before dispatching mouseMoved so the cursor overlay queues a
+  // compositor frame before the pointer event hits the browser InputRouter (avoids software-GPU
+  // hover stalls on headless/background tabs).
+  await moveAgentCursor(tabId, point.x, point.y);
+  await dispatchMouse(tabId, "mouseMoved", point.x, point.y, {
+    modifiers: parseModifiers(args.modifiers),
+  });
   const dwell = boundedMs(
     args.duration_ms,
     0,

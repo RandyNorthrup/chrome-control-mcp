@@ -33,6 +33,7 @@ const EXPECTED_TOOLS = [
   "browser_navigate",
   "browser_snapshot",
   "browser_find",
+  "browser_frames",
   "browser_back",
   "browser_forward",
   "browser_reload",
@@ -1792,6 +1793,19 @@ async function main() {
       { ...at, regex: "([a" },
       "find with a broken pattern is refused",
       /does not compile/,
+    );
+
+    const frames = jsonContent(
+      await runTool("browser_frames", at, "list frames on the page"),
+    );
+    assert.ok(
+      Array.isArray(frames.frames) && frames.frames.length >= 1,
+      `browser_frames returned no frames: ${JSON.stringify(frames)}`,
+    );
+    assert.ok(
+      typeof frames.frames[0].frame_id === "string" &&
+        frames.frames[0].frame_id.length > 0,
+      `main frame missing frame_id: ${JSON.stringify(frames.frames[0])}`,
     );
 
     const dialogRef = (found.match(/in: dialog "Messages" \[ref=(e\d+)\]/) ||

@@ -266,7 +266,7 @@ private:
   quint64 last_route_{0};
   /// Distinguishes one call's files from another's in the extension's buffer.
   quint64 upload_counter_{0};
-  const CallOptions *active_call_options_{nullptr};
+  CallOptions active_call_options_;
   bool started_{false};
   /// When this server last published its rendezvous record (start()), and
   /// when a tool call last found a relay attached. The relay can drop between

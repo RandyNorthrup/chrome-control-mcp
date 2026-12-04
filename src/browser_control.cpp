@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <iterator>
 #include <thread>
+#include <utility>
 
 namespace chrome_control_mcp {
 
@@ -229,9 +230,8 @@ bool BrowserControl::relayPlausiblyAttaching() const {
 }
 
 bool BrowserControl::isCancelled() const {
-  return active_call_options_ != nullptr &&
-         active_call_options_->cancelled != nullptr &&
-         active_call_options_->cancelled->load(std::memory_order_acquire);
+  return active_call_options_.cancelled != nullptr &&
+         active_call_options_.cancelled->load(std::memory_order_acquire);
 }
 
 void BrowserControl::awaitAttachingRelay() const {
@@ -254,18 +254,17 @@ ToolResult BrowserControl::invoke(const QString &name,
                                   const QJsonObject &arguments,
                                   const CallOptions &call_options) {
   struct ScopeGuard {
-    const CallOptions **slot;
-    const CallOptions *prev;
-    ScopeGuard(const CallOptions **s, const CallOptions *p)
-        : slot(s), prev(p) {}
+    CallOptions &slot;
+    CallOptions prev;
+    ScopeGuard(CallOptions &s, const CallOptions &next)
+        : slot(s), prev(std::exchange(s, next)) {}
     ScopeGuard(const ScopeGuard &) = delete;
     ScopeGuard &operator=(const ScopeGuard &) = delete;
     ScopeGuard(ScopeGuard &&) = delete;
     ScopeGuard &operator=(ScopeGuard &&) = delete;
-    ~ScopeGuard() { *slot = prev; }
+    ~ScopeGuard() { slot = std::move(prev); }
   };
-  const ScopeGuard guard(&active_call_options_, active_call_options_);
-  active_call_options_ = &call_options;
+  const ScopeGuard guard(active_call_options_, call_options);
 
   last_route_ = 0;
   ToolResult result = dispatch(name, arguments);
@@ -854,21 +853,20 @@ ToolResult BrowserControl::exchange(
             .image_mime = {}};
   }
   BrowserBridgePipeServer::ProgressCallback progress_cb;
-  if (forward_beats && active_call_options_ != nullptr &&
-      active_call_options_->on_progress) {
-    progress_cb = [reporter = active_call_options_->on_progress](
-                      const QJsonObject &beat) {
-      const double elapsed =
-          beat.value(QStringLiteral("elapsed_ms")).toDouble(0.0);
-      const QString cmd = beat.value(QStringLiteral("cmd")).toString();
-      const QString msg =
-          cmd.isEmpty() ? QStringLiteral("Working (%1 ms elapsed)")
-                              .arg(static_cast<qint64>(elapsed))
-                        : QStringLiteral("%1 still running (%2 ms elapsed)")
-                              .arg(cmd)
-                              .arg(static_cast<qint64>(elapsed));
-      reporter(elapsed, std::nullopt, msg);
-    };
+  if (forward_beats && active_call_options_.on_progress) {
+    progress_cb =
+        [reporter = active_call_options_.on_progress](const QJsonObject &beat) {
+          const double elapsed =
+              beat.value(QStringLiteral("elapsed_ms")).toDouble(0.0);
+          const QString cmd = beat.value(QStringLiteral("cmd")).toString();
+          const QString msg =
+              cmd.isEmpty() ? QStringLiteral("Working (%1 ms elapsed)")
+                                  .arg(static_cast<qint64>(elapsed))
+                            : QStringLiteral("%1 still running (%2 ms elapsed)")
+                                  .arg(cmd)
+                                  .arg(static_cast<qint64>(elapsed));
+          reporter(elapsed, std::nullopt, msg);
+        };
   }
   const BrowserBridgePipeServer::Exchange exchange =
       id != 0
@@ -1007,9 +1005,8 @@ ToolResult BrowserControl::invokeWithFiles(quint64 id, const QString &name,
                 .image_base64 = {},
                 .image_mime = {}};
       }
-      if (active_call_options_ != nullptr &&
-          active_call_options_->on_progress) {
-        active_call_options_->on_progress(
+      if (active_call_options_.on_progress) {
+        active_call_options_.on_progress(
             static_cast<double>(seq + 1), static_cast<double>(total),
             QStringLiteral("Uploading %1 (%2/%3)")
                 .arg(file.name, QString::number(seq + 1),
@@ -1152,9 +1149,8 @@ ToolResult BrowserControl::uploadInPieces(quint64 id, const QString &name,
                 .image_base64 = {},
                 .image_mime = {}};
       }
-      if (active_call_options_ != nullptr &&
-          active_call_options_->on_progress) {
-        active_call_options_->on_progress(
+      if (active_call_options_.on_progress) {
+        active_call_options_.on_progress(
             static_cast<double>(seq + 1), static_cast<double>(total),
             QStringLiteral("Uploading %1 (%2/%3)")
                 .arg(file.name, QString::number(seq + 1),
