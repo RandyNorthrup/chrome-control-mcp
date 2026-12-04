@@ -205,6 +205,7 @@ private slots:
   void clientName_isSanitizedOntoEveryFrame();
   void batch5_actionSnapshotFilterScreenshotFormatAndLeanRead();
   void batch1_v118SnapshotDefaultCapO1RefsAndScreenshotFastValidation();
+  void batch4_v118MultiFindActionSnapshotsNamedFilesAndClipboardImage();
 };
 
 void BrowserBridgeTests::beginCommand_refusedWhenNotConnected() {
@@ -1784,6 +1785,138 @@ void BrowserBridgeTests::
   QVERIFY(!png_in.is_error);
   QVERIFY2(png_in.text.contains(QStringLiteral("1440x900 PNG")),
            qPrintable(png_in.text));
+}
+
+void BrowserBridgeTests::
+    batch4_v118MultiFindActionSnapshotsNamedFilesAndClipboardImage() {
+  BrowserBridgeSession session;
+  session.onHostConnected();
+  constexpr qint64 kBatchTab = 9;
+
+  // 1. Multi-query browser_find resolves multiple phrases in one capture and
+  // installs shared refs.
+  const auto find_out =
+      session.beginCommand(QStringLiteral("browser_find"),
+                           QJsonObject{{QStringLiteral("queries"),
+                                        QJsonArray{QStringLiteral("Login"),
+                                                   QStringLiteral("Help")}}});
+  QVERIFY2(find_out.ok, qPrintable(find_out.error));
+  QJsonObject snap_payload = snapshotPayload(50, QStringLiteral("Login"));
+  QJsonArray snap_nodes = snap_payload.value(QStringLiteral("nodes")).toArray();
+  snap_nodes.append(
+      QJsonObject{{QStringLiteral("backendNodeId"), 51},
+                  {QStringLiteral("role"), QStringLiteral("link")},
+                  {QStringLiteral("name"), QStringLiteral("Help")},
+                  {QStringLiteral("interactable"), true},
+                  {QStringLiteral("visible"), true},
+                  {QStringLiteral("depth"), 0}});
+  snap_payload.insert(QStringLiteral("nodes"), snap_nodes);
+  const auto find_in =
+      session.onReply(tabFrame(frameId(find_out), QStringLiteral("snapshot"),
+                               snap_payload, kBatchTab, 1));
+  QVERIFY(!find_in.is_error);
+  QVERIFY2(find_in.text.contains(QStringLiteral("[ref=e1]")) &&
+               find_in.text.contains(QStringLiteral("[ref=e2]")),
+           qPrintable(find_in.text));
+  QCOMPARE(session.tabForRef(QStringLiteral("e2")), kBatchTab);
+
+  // 2. browser_wait_for(snapshot:true) and browser_select_tab(snapshot:true)
+  // install refs from embedded settled snapshots.
+  const auto wait_out = session.beginCommand(
+      QStringLiteral("browser_wait_for"),
+      QJsonObject{{QStringLiteral("text"), QStringLiteral("Ready")},
+                  {QStringLiteral("snapshot"), true}});
+  QVERIFY2(wait_out.ok, qPrintable(wait_out.error));
+  QJsonObject embedded = snapshotPayload(60, QStringLiteral("Ready Button"));
+  embedded.insert(QStringLiteral("domEpoch"), 1);
+  const auto wait_in = session.onReply(
+      tabFrame(frameId(wait_out), QStringLiteral("waitFor"),
+               QJsonObject{{QStringLiteral("ok"), true},
+                           {QStringLiteral("satisfied"), true},
+                           {QStringLiteral("snapshot"), embedded}},
+               kBatchTab, 1));
+  QVERIFY(!wait_in.is_error);
+  QVERIFY2(wait_in.text.contains(QStringLiteral("Ready Button")),
+           qPrintable(wait_in.text));
+
+  // 3. Named output files for browser_print and presentation screenshot never
+  // overwrite existing files on collision.
+  QTemporaryDir out_dir;
+  QVERIFY(out_dir.isValid());
+  const QByteArray old_out = qgetenv("CHROME_CONTROL_MCP_OUTPUT_DIR");
+  qputenv("CHROME_CONTROL_MCP_OUTPUT_DIR", out_dir.path().toUtf8());
+  const auto restore_env = [&]() {
+    if (old_out.isNull()) {
+      qunsetenv("CHROME_CONTROL_MCP_OUTPUT_DIR");
+    } else {
+      qputenv("CHROME_CONTROL_MCP_OUTPUT_DIR", old_out);
+    }
+  };
+  const QString pdf_b64 =
+      QString::fromLatin1(QByteArray("%PDF-1.7\n%%EOF\n").toBase64());
+  const auto print1 = session.beginCommand(
+      QStringLiteral("browser_print"),
+      QJsonObject{{QStringLiteral("filename"), QStringLiteral("report.pdf")}});
+  QVERIFY2(print1.ok, qPrintable(print1.error));
+  const auto print1_in = session.onReply(
+      resultFrame(frameId(print1), QStringLiteral("print"),
+                  QJsonObject{{QStringLiteral("data"), pdf_b64}}));
+  QVERIFY(!print1_in.is_error);
+  const QString saved1 = QJsonDocument::fromJson(print1_in.text.toUtf8())
+                             .object()
+                             .value(QStringLiteral("saved"))
+                             .toString();
+  QVERIFY2(saved1.endsWith(QStringLiteral("report.pdf")), qPrintable(saved1));
+  const auto print2 = session.beginCommand(
+      QStringLiteral("browser_print"),
+      QJsonObject{{QStringLiteral("filename"), QStringLiteral("report.pdf")}});
+  const auto print2_in = session.onReply(
+      resultFrame(frameId(print2), QStringLiteral("print"),
+                  QJsonObject{{QStringLiteral("data"), pdf_b64}}));
+  QVERIFY(!print2_in.is_error);
+  const QString saved2 = QJsonDocument::fromJson(print2_in.text.toUtf8())
+                             .object()
+                             .value(QStringLiteral("saved"))
+                             .toString();
+  QVERIFY2(saved2.endsWith(QStringLiteral("report-1.pdf")), qPrintable(saved2));
+  const auto shot_out = session.beginCommand(
+      QStringLiteral("browser_screenshot"),
+      QJsonObject{{QStringLiteral("purpose"), QStringLiteral("presentation")},
+                  {QStringLiteral("filename"), QStringLiteral("hero")}});
+  QVERIFY2(shot_out.ok, qPrintable(shot_out.error));
+  const auto shot_in = session.onReply(
+      resultFrame(frameId(shot_out), QStringLiteral("screenshot"),
+                  screenshotPayload(pngHeaderBase64(320, 200))));
+  restore_env();
+  QVERIFY(!shot_in.is_error);
+  const QString saved_png = QJsonDocument::fromJson(shot_in.text.toUtf8())
+                                .object()
+                                .value(QStringLiteral("saved"))
+                                .toString();
+  QVERIFY2(saved_png.endsWith(QStringLiteral("hero.png")),
+           qPrintable(saved_png));
+
+  // 4. browser_clipboard(action:"read", include_image:true) promotes image_data
+  // into the MCP image channel without echoing raw base64 in text.
+  const auto clip_out = session.beginCommand(
+      QStringLiteral("browser_clipboard"),
+      QJsonObject{{QStringLiteral("action"), QStringLiteral("read")},
+                  {QStringLiteral("include_image"), true}});
+  QVERIFY2(clip_out.ok, qPrintable(clip_out.error));
+  const QString img_b64 = pngHeaderBase64(64, 64);
+  const auto clip_in = session.onReply(tabFrame(
+      frameId(clip_out), QStringLiteral("clipboard"),
+      QJsonObject{{QStringLiteral("ok"), true},
+                  {QStringLiteral("action"), QStringLiteral("read")},
+                  {QStringLiteral("image_data"), img_b64},
+                  {QStringLiteral("image_mime"), QStringLiteral("image/png")},
+                  {QStringLiteral("image_name"), QStringLiteral("clip.png")}},
+      kBatchTab, 1));
+  QVERIFY(!clip_in.is_error);
+  QCOMPARE(clip_in.image_base64, img_b64);
+  QCOMPARE(clip_in.image_mime, QStringLiteral("image/png"));
+  QVERIFY(!clip_in.text.contains(img_b64));
+  QVERIFY(clip_in.text.contains(QStringLiteral("clip.png")));
 }
 
 QTEST_MAIN(BrowserBridgeTests)

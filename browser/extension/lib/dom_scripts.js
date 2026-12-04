@@ -43,7 +43,39 @@ export function domChangesFn() {
   };
   const state = { count: 0, styleCount: 0, last: performance.now() };
   const lastStyleVis = new WeakMap();
-  const observer = new MutationObserver((records) => {
+  const observedRoots = new WeakSet();
+  const obsOpts = {
+    subtree: true,
+    childList: true,
+    attributes: true,
+    characterData: true,
+  };
+  let observer = null;
+  const observeShadowIn = (node, budget) => {
+    if (!node || budget.left <= 0 || isOurs(node)) {
+      return;
+    }
+    const stack = [node];
+    while (stack.length > 0 && budget.left > 0) {
+      const cur = stack.pop();
+      budget.left -= 1;
+      if (cur && cur.shadowRoot && !observedRoots.has(cur.shadowRoot)) {
+        observedRoots.add(cur.shadowRoot);
+        observer.observe(cur.shadowRoot, obsOpts);
+        if (cur.shadowRoot.children) {
+          for (let i = 0; i < cur.shadowRoot.children.length; i += 1) {
+            stack.push(cur.shadowRoot.children[i]);
+          }
+        }
+      }
+      if (cur && cur.children) {
+        for (let i = 0; i < cur.children.length; i += 1) {
+          stack.push(cur.children[i]);
+        }
+      }
+    }
+  };
+  observer = new MutationObserver((records) => {
     for (const record of records) {
       if (isOurs(record.target)) {
         continue;
@@ -74,8 +106,13 @@ export function domChangesFn() {
       let counted = 1;
       if (record.type === "childList") {
         counted = 0;
+        const shadowBudget = { left: 256 };
         for (const node of record.addedNodes) {
-          counted += node.id && String(node.id).startsWith(OURS) ? 0 : 1;
+          const ours = node.id && String(node.id).startsWith(OURS);
+          counted += ours ? 0 : 1;
+          if (!ours && node.nodeType === 1) {
+            observeShadowIn(node, shadowBudget);
+          }
         }
         for (const node of record.removedNodes) {
           counted += node.id && String(node.id).startsWith(OURS) ? 0 : 1;
@@ -87,12 +124,11 @@ export function domChangesFn() {
       }
     }
   });
-  observer.observe(document, {
-    subtree: true,
-    childList: true,
-    attributes: true,
-    characterData: true,
-  });
+  observedRoots.add(document);
+  observer.observe(document, obsOpts);
+  if (document.documentElement) {
+    observeShadowIn(document.documentElement, { left: 4000 });
+  }
   const focusIds = new WeakMap();
   let nextFocusId = 1;
   const focused = () => {
@@ -860,19 +896,58 @@ export function pageReadFn(
     }
   }
   try {
+    const deepQuery = (root, sel) => {
+      if (!root || typeof root.querySelector !== "function") {
+        return null;
+      }
+      const direct = root.querySelector(sel);
+      if (direct) {
+        return direct;
+      }
+      if (typeof document.createTreeWalker !== "function") {
+        return null;
+      }
+      const tw = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
+      for (let cur = tw.nextNode(); cur; cur = tw.nextNode()) {
+        if (cur.shadowRoot) {
+          const found = deepQuery(cur.shadowRoot, sel);
+          if (found) {
+            return found;
+          }
+        }
+      }
+      return null;
+    };
+    const deepQueryAll = (root, sel, acc) => {
+      if (!root || typeof root.querySelectorAll !== "function") {
+        return;
+      }
+      for (const hit of root.querySelectorAll(sel)) {
+        acc.push(hit);
+      }
+      if (typeof document.createTreeWalker !== "function") {
+        return;
+      }
+      const tw = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
+      for (let cur = tw.nextNode(); cur; cur = tw.nextNode()) {
+        if (cur.shadowRoot) {
+          deepQueryAll(cur.shadowRoot, sel, acc);
+        }
+      }
+    };
     let element = null;
     if (scope === "ref") {
       element = this;
     } else if (scope === "selector") {
-      element = document.querySelector(selector);
+      element = deepQuery(document, selector);
       if (!element) {
         return { missing: true };
       }
     } else if (scope === "main") {
+      const candidates = [];
+      deepQueryAll(document, "main, [role=main], article", candidates);
       let longest = -1;
-      for (const candidate of document.querySelectorAll(
-        "main, [role=main], article",
-      )) {
+      for (const candidate of candidates) {
         const length = (candidate.innerText || "").length;
         if (length > longest) {
           element = candidate;
@@ -1408,22 +1483,53 @@ export function resolveFileInputFrom(start) {
       return { input: byId };
     }
   }
-  if (typeof start.querySelectorAll === "function") {
-    const inside = start.querySelectorAll('input[type="file"]');
-    if (inside.length > 1) {
-      return {
-        error:
-          "that control has several file inputs near it; name the input itself",
-      };
+  const collectDeep = (root, acc) => {
+    if (!root || acc.length > 1) {
+      return;
     }
-    if (inside.length === 1) {
-      return { input: inside[0] };
+    if (typeof root.querySelectorAll === "function") {
+      const list = root.querySelectorAll('input[type="file"]');
+      for (let i = 0; i < list.length; i += 1) {
+        if (acc.indexOf(list[i]) < 0) {
+          acc.push(list[i]);
+        }
+        if (acc.length > 1) {
+          return;
+        }
+      }
+      if (root.shadowRoot) {
+        collectDeep(root.shadowRoot, acc);
+      }
+      const doc = root.ownerDocument || (root.nodeType === 9 ? root : null);
+      if (doc && typeof doc.createTreeWalker === "function") {
+        const tw = doc.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
+        for (
+          let cur = tw.nextNode();
+          cur && acc.length <= 1;
+          cur = tw.nextNode()
+        ) {
+          if (cur.shadowRoot) {
+            collectDeep(cur.shadowRoot, acc);
+          }
+        }
+      }
+    } else if (typeof root.querySelector === "function") {
+      const one = root.querySelector('input[type="file"]');
+      if (one && acc.indexOf(one) < 0) {
+        acc.push(one);
+      }
     }
-  } else if (typeof start.querySelector === "function") {
-    const inside = start.querySelector('input[type="file"]');
-    if (inside) {
-      return { input: inside };
-    }
+  };
+  const inside = [];
+  collectDeep(start, inside);
+  if (inside.length > 1) {
+    return {
+      error:
+        "that control has several file inputs near it; name the input itself",
+    };
+  }
+  if (inside.length === 1) {
+    return { input: inside[0] };
   }
   if (typeof start.closest === "function") {
     const label = start.closest("label");
@@ -1431,12 +1537,21 @@ export function resolveFileInputFrom(start) {
       return { input: label.control };
     }
   }
-  let scope = start.parentElement;
+  const parentOf = (node) => {
+    if (!node) {
+      return null;
+    }
+    if (node.parentElement) {
+      return node.parentElement;
+    }
+    const root =
+      typeof node.getRootNode === "function" ? node.getRootNode() : null;
+    return root && root.host ? root.host : null;
+  };
+  let scope = parentOf(start);
   while (scope) {
-    const found =
-      typeof scope.querySelectorAll === "function"
-        ? scope.querySelectorAll('input[type="file"]')
-        : [];
+    const found = [];
+    collectDeep(scope, found);
     if (found.length > 1) {
       return {
         error:
@@ -1446,7 +1561,7 @@ export function resolveFileInputFrom(start) {
     if (found.length === 1) {
       return { input: found[0] };
     }
-    scope = scope.parentElement;
+    scope = parentOf(scope);
   }
   // `none` separates "there is no input here at all" -- which the caller may still answer by
   // dropping the files on the element, as on a drop zone -- from the ambiguity above, which it
@@ -1668,6 +1783,8 @@ export function scrollContextFn(x, y) {
       e === page ? "page" : scrollerPathFn(e),
       e.scrollTop,
       e.scrollHeight - e.clientHeight,
+      e.scrollLeft,
+      e.scrollWidth - e.clientWidth,
     ]);
   };
   let e = target;
@@ -1707,7 +1824,13 @@ export function scrollOffsetsAndContextFn(x, y) {
     seen.push(e);
     const label = e === page ? "page" : scrollerPathFn(e);
     offsets.push([label, e.scrollLeft, e.scrollTop]);
-    scrollers.push([label, e.scrollTop, e.scrollHeight - e.clientHeight]);
+    scrollers.push([
+      label,
+      e.scrollTop,
+      e.scrollHeight - e.clientHeight,
+      e.scrollLeft,
+      e.scrollWidth - e.clientWidth,
+    ]);
   };
   let e = target;
   while (e) {
@@ -1728,12 +1851,66 @@ export function scrollOffsetsAndContextFn(x, y) {
 }
 
 // How far the chain under the point can still travel the way the wheel is about to push it.
-export function scrollRoom(context, deltaY) {
+export function scrollRoom(context, deltaY, deltaX = 0) {
+  if (deltaX !== 0) {
+    return context.scrollers.reduce((total, entry) => {
+      const left = entry.length >= 4 ? entry[3] : 0;
+      const maxLeft = entry.length >= 5 ? entry[4] : 0;
+      return (
+        total + (deltaX > 0 ? Math.max(0, maxLeft - left) : Math.max(0, left))
+      );
+    }, 0);
+  }
   return context.scrollers.reduce(
     (total, [, top, max]) =>
       total + (deltaY > 0 ? Math.max(0, max - top) : Math.max(0, top)),
     0,
   );
+}
+
+// Jump the innermost scrollable container along the requested edge's axis under (x, y) -- or the
+// document's scrollingElement -- directly to top, bottom, left, or right.
+export function scrollToEdgeFn(x, y, edge) {
+  const vv = window.visualViewport || { offsetLeft: 0, offsetTop: 0 };
+  const horizontal = edge === "left" || edge === "right";
+  const page = document.scrollingElement || document.documentElement;
+  let target = document.elementFromPoint(x + vv.offsetLeft, y + vv.offsetTop);
+  let chosen = null;
+  while (target) {
+    const style = getComputedStyle(target);
+    const ov = horizontal ? style.overflowX : style.overflowY;
+    const canScroll = horizontal
+      ? target.scrollWidth > target.clientWidth
+      : target.scrollHeight > target.clientHeight;
+    if (/(auto|scroll|overlay)/.test(ov) && canScroll) {
+      chosen = target;
+      break;
+    }
+    const root = target.getRootNode ? target.getRootNode() : null;
+    target = target.parentElement || (root && root.host) || null;
+  }
+  const el = chosen || page;
+  if (!el) {
+    return { ok: false };
+  }
+  if (edge === "top") {
+    el.scrollTo({ top: 0, behavior: "instant" });
+  } else if (edge === "bottom") {
+    el.scrollTo({ top: el.scrollHeight, behavior: "instant" });
+  } else if (edge === "left") {
+    el.scrollTo({ left: 0, behavior: "instant" });
+  } else if (edge === "right") {
+    el.scrollTo({ left: el.scrollWidth, behavior: "instant" });
+  }
+  const room =
+    edge === "top"
+      ? el.scrollTop
+      : edge === "bottom"
+        ? Math.max(0, el.scrollHeight - el.clientHeight - el.scrollTop)
+        : edge === "left"
+          ? el.scrollLeft
+          : Math.max(0, el.scrollWidth - el.clientWidth - el.scrollLeft);
+  return { ok: true, at_edge: room <= 1, room: Math.round(room) };
 }
 
 // How far the offsets moved in total: the scroller that took the wheel is the one that changed,

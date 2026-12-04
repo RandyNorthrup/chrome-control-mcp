@@ -1016,10 +1016,14 @@ ToolResult BrowserControl::invokeWithFiles(quint64 id, const QString &name,
                      QString::number(total)));
       }
     }
-    manifest.append(QJsonObject{{QStringLiteral("upload_id"), upload_id},
-                                {QStringLiteral("name"), file.name},
-                                {QStringLiteral("mime"), file.mime},
-                                {QStringLiteral("size"), file.size}});
+    QJsonObject entry{{QStringLiteral("upload_id"), upload_id},
+                      {QStringLiteral("name"), file.name},
+                      {QStringLiteral("mime"), file.mime},
+                      {QStringLiteral("size"), file.size}};
+    if (!file.rel_path.isEmpty()) {
+      entry.insert(QStringLiteral("rel_path"), file.rel_path);
+    }
+    manifest.append(entry);
   }
   // The element is resolved the way every other by-ref tool resolves it, and
   // the manifest is added to that translated command: the paths themselves stop
@@ -1157,11 +1161,14 @@ ToolResult BrowserControl::uploadInPieces(quint64 id, const QString &name,
                      QString::number(total)));
       }
     }
-    manifest.append(
-        QJsonObject{{QStringLiteral("upload_id"), upload_id},
-                    {QStringLiteral("name"), file.name},
-                    {QStringLiteral("mime"), file.mime},
-                    {QStringLiteral("size"), static_cast<double>(file.size)}});
+    QJsonObject entry{{QStringLiteral("upload_id"), upload_id},
+                      {QStringLiteral("name"), file.name},
+                      {QStringLiteral("mime"), file.mime},
+                      {QStringLiteral("size"), static_cast<double>(file.size)}};
+    if (!file.rel_path.isEmpty()) {
+      entry.insert(QStringLiteral("rel_path"), file.rel_path);
+    }
+    manifest.append(entry);
   }
   browser::BrowserBridgeSession::Outgoing apply =
       session_.beginCommand(name, arguments);

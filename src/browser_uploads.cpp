@@ -256,6 +256,187 @@ bool insideRoot(const QString &canonical_path, const QString &root) {
   return target.startsWith(prefix, sensitivity);
 }
 
+// Open one regular file, pin its OS handle to prevent TOCTOU swaps, verify
+// confinement inside CHROME_CONTROL_MCP_UPLOAD_ROOTS, and enforce size bounds.
+bool planSingleUploadFile(const QString &path, const QString &name,
+                          const QString &rel_path, const QString &roots,
+                          qint64 max_bytes, const QString &over_cap,
+                          const QString &tool, UploadSource *out,
+                          QString *error) {
+  QString canonical;
+  qint64 size = 0;
+  std::shared_ptr<UploadHandle> handle;
+#ifdef Q_OS_WIN
+  const std::wstring wide = QDir::toNativeSeparators(path).toStdWString();
+  HANDLE raw_handle =
+      CreateFileW(wide.c_str(), GENERIC_READ,
+                  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                  nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (raw_handle == INVALID_HANDLE_VALUE) {
+    *error = QStringLiteral("Cannot read %1: error %2")
+                 .arg(path)
+                 .arg(GetLastError());
+    return false;
+  }
+  handle = std::make_shared<UploadHandle>(raw_handle);
+  BY_HANDLE_FILE_INFORMATION file_info{};
+  LARGE_INTEGER file_size{};
+  if (GetFileType(raw_handle) != FILE_TYPE_DISK ||
+      GetFileInformationByHandle(raw_handle, &file_info) == FALSE ||
+      (file_info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 ||
+      GetFileSizeEx(raw_handle, &file_size) == FALSE ||
+      file_size.QuadPart < 0) {
+    *error = QStringLiteral("No such file: %1").arg(path);
+    return false;
+  }
+  canonical = physicalPathOfHandle(raw_handle);
+  if (canonical.isEmpty()) {
+    *error = QStringLiteral("No such file: %1").arg(path);
+    return false;
+  }
+  size = static_cast<qint64>(file_size.QuadPart);
+#else
+  const QByteArray encoded = QFile::encodeName(path);
+  // NOLINTBEGIN(cppcoreguidelines-pro-type-vararg) -- POSIX open is variadic.
+  int fd = ::open(encoded.constData(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+  while (fd < 0 && errno == EINTR) {
+    fd = ::open(encoded.constData(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+  }
+  // NOLINTEND(cppcoreguidelines-pro-type-vararg)
+  if (fd < 0) {
+    *error =
+        QStringLiteral("Cannot read %1: %2").arg(path, errnoMessage(errno));
+    return false;
+  }
+  handle = std::make_shared<UploadHandle>(fd);
+  struct stat st{};
+  if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) {
+    *error = QStringLiteral("No such file: %1").arg(path);
+    return false;
+  }
+  canonical = canonicalPathOfDescriptor(fd, path, st);
+  if (canonical.isEmpty()) {
+    *error = QStringLiteral("No such file: %1").arg(path);
+    return false;
+  }
+  size = static_cast<qint64>(st.st_size);
+#endif
+  if (!uploadPathAllowed(canonical, roots)) {
+    *error = QStringLiteral(
+                 "That file is outside CHROME_CONTROL_MCP_UPLOAD_ROOTS: %1")
+                 .arg(canonical);
+    return false;
+  }
+  if (size > max_bytes) {
+    *error = QStringLiteral("%1 is %2 bytes; %3 carries at most %4.%5")
+                 .arg(canonical)
+                 .arg(size)
+                 .arg(tool)
+                 .arg(max_bytes)
+                 .arg(over_cap.isEmpty() ? QString()
+                                         : QStringLiteral(" ") + over_cap);
+    return false;
+  }
+  *out = {.path = canonical,
+          .name = name,
+          .rel_path = rel_path,
+          .mime = uploadMimeForName(name),
+          .size = size,
+          .handle = std::move(handle)};
+  return true;
+}
+
+constexpr int kMaxFolderUploadDepth = 16;
+
+struct DirWalkFrame {
+  QString path;
+  QString rel_prefix;
+  int depth{0};
+};
+
+// Expand one directory iteratively (no recursion, no symlink/junction escape)
+// into verified UploadSource entries preserving webkitRelativePath relative to
+// the chosen directory name.
+bool expandUploadDirectory(const QString &root_dir_path,
+                           const QString &root_rel_prefix, const QString &roots,
+                           qint64 max_bytes, const QString &over_cap,
+                           const QString &tool, QVector<UploadSource> *out,
+                           QString *error) {
+  QVector<DirWalkFrame> stack;
+  stack.append({root_dir_path, root_rel_prefix, 0});
+  while (!stack.isEmpty()) {
+    const DirWalkFrame current = stack.takeLast();
+    if (current.depth > kMaxFolderUploadDepth) {
+      *error =
+          QStringLiteral("%1 folder nesting exceeds maximum depth of %2: %3")
+              .arg(tool)
+              .arg(kMaxFolderUploadDepth)
+              .arg(current.path);
+      return false;
+    }
+    const QString canonical_dir = canonicalUploadPath(current.path);
+    if (canonical_dir.isEmpty()) {
+      *error = QStringLiteral("No such folder: %1").arg(current.path);
+      return false;
+    }
+    if (QDir(canonical_dir).isRoot()) {
+      *error = QStringLiteral("%1 refuses to upload a filesystem root: %2")
+                   .arg(tool, canonical_dir);
+      return false;
+    }
+    if (!uploadPathAllowed(canonical_dir, roots)) {
+      *error = QStringLiteral(
+                   "That folder is outside CHROME_CONTROL_MCP_UPLOAD_ROOTS: %1")
+                   .arg(canonical_dir);
+      return false;
+    }
+    const QDir dir(canonical_dir);
+    const QFileInfoList entries = dir.entryInfoList(
+        QDir::Files | QDir::Dirs | QDir::NoDotAndDotDot | QDir::NoSymLinks,
+        QDir::Name);
+    QVector<DirWalkFrame> subdirs;
+    for (const QFileInfo &entry : entries) {
+      if (entry.isSymLink()) {
+        continue;
+      }
+      const QString entry_name = entry.fileName();
+      const QString child_rel =
+          current.rel_prefix + QLatin1Char('/') + entry_name;
+      if (entry.isDir()) {
+        // Confirm canonical child dir is actually inside canonical_dir (guards
+        // against NTFS directory junctions that Qt does not flag as symlinks).
+        const QString child_canon = canonicalUploadPath(entry.filePath());
+        if (child_canon.isEmpty() || !insideRoot(child_canon, canonical_dir)) {
+          continue;
+        }
+        subdirs.append({child_canon, child_rel, current.depth + 1});
+        continue;
+      }
+      if (!entry.isFile()) {
+        continue;
+      }
+      if (out->size() >= kMaxFolderUploadFiles) {
+        *error = QStringLiteral("%1 folder upload carries at most %2 files.")
+                     .arg(tool)
+                     .arg(kMaxFolderUploadFiles);
+        return false;
+      }
+      UploadSource source;
+      if (!planSingleUploadFile(entry.filePath(), entry_name, child_rel, roots,
+                                max_bytes, over_cap, tool, &source, error)) {
+        return false;
+      }
+      out->append(std::move(source));
+    }
+    // Push subdirectories in reverse so LIFO traversal visits them in sorted
+    // name order, matching recursive pre-order enumeration.
+    for (qsizetype i = subdirs.size() - 1; i >= 0; --i) {
+      stack.append(std::move(subdirs[i]));
+    }
+  }
+  return true;
+}
+
 } // namespace
 
 bool uploadPathAllowed(const QString &canonical_path, const QString &roots) {
@@ -319,6 +500,7 @@ UploadPlan planUploadFiles(const QStringList &paths, const QString &roots,
                      .arg(kMaxUploadFiles);
     return plan;
   }
+  const bool allow_dirs = tool == QLatin1String("browser_upload");
   for (const QString &raw : paths) {
     const QString path = raw.trimmed();
     const QFileInfo info(path);
@@ -330,92 +512,32 @@ UploadPlan planUploadFiles(const QStringList &paths, const QString &roots,
           QStringLiteral("%1 needs an absolute path: %2").arg(tool, path);
       return plan;
     }
+    if (allow_dirs && info.exists() && info.isDir()) {
+      const QString root_name =
+          info.fileName().isEmpty() ? QDir(path).dirName() : info.fileName();
+      const qsizetype before = plan.files.size();
+      if (!expandUploadDirectory(path, root_name, roots, max_bytes, over_cap,
+                                 tool, &plan.files, &plan.error)) {
+        return plan;
+      }
+      if (plan.files.size() == before) {
+        plan.error =
+            QStringLiteral("Folder has no files to upload: %1").arg(path);
+        return plan;
+      }
+      continue;
+    }
     if (!info.exists() || !info.isFile()) {
       plan.error = QStringLiteral("No such file: %1").arg(path);
       return plan;
     }
-
-    QString canonical;
-    qint64 size = 0;
-    std::shared_ptr<UploadHandle> handle;
-#ifdef Q_OS_WIN
-    const std::wstring wide = QDir::toNativeSeparators(path).toStdWString();
-    HANDLE raw_handle =
-        CreateFileW(wide.c_str(), GENERIC_READ,
-                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                    nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (raw_handle == INVALID_HANDLE_VALUE) {
-      plan.error = QStringLiteral("Cannot read %1: error %2")
-                       .arg(path)
-                       .arg(GetLastError());
+    UploadSource source;
+    if (!planSingleUploadFile(path, info.fileName(), QString(), roots,
+                              max_bytes, over_cap, tool, &source,
+                              &plan.error)) {
       return plan;
     }
-    handle = std::make_shared<UploadHandle>(raw_handle);
-    BY_HANDLE_FILE_INFORMATION file_info{};
-    LARGE_INTEGER file_size{};
-    if (GetFileType(raw_handle) != FILE_TYPE_DISK ||
-        GetFileInformationByHandle(raw_handle, &file_info) == FALSE ||
-        (file_info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 ||
-        GetFileSizeEx(raw_handle, &file_size) == FALSE ||
-        file_size.QuadPart < 0) {
-      plan.error = QStringLiteral("No such file: %1").arg(path);
-      return plan;
-    }
-    canonical = physicalPathOfHandle(raw_handle);
-    if (canonical.isEmpty()) {
-      plan.error = QStringLiteral("No such file: %1").arg(path);
-      return plan;
-    }
-    size = static_cast<qint64>(file_size.QuadPart);
-#else
-    const QByteArray encoded = QFile::encodeName(path);
-    // NOLINTBEGIN(cppcoreguidelines-pro-type-vararg) -- POSIX open is variadic.
-    int fd = ::open(encoded.constData(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
-    while (fd < 0 && errno == EINTR) {
-      fd = ::open(encoded.constData(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
-    }
-    // NOLINTEND(cppcoreguidelines-pro-type-vararg)
-    if (fd < 0) {
-      plan.error =
-          QStringLiteral("Cannot read %1: %2").arg(path, errnoMessage(errno));
-      return plan;
-    }
-    handle = std::make_shared<UploadHandle>(fd);
-    struct stat st{};
-    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) {
-      plan.error = QStringLiteral("No such file: %1").arg(path);
-      return plan;
-    }
-    canonical = canonicalPathOfDescriptor(fd, path, st);
-    if (canonical.isEmpty()) {
-      plan.error = QStringLiteral("No such file: %1").arg(path);
-      return plan;
-    }
-    size = static_cast<qint64>(st.st_size);
-#endif
-    if (!uploadPathAllowed(canonical, roots)) {
-      plan.error =
-          QStringLiteral(
-              "That file is outside CHROME_CONTROL_MCP_UPLOAD_ROOTS: %1")
-              .arg(canonical);
-      return plan;
-    }
-    if (size > max_bytes) {
-      plan.error =
-          QStringLiteral("%1 is %2 bytes; %3 carries at most %4.%5")
-              .arg(canonical)
-              .arg(size)
-              .arg(tool)
-              .arg(max_bytes)
-              .arg(over_cap.isEmpty() ? QString()
-                                      : QStringLiteral(" ") + over_cap);
-      return plan;
-    }
-    plan.files.append({.path = canonical,
-                       .name = info.fileName(),
-                       .mime = uploadMimeForName(info.fileName()),
-                       .size = size,
-                       .handle = std::move(handle)});
+    plan.files.append(std::move(source));
   }
   plan.ok = true;
   return plan;
@@ -489,6 +611,7 @@ UploadBatch readUploadFiles(const QStringList &paths, const QString &roots,
     UploadPieceReader reader(source);
     UploadFile upload;
     upload.name = source.name;
+    upload.rel_path = source.rel_path;
     upload.mime = source.mime;
     upload.size = source.size;
     upload.chunks.reserve(reader.total());

@@ -74,6 +74,7 @@ private slots:
   void plan_refusesAFileOverTheCapWithoutReadingIt();
   void pieces_areReadOneAtATimeAndRejoinToTheFile();
   void pieces_stopWhenTheFileChangesUnderThem();
+  void folderUpload_expandsDirectoriesPreservingRelativePaths();
 };
 
 void BrowserUploadsTests::read_returnsTheFileWhole() {
@@ -330,6 +331,55 @@ void BrowserUploadsTests::pieces_stopWhenTheFileChangesUnderThem() {
   QVERIFY(!shrunk.next(&piece, &error));
   QVERIFY2(error.contains(QStringLiteral("changed while it was being sent")),
            qPrintable(error));
+}
+
+void BrowserUploadsTests::
+    folderUpload_expandsDirectoriesPreservingRelativePaths() {
+  QTemporaryDir root;
+  QVERIFY(root.isValid());
+  QDir root_dir(root.path());
+  QVERIFY(root_dir.mkpath(QStringLiteral("bundle/nested")));
+  QVERIFY(!writeFile(QDir(root_dir.filePath(QStringLiteral("bundle"))),
+                     QStringLiteral("a.txt"), QByteArray("alpha"))
+               .isEmpty());
+  QVERIFY(!writeFile(QDir(root_dir.filePath(QStringLiteral("bundle/nested"))),
+                     QStringLiteral("b.json"), QByteArray("{\"ok\":true}"))
+               .isEmpty());
+
+  const QString bundle_path = root_dir.filePath(QStringLiteral("bundle"));
+  const UploadPlan plan =
+      planUploadFiles({bundle_path}, root.path(), kMaxUploadFileBytes,
+                      QString(), QStringLiteral("browser_upload"));
+  QVERIFY2(plan.ok, qPrintable(plan.error));
+  QCOMPARE(plan.files.size(), 2);
+  QCOMPARE(plan.files.at(0).name, QStringLiteral("a.txt"));
+  QCOMPARE(plan.files.at(0).rel_path, QStringLiteral("bundle/a.txt"));
+  QCOMPARE(plan.files.at(1).name, QStringLiteral("b.json"));
+  QCOMPARE(plan.files.at(1).rel_path, QStringLiteral("bundle/nested/b.json"));
+
+  // Clipboard still refuses directory paths (only browser_upload expands them).
+  const UploadPlan clip_dir =
+      planUploadFiles({bundle_path}, root.path(), kMaxUploadFileBytes,
+                      QString(), QStringLiteral("browser_clipboard"));
+  QVERIFY(!clip_dir.ok);
+
+  // Outside roots is refused.
+  QTemporaryDir other_root;
+  QVERIFY(other_root.isValid());
+  const UploadPlan outside =
+      planUploadFiles({bundle_path}, other_root.path(), kMaxUploadFileBytes,
+                      QString(), QStringLiteral("browser_upload"));
+  QVERIFY(!outside.ok);
+  QVERIFY2(
+      outside.error.contains(QStringLiteral("CHROME_CONTROL_MCP_UPLOAD_ROOTS")),
+      qPrintable(outside.error));
+
+  // Empty folder is refused honestly.
+  QVERIFY(root_dir.mkpath(QStringLiteral("empty_folder")));
+  const UploadPlan empty = planUploadFiles(
+      {root_dir.filePath(QStringLiteral("empty_folder"))}, root.path(),
+      kMaxUploadFileBytes, QString(), QStringLiteral("browser_upload"));
+  QVERIFY(!empty.ok);
 }
 
 QTEST_MAIN(BrowserUploadsTests)

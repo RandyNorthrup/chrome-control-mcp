@@ -35,8 +35,11 @@ inline constexpr qint64 kDefaultUploadCapBytes = 2LL * 1024 * 1024 * 1024;
 /// The most CHROME_CONTROL_MCP_UPLOAD_MAX_MB may set, in MiB. The extension
 /// refuses more than this for one file whatever it is sent.
 inline constexpr int kMaxUploadCapMiB = 8192;
-/// How many files one call may attach.
+/// How many individual file paths one call may attach.
 inline constexpr int kMaxUploadFiles = 8;
+/// Maximum total files expanded when uploading directory paths
+/// (webkitdirectory).
+inline constexpr int kMaxFolderUploadFiles = 200;
 /// Base64 characters per chunk frame. One native-messaging message from a host
 /// to Chrome may not exceed 1 MiB, and the frame carries JSON around this.
 inline constexpr int kUploadChunkBase64Chars = 512 * 1024;
@@ -47,6 +50,7 @@ inline constexpr qint64 kUploadPieceBytes =
 /// One file, read and ready to send.
 struct UploadFile {
   QString name;       ///< The file's own name, as the page will see it.
+  QString rel_path;   ///< Relative path within an uploaded folder (or empty).
   QString mime;       ///< Guessed from the suffix; empty when unknown.
   qint64 size{0};     ///< Bytes on disk.
   QStringList chunks; ///< base64 of the contents, in order.
@@ -80,9 +84,10 @@ struct UploadHandle;
 
 /// One file checked but not read.
 struct UploadSource {
-  QString path; ///< Canonical; it stops here and never reaches the browser.
-  QString name; ///< The file's own name, as the page will see it.
-  QString mime; ///< Guessed from the suffix; empty when unknown.
+  QString path;     ///< Canonical; it stops here and never reaches the browser.
+  QString name;     ///< The file's own name, as the page will see it.
+  QString rel_path; ///< Relative path within an uploaded folder (or empty).
+  QString mime;     ///< Guessed from the suffix; empty when unknown.
   qint64 size{0};
   std::shared_ptr<UploadHandle> handle;
 };
