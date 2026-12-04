@@ -56,8 +56,99 @@
         "command": "chromeControlMcp.openExtensionFolder",
         "title": "Show the Chrome extension folder to load",
         "category": "Chrome Control MCP"
+      },
+      {
+        "command": "chromeControlMcp.doctor",
+        "title": "Run Doctor",
+        "category": "Chrome Control MCP"
       }
-    ]
+    ],
+    "configuration": {
+      "title": "Chrome Control MCP",
+      "properties": {
+        "chromeControlMcp.readOnly": {
+          "type": "boolean",
+          "default": false,
+          "description": "Restrict the MCP server to read-only inspection tools (sets CHROME_CONTROL_MCP_SECURITY_PROFILE=read_only)."
+        },
+        "chromeControlMcp.toolset": {
+          "type": "string",
+          "enum": [
+            "full",
+            "core"
+          ],
+          "default": "full",
+          "description": "Expose all 56 browser tools (full) or the compact 22-tool core subset (core)."
+        },
+        "chromeControlMcp.redactSensitiveOutput": {
+          "type": "boolean",
+          "default": false,
+          "description": "Scrub recognized secret patterns (passwords, tokens, API keys) from text tool results."
+        },
+        "chromeControlMcp.disableUpdates": {
+          "type": "boolean",
+          "default": false,
+          "description": "Disable update checks and self-updates (sets CHROME_CONTROL_MCP_DISABLE_UPDATES=true)."
+        },
+        "chromeControlMcp.allowedOrigins": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Allowlist of origin rules (e.g. https://app.example.com, https://*.internal.corp, http://localhost:*)."
+        },
+        "chromeControlMcp.blockedOrigins": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Denylist of origin rules that agents may never navigate to or inspect (always takes precedence over allowedOrigins)."
+        },
+        "chromeControlMcp.allowTools": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Optional allowlist of tool names or prefix globs (e.g. browser_snapshot, browser_find)."
+        },
+        "chromeControlMcp.denyTools": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Denylist of tool names or prefix globs (e.g. browser_cookies, browser_storage, browser_update_*)."
+        },
+        "chromeControlMcp.uploadRoots": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Directories agents are permitted to upload files or folders from (sets CHROME_CONTROL_MCP_UPLOAD_ROOTS)."
+        },
+        "chromeControlMcp.uploadMaxMb": {
+          "type": "number",
+          "minimum": 1,
+          "maximum": 2048,
+          "default": 50,
+          "description": "Maximum per-file upload size in MiB (sets CHROME_CONTROL_MCP_UPLOAD_MAX_MB)."
+        },
+        "chromeControlMcp.outputDir": {
+          "type": "string",
+          "default": "",
+          "description": "Directory where printed PDFs and presentation screenshots are saved (sets CHROME_CONTROL_MCP_OUTPUT_DIR)."
+        },
+        "chromeControlMcp.auditLog": {
+          "type": "string",
+          "default": "",
+          "description": "Optional path to append structured JSONL audit records for every tool call (sets CHROME_CONTROL_MCP_AUDIT_LOG)."
+        }
+      }
+    }
   },
   "scripts": {
     "compile": "tsc -p .",

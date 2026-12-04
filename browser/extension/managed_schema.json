@@ -5,6 +5,27 @@
       "title": "Serve S.A.K. Utility's native host",
       "description": "When true, the extension also connects to S.A.K. Utility's native messaging host (com.sak.browsercontrol). Without it, that host is never contacted, even when one is registered. S.A.K. Utility sets it when its Browser Control is turned on and removes it when it is turned off. Only an administrator can set it.",
       "type": "boolean"
+    },
+    "allowedOrigins": {
+      "title": "Allowed origins for AI automation",
+      "description": "Optional allowlist of origin patterns (e.g. https://app.example.com, https://*.internal.corp, http://localhost:*). When set, agents may only inspect or interact with matching origins. Merged intersectively with any server-side policy.",
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "blockedOrigins": {
+      "title": "Blocked origins for AI automation",
+      "description": "Denylist of origin patterns that agents may never navigate to, read, snapshot, screenshot, or access cookies/storage on. Always takes precedence over allowedOrigins.",
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "disableUpdates": {
+      "title": "Disable extension auto-reload for updates",
+      "description": "When true, prevents automatic version-driven reload notifications and marks updates administratively disabled.",
+      "type": "boolean"
     }
   }
 }

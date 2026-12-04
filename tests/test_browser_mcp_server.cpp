@@ -3,11 +3,14 @@
 
 #include "chrome_control_mcp/browser_control.h"
 #include "chrome_control_mcp/browser_extension_installer.h"
+#include "chrome_control_mcp/browser_policy.h"
 #include "chrome_control_mcp/mcp_dispatch.h"
 
+#include <QFile>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QSet>
+#include <QTemporaryDir>
 #include <QtTest/QtTest>
 
 using namespace chrome_control_mcp;
@@ -73,6 +76,7 @@ private slots:
   void noticeIsABlockOfItsOwnAfterTheReply();
   void extensionStatusSaysWhatChromeIsRunning();
   void redactionHandlesEscapedJsonAndCompoundSecretKeys();
+  void batch6_originToolUpdatePoliciesAuditLogAndMultiBrowser();
 };
 
 void BrowserMcpServerTests::initializeReportsStandaloneIdentity() {
@@ -627,6 +631,140 @@ void BrowserMcpServerTests::redactionHandlesEscapedJsonAndCompoundSecretKeys() {
   // Ordinary English prose containing the word "basic" must not be redacted.
   const QString prose = QStringLiteral("This is a basic example sentence.");
   QCOMPARE(redactMcpSensitiveText(prose), prose);
+}
+
+void BrowserMcpServerTests::
+    batch6_originToolUpdatePoliciesAuditLogAndMultiBrowser() {
+  // 1. OriginPolicy: exact, wildcard subdomain, wildcard port, scheme wildcard,
+  // denylist precedence, and fail-closed on malformed rule.
+  const OriginPolicy origin_policy = OriginPolicy::parse(
+      QStringLiteral(
+          "https://app.example.com,https://*.internal.corp,http://localhost:*"),
+      QStringLiteral("https://secret.internal.corp"));
+  QVERIFY(origin_policy.active());
+  QVERIFY(!origin_policy.fail_closed);
+  QVERIFY(origin_policy.checkUrl(QStringLiteral("https://app.example.com/home"))
+              .isEmpty());
+  QVERIFY(origin_policy.checkUrl(QStringLiteral("https://api.internal.corp/v1"))
+              .isEmpty());
+  QVERIFY(origin_policy.checkUrl(QStringLiteral("http://localhost:8080/test"))
+              .isEmpty());
+  QVERIFY(!origin_policy
+               .checkUrl(QStringLiteral("https://secret.internal.corp/admin"))
+               .isEmpty());
+  QVERIFY(!origin_policy.checkUrl(QStringLiteral("https://evil.example.org/"))
+               .isEmpty());
+  QVERIFY(
+      !origin_policy.checkUrl(QStringLiteral("file:///etc/passwd")).isEmpty());
+
+  const OriginPolicy malformed =
+      OriginPolicy::parse(QStringLiteral("https://*,not-a-url"), {});
+  QVERIFY(malformed.fail_closed);
+  QVERIFY(
+      !malformed.checkUrl(QStringLiteral("https://app.example.com")).isEmpty());
+
+  // 2. Server-side enforcement in handleRequest: origin denial + tool
+  // deny/allow
+  // + disable_updates + structured JSONL audit log with secret redaction.
+  QTemporaryDir temp_dir;
+  QVERIFY(temp_dir.isValid());
+  const QString audit_path =
+      temp_dir.filePath(QStringLiteral("audit/events.jsonl"));
+
+  BrowserControl browser;
+  McpServerPolicy policy;
+  policy.origin_policy = origin_policy;
+  policy.disable_updates = true;
+  policy.tool_filter = ToolFilterPolicy::parse(
+      {}, QStringLiteral("browser_cookies,browser_storage"));
+  policy.audit_log_path = audit_path;
+
+  const auto listed = handleRequest(request(QStringLiteral("tools/list"), 40),
+                                    &browser, policy);
+  QVERIFY(listed.has_value());
+  const QSet<QString> names = catalogNames(*listed);
+  QVERIFY(!names.contains(QStringLiteral("browser_cookies")));
+  QVERIFY(!names.contains(QStringLiteral("browser_storage")));
+  QVERIFY(!names.contains(QStringLiteral("browser_update_apply")));
+  QVERIFY(!names.contains(QStringLiteral("browser_update_check")));
+  QVERIFY(names.contains(QStringLiteral("browser_update_status")));
+  QVERIFY(names.contains(QStringLiteral("browser_navigate")));
+
+  // Denied tool call is rejected with -32602 and logged.
+  const auto denied_tool = handleRequest(
+      toolCall(QStringLiteral("browser_cookies"),
+               QJsonObject{{QStringLiteral("action"), QStringLiteral("get")},
+                           {QStringLiteral("url"),
+                            QStringLiteral("https://app.example.com")}}),
+      &browser, policy);
+  QVERIFY(denied_tool.has_value());
+  QCOMPARE(denied_tool->value(QStringLiteral("error"))
+               .toObject()
+               .value(QStringLiteral("code"))
+               .toInt(),
+           -32602);
+
+  // Blocked origin on browser_navigate is refused server-side before bridge.
+  const auto blocked_nav = handleRequest(
+      toolCall(QStringLiteral("browser_navigate"),
+               QJsonObject{{QStringLiteral("url"),
+                            QStringLiteral("https://secret.internal.corp/")},
+                           {QStringLiteral("tab_id"), 7}}),
+      &browser, policy);
+  QVERIFY(blocked_nav.has_value());
+  const QJsonObject nav_result =
+      blocked_nav->value(QStringLiteral("result")).toObject();
+  QVERIFY(nav_result.value(QStringLiteral("isError")).toBool());
+  QVERIFY(nav_result.value(QStringLiteral("content"))
+              .toArray()
+              .at(0)
+              .toObject()
+              .value(QStringLiteral("text"))
+              .toString()
+              .contains(QStringLiteral("blocked")));
+
+  // Verify JSONL audit log wrote both events cleanly with expected schema.
+  QFile audit_file(audit_path);
+  QVERIFY(audit_file.open(QIODevice::ReadOnly));
+  const QList<QByteArray> lines = audit_file.readAll().trimmed().split('\n');
+  QCOMPARE(lines.size(), 2);
+  const QJsonObject second = QJsonDocument::fromJson(lines.at(1)).object();
+  QCOMPARE(second.value(QStringLiteral("tool")).toString(),
+           QStringLiteral("browser_navigate"));
+  QCOMPARE(second.value(QStringLiteral("ok")).toBool(true), false);
+  QCOMPARE(second.value(QStringLiteral("tab_id")).toInt(), 7);
+  QCOMPARE(second.value(QStringLiteral("origin")).toString(),
+           QStringLiteral("https://secret.internal.corp"));
+  QVERIFY(second.value(QStringLiteral("duration_ms")).toInteger(-1) >= 0);
+
+  // 3. Multi-browser channel parser & config resolution.
+  bool ok = false;
+  const QVector<BrowserChannel> all =
+      parseBrowserChannels(QStringLiteral("all"), &ok);
+  QVERIFY(ok);
+  QCOMPARE(all.size(), 4);
+  const QVector<BrowserChannel> subset =
+      parseBrowserChannels(QStringLiteral("edge,brave"), &ok);
+  QVERIFY(ok);
+  QCOMPARE(subset.size(), 2);
+  QCOMPARE(browserChannelName(subset.at(0)), QStringLiteral("edge"));
+  QCOMPARE(browserChannelName(subset.at(1)), QStringLiteral("brave"));
+  (void)parseBrowserChannels(QStringLiteral("safari"), &ok);
+  QVERIFY(!ok);
+
+  const ExtensionInstallConfig edge_sys =
+      configForBrowserChannel(BrowserChannel::Edge, true);
+  QCOMPARE(edge_sys.system_wide, true);
+#ifdef Q_OS_WIN
+  QVERIFY(edge_sys.native_host_key_path.contains(
+      QStringLiteral("Microsoft\\Edge")));
+#elif defined(Q_OS_MACOS)
+  QVERIFY(edge_sys.native_host_manifest_dir.contains(
+      QStringLiteral("/Library/Microsoft Edge/")));
+#elif defined(Q_OS_LINUX)
+  QCOMPARE(edge_sys.native_host_manifest_dir,
+           QStringLiteral("/etc/opt/edge/native-messaging-hosts"));
+#endif
 }
 
 QTEST_MAIN(BrowserMcpServerTests)

@@ -1,0 +1,165 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Chrome Control MCP</title>
+    <style>
+      :root {
+        --text: #1f2328;
+        --muted: #59636e;
+        --surface: #ffffff;
+        --card: #f6f8fa;
+        --border: #d1d9e0;
+        --accent: #d6246e;
+        --accent-text: #ffffff;
+        --ok: #1a7f37;
+        --warn: #9a6700;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --text: #e6edf3;
+          --muted: #9198a1;
+          --surface: #0d1117;
+          --card: #151b23;
+          --border: #3d444d;
+          --accent: #ff4f9a;
+          --accent-text: #0d1117;
+          --ok: #3fb950;
+          --warn: #d29922;
+        }
+      }
+      body {
+        margin: 12px;
+        width: 310px;
+        font:
+          13px/1.45 system-ui,
+          sans-serif;
+        color: var(--text);
+        background: var(--surface);
+      }
+      header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        margin-bottom: 10px;
+      }
+      h1 {
+        font-size: 14px;
+        margin: 0;
+      }
+      .pill {
+        font-size: 11px;
+        font-weight: 600;
+        padding: 2px 8px;
+        border-radius: 999px;
+        border: 1px solid var(--border);
+      }
+      .pill.active {
+        color: var(--ok);
+        border-color: var(--ok);
+      }
+      .pill.paused {
+        color: var(--warn);
+        border-color: var(--warn);
+      }
+      .controls {
+        display: flex;
+        gap: 6px;
+        margin-bottom: 10px;
+      }
+      button {
+        padding: 5px 10px;
+        font: inherit;
+        color: var(--text);
+        background: var(--card);
+        border: 1px solid var(--border);
+        border-radius: 6px;
+        cursor: pointer;
+      }
+      button.primary {
+        color: var(--accent-text);
+        background: var(--accent);
+        border-color: var(--accent);
+      }
+      button:disabled {
+        opacity: 0.5;
+        cursor: default;
+      }
+      .policy {
+        font-size: 11px;
+        color: var(--muted);
+        margin: 0 0 8px;
+      }
+      #sessions {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+        margin-bottom: 10px;
+      }
+      .session {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 7px 9px;
+        background: var(--card);
+        border: 1px solid var(--border);
+        border-radius: 6px;
+      }
+      .session-meta {
+        min-width: 0;
+      }
+      .session-title {
+        font-weight: 600;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .session-sub {
+        font-size: 11px;
+        color: var(--muted);
+      }
+      .empty {
+        color: var(--muted);
+        font-size: 12px;
+        margin: 4px 0 8px;
+      }
+      footer {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        border-top: 1px solid var(--border);
+        padding-top: 8px;
+        font-size: 12px;
+      }
+      a {
+        color: var(--accent);
+        text-decoration: none;
+        cursor: pointer;
+      }
+      #error {
+        color: var(--warn);
+        font-size: 11px;
+        margin: 4px 0 0;
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <h1>Chrome Control MCP</h1>
+      <span id="state-pill" class="pill">Loading</span>
+    </header>
+    <div class="controls">
+      <button id="toggle-pause" class="primary" type="button">Pause</button>
+      <button id="release-all" type="button" disabled>Release all</button>
+    </div>
+    <p id="policy" class="policy" hidden></p>
+    <div id="sessions"></div>
+    <p id="error" role="alert"></p>
+    <footer>
+      <a id="options-link" href="#">Profile options</a>
+      <span id="summary"></span>
+    </footer>
+    <script src="popup.js"></script>
+  </body>
+</html>

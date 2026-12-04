@@ -423,13 +423,198 @@ bool wantsFlag(int argc, char *const *argv, const char *flag) {
   return false;
 }
 
+QString flagValue(int argc, char *const *argv, const char *prefix) {
+  if (argv == nullptr || prefix == nullptr) {
+    return {};
+  }
+  const QString prefix_str = QString::fromUtf8(prefix);
+  for (int i = 1; i < argc; ++i) {
+    if (argv[i] == nullptr) {
+      continue;
+    }
+    const QString arg = QString::fromUtf8(argv[i]);
+    if (arg.startsWith(prefix_str)) {
+      return arg.mid(prefix_str.size());
+    }
+  }
+  return {};
+}
+
+int runHelp() {
+  const QByteArray text =
+      "chrome-control-mcp " + serverVersion().toUtf8() +
+      "\n"
+      "Local Model Context Protocol (MCP) server driving real Chromium "
+      "browsers.\n"
+      "\n"
+      "Usage:\n"
+      "  chrome_control_mcp                          Serve MCP JSON-RPC over "
+      "stdio\n"
+      "  chrome_control_mcp --install [options]      Install into managed "
+      "layout & register native host\n"
+      "  chrome_control_mcp --uninstall [options]    Unregister native "
+      "messaging host(s)\n"
+      "  chrome_control_mcp --doctor                 Print JSON diagnostics of "
+      "install, hosts, and policy\n"
+      "  chrome_control_mcp --version | -v           Print version and exit\n"
+      "  chrome_control_mcp --help | -h              Show this help text\n"
+      "\n"
+      "Options for --install / --uninstall:\n"
+      "  --system                                    Register machine-wide "
+      "(HKLM / /etc / /Library)\n"
+      "  --browser=chrome|edge|brave|chromium|all    Target browser(s) "
+      "(default: chrome)\n"
+      "\n"
+      "Environment Variables:\n"
+      "  CHROME_CONTROL_MCP_SECURITY_PROFILE=read_only\n"
+      "  CHROME_CONTROL_MCP_TOOLSET=core|full\n"
+      "  CHROME_CONTROL_MCP_REDACT_SENSITIVE_OUTPUT=true|false\n"
+      "  CHROME_CONTROL_MCP_DISABLE_UPDATES=true|false\n"
+      "  CHROME_CONTROL_MCP_ALLOWED_ORIGINS=<comma-separated origin rules>\n"
+      "  CHROME_CONTROL_MCP_BLOCKED_ORIGINS=<comma-separated origin rules>\n"
+      "  CHROME_CONTROL_MCP_ALLOW_TOOLS=<comma-separated tool globs>\n"
+      "  CHROME_CONTROL_MCP_DENY_TOOLS=<comma-separated tool globs>\n"
+      "  CHROME_CONTROL_MCP_AUDIT_LOG=<path to JSONL audit log>\n"
+      "  CHROME_CONTROL_MCP_UPLOAD_ROOTS=<allowed upload directories>\n"
+      "  CHROME_CONTROL_MCP_OUTPUT_DIR=<directory for PDFs / presentation "
+      "PNGs>";
+  return writeLine(text) ? 0 : 1;
+}
+
+int runUninstall(bool system_wide, const QString &browser_spec) {
+  bool ok = false;
+  const QVector<BrowserChannel> channels =
+      parseBrowserChannels(browser_spec, &ok);
+  QJsonObject payload;
+  if (!ok || channels.isEmpty()) {
+    payload.insert(QStringLiteral("ok"), false);
+    payload.insert(
+        QStringLiteral("error"),
+        QStringLiteral("Invalid --browser value '%1'; use chrome, edge, brave, "
+                       "chromium, or all.")
+            .arg(browser_spec));
+  } else {
+    bool all_ok = true;
+    QJsonArray results;
+    for (const BrowserChannel ch : channels) {
+      const BrowserExtensionInstaller installer(
+          configForBrowserChannel(ch, system_wide));
+      const ExtensionInstallResult res = installer.uninstall();
+      all_ok = all_ok && res.ok;
+      results.append(QJsonObject{
+          {QStringLiteral("browser"), browserChannelName(ch)},
+          {QStringLiteral("system"), system_wide},
+          {QStringLiteral("ok"), res.ok},
+          {QStringLiteral("summary"), res.summary},
+          {QStringLiteral("detail"), res.detail},
+      });
+    }
+    payload.insert(QStringLiteral("ok"), all_ok);
+    payload.insert(QStringLiteral("browsers"), results);
+  }
+  if (!writeLine(QJsonDocument(payload).toJson(QJsonDocument::Compact))) {
+    std::cerr << "chrome-control-mcp: could not report uninstall result\n";
+    return 1;
+  }
+  return payload.value(QStringLiteral("ok")).toBool() ? 0 : 1;
+}
+
+int runDoctor() {
+  const QString executable =
+      QDir::cleanPath(QCoreApplication::applicationFilePath());
+  const InstallLayout layout = InstallLayout::resolved(executable);
+  const McpServerPolicy policy = McpServerPolicy::fromEnvironment();
+  QJsonArray browsers;
+  bool any_prepared = false;
+  for (const BrowserChannel ch :
+       {BrowserChannel::Chrome, BrowserChannel::Edge, BrowserChannel::Brave,
+        BrowserChannel::Chromium}) {
+    const BrowserExtensionInstaller user_inst(
+        configForBrowserChannel(ch, false, executable));
+    const BrowserExtensionInstaller sys_inst(
+        configForBrowserChannel(ch, true, executable));
+    const QString user_state = user_inst.stateString();
+    const QString sys_state = sys_inst.stateString();
+    if (user_state == QLatin1String("prepared") ||
+        sys_state == QLatin1String("prepared")) {
+      any_prepared = true;
+    }
+    browsers.append(QJsonObject{
+        {QStringLiteral("browser"), browserChannelName(ch)},
+        {QStringLiteral("user_state"), user_state},
+        {QStringLiteral("user_registered_exe"),
+         user_inst.registeredHostExecutable()},
+        {QStringLiteral("system_state"), sys_state},
+        {QStringLiteral("system_registered_exe"),
+         sys_inst.registeredHostExecutable()},
+    });
+  }
+  const BrowserExtensionInstaller default_installer;
+  const QJsonObject payload{
+      {QStringLiteral("ok"), default_installer.extensionPresent() &&
+                                 !policy.origin_policy.fail_closed &&
+                                 !policy.tool_filter.fail_closed},
+      {QStringLiteral("version"), serverVersion()},
+      {QStringLiteral("executable"), QDir::toNativeSeparators(executable)},
+      {QStringLiteral("install_root"), QDir::toNativeSeparators(layout.root)},
+      {QStringLiteral("extension_path"),
+       QDir::toNativeSeparators(default_installer.config().extension_path)},
+      {QStringLiteral("extension_present"),
+       default_installer.extensionPresent()},
+      {QStringLiteral("any_browser_prepared"), any_prepared},
+      {QStringLiteral("browsers"), browsers},
+      {QStringLiteral("policies"),
+       QJsonObject{
+           {QStringLiteral("read_only"), policy.read_only_profile},
+           {QStringLiteral("core_toolset"), policy.core_toolset},
+           {QStringLiteral("redact_sensitive_output"),
+            policy.redact_sensitive_output},
+           {QStringLiteral("disable_updates"), policy.disable_updates},
+           {QStringLiteral("origin_policy_active"),
+            policy.origin_policy.active()},
+           {QStringLiteral("origin_policy_fail_closed"),
+            policy.origin_policy.fail_closed},
+           {QStringLiteral("allowed_origins_count"),
+            static_cast<int>(policy.origin_policy.allowed.size())},
+           {QStringLiteral("blocked_origins_count"),
+            static_cast<int>(policy.origin_policy.blocked.size())},
+           {QStringLiteral("allow_tools_count"),
+            static_cast<int>(policy.tool_filter.allow_patterns.size())},
+           {QStringLiteral("deny_tools_count"),
+            static_cast<int>(policy.tool_filter.deny_patterns.size())},
+           {QStringLiteral("tool_filter_fail_closed"),
+            policy.tool_filter.fail_closed},
+           {QStringLiteral("audit_log_configured"),
+            !policy.audit_log_path.isEmpty()},
+       }},
+  };
+  if (!writeLine(QJsonDocument(payload).toJson(QJsonDocument::Compact))) {
+    std::cerr << "chrome-control-mcp: could not write doctor output\n";
+    return 1;
+  }
+  return payload.value(QStringLiteral("ok")).toBool() ? 0 : 1;
+}
+
 // `--install`: put this copy into the managed layout and register the native
 // host, then print the two paths that everything else has to name. It exists
 // because the first install is the one step an MCP client cannot drive -- the
 // client has to be told a command path before it can call a tool -- and because
 // a person who downloaded an archive should not have to start a JSON-RPC
 // session to install it.
-int runInstall() {
+int runInstall(bool system_wide, const QString &browser_spec) {
+  bool browser_ok = false;
+  const QVector<BrowserChannel> channels =
+      parseBrowserChannels(browser_spec, &browser_ok);
+  if (!browser_ok || channels.isEmpty()) {
+    const QJsonObject bad{
+        {QStringLiteral("ok"), false},
+        {QStringLiteral("error"),
+         QStringLiteral("Invalid --browser value '%1'; use chrome, edge, "
+                        "brave, chromium, or all.")
+             .arg(browser_spec)}};
+    (void)writeLine(QJsonDocument(bad).toJson(QJsonDocument::Compact));
+    return 1;
+  }
   const QString executable =
       QDir::cleanPath(QCoreApplication::applicationFilePath());
   // A copy already inside the managed layout has nothing to move, but asking it
@@ -455,26 +640,50 @@ int runInstall() {
     payload.insert(QStringLiteral("ok"), false);
     payload.insert(QStringLiteral("error"), result.error);
   } else {
-    BrowserExtensionInstaller installer(
-        ExtensionInstallConfig{.extension_path = {},
-                               .data_dir = {},
-                               .host_exe_path = result.executable_path,
-                               .native_host_key_path = {},
-                               .native_host_manifest_dir = {}});
-    const ExtensionInstallResult registered = installer.install();
-    payload.insert(QStringLiteral("ok"), registered.ok);
+    bool all_ok = true;
+    QString first_summary;
+    QString first_error;
+    QJsonArray browser_results;
+    for (const BrowserChannel ch : channels) {
+      ExtensionInstallConfig cfg =
+          configForBrowserChannel(ch, system_wide, result.executable_path);
+      if (ch == BrowserChannel::Chrome && !system_wide &&
+          channels.size() == 1) {
+        // Preserve default test env overrides
+        // (CHROME_CONTROL_MCP_NATIVE_HOST_KEY/DIR) when running the standard
+        // single-browser user install.
+        cfg = ExtensionInstallConfig{.extension_path = {},
+                                     .data_dir = {},
+                                     .host_exe_path = result.executable_path,
+                                     .native_host_key_path = {},
+                                     .native_host_manifest_dir = {},
+                                     .system_wide = false};
+      }
+      BrowserExtensionInstaller installer(std::move(cfg));
+      const ExtensionInstallResult registered = installer.install();
+      if (first_summary.isEmpty()) {
+        first_summary = registered.summary;
+      }
+      if (!registered.ok && first_error.isEmpty()) {
+        first_error = registered.detail;
+      }
+      all_ok = all_ok && registered.ok;
+      browser_results.append(QJsonObject{
+          {QStringLiteral("browser"), browserChannelName(ch)},
+          {QStringLiteral("system"), system_wide},
+          {QStringLiteral("ok"), registered.ok},
+          {QStringLiteral("summary"), registered.summary},
+      });
+    }
+    payload.insert(QStringLiteral("ok"), all_ok);
     payload.insert(QStringLiteral("version"), result.installed_version);
     payload.insert(QStringLiteral("command"),
                    QDir::toNativeSeparators(result.executable_path));
     payload.insert(QStringLiteral("extension_path"),
                    QDir::toNativeSeparators(result.extension_path));
-    payload.insert(QStringLiteral("native_host"), registered.summary);
-    // Say whether anything was actually copied. This path is a no-op when
-    // the version is already installed and already current, which is the
-    // normal case on every editor start -- but it is also what a rebuilt
-    // tree of the SAME version hits, and reporting that as an install
-    // sends the reader looking for their change in a copy that never
-    // received it.
+    payload.insert(QStringLiteral("native_host"), first_summary);
+    payload.insert(QStringLiteral("system"), system_wide);
+    payload.insert(QStringLiteral("browsers"), browser_results);
     payload.insert(QStringLiteral("installed"), !result.unchanged);
     if (result.newer_installed) {
       payload.insert(
@@ -491,8 +700,8 @@ int runInstall() {
                          "running executable cannot be replaced in place.")
               .arg(result.installed_version));
     }
-    if (!registered.ok) {
-      payload.insert(QStringLiteral("error"), registered.detail);
+    if (!all_ok) {
+      payload.insert(QStringLiteral("error"), first_error);
     }
   }
   if (!writeLine(QJsonDocument(payload).toJson(QJsonDocument::Compact))) {
@@ -550,15 +759,26 @@ int runMcpProcess(int argc, char *const *argv) {
     return chrome_control_mcp::runBrowserRelay();
   }
 
-  // Install mode: no stdio protocol, one line of JSON, then exit.
-  if (wantsFlag(argc, argv, "--install")) {
-    return runInstall();
+  // CLI modes: no stdio protocol, print output, then exit.
+  if (wantsFlag(argc, argv, "--help") || wantsFlag(argc, argv, "-h")) {
+    return runHelp();
   }
-  if (wantsFlag(argc, argv, "--version")) {
+  if (wantsFlag(argc, argv, "--version") || wantsFlag(argc, argv, "-v")) {
     const QString identity = chrome_control_mcp::serverName() +
                              QStringLiteral(" ") +
                              chrome_control_mcp::serverVersion();
     return writeLine(identity.toUtf8()) ? 0 : 1;
+  }
+  if (wantsFlag(argc, argv, "--doctor")) {
+    return runDoctor();
+  }
+  if (wantsFlag(argc, argv, "--install")) {
+    return runInstall(wantsFlag(argc, argv, "--system"),
+                      flagValue(argc, argv, "--browser="));
+  }
+  if (wantsFlag(argc, argv, "--uninstall")) {
+    return runUninstall(wantsFlag(argc, argv, "--system"),
+                        flagValue(argc, argv, "--browser="));
   }
 
   // Enforce the security profile / output redaction the provider gateway set in
@@ -588,6 +808,9 @@ int runMcpProcess(int argc, char *const *argv) {
   }
 
   chrome_control_mcp::BrowserControl browser;
+  if (policy.origin_policy.active()) {
+    browser.setOriginPolicy(policy.origin_policy.toWireJson());
+  }
   QString browser_error;
   if (!browser.start(&browser_error)) {
     std::cerr << "browser control unavailable for now: "

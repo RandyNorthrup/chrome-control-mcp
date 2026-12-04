@@ -94,6 +94,7 @@ set(CCMCP_CORE_SOURCES
     src/browser_contract.cpp
     src/browser_control.cpp
     src/browser_extension_installer.cpp
+    src/browser_policy.cpp
     src/browser_uploads.cpp
     src/install_layout.cpp
     src/native_messaging.cpp

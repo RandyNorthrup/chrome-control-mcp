@@ -3,6 +3,7 @@
 #pragma once
 
 #include <QString>
+#include <QVector>
 
 #include <array>
 #include <cstdint>
@@ -31,6 +32,13 @@ enum class ExtensionInstallState : std::uint8_t {
   Error,
 };
 
+enum class BrowserChannel : std::uint8_t {
+  Chrome,
+  Edge,
+  Brave,
+  Chromium,
+};
+
 // Paths are injectable so tests use temporary files and isolated HKCU keys.
 // Empty fields are resolved to production defaults by the constructor.
 struct ExtensionInstallConfig {
@@ -39,11 +47,19 @@ struct ExtensionInstallConfig {
   QString data_dir;       // generated host manifest; default
                           // %LOCALAPPDATA%\ChromeControlMCP
   QString host_exe_path;  // native host executable; default current executable
-  QString native_host_key_path;     // HKCU subkey; default Chrome
+  QString native_host_key_path;     // HKCU/HKLM subkey; default Chrome
                                     // NativeMessagingHosts\<host>
-  QString native_host_manifest_dir; // Linux/macOS Chrome NativeMessagingHosts
+  QString native_host_manifest_dir; // Linux/macOS NativeMessagingHosts
                                     // directory; ignored on Windows.
+  bool system_wide = false; // Register machine-wide (HKLM / /etc / /Library)
 };
+
+[[nodiscard]] QString browserChannelName(BrowserChannel channel);
+[[nodiscard]] QVector<BrowserChannel> parseBrowserChannels(const QString &spec,
+                                                           bool *ok = nullptr);
+[[nodiscard]] ExtensionInstallConfig
+configForBrowserChannel(BrowserChannel channel, bool system_wide = false,
+                        const QString &host_exe_path = {});
 
 struct ExtensionInstallResult {
   bool ok = false;

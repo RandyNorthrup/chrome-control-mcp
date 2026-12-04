@@ -99,6 +99,9 @@ const EXPORTED = [
   "extractSnapshotMediaAndFileInputs",
   "flattenFrameTree",
   "filterSnapshotToFrame",
+  "parseOriginPolicy",
+  "mergeOriginPolicies",
+  "checkOriginPolicy",
   "SNAPSHOT_CACHE_TTL_MS",
   "handleDrag",
   "scrollContextFn",
@@ -5451,4 +5454,113 @@ test("Batch 5 v1.18: OOPIF Target.attachedToTarget, listFrames, snapshot, read, 
     targetId: "OOPIF-PAY",
   });
   assert.equal(tab.childSessions.has("OOPIF-PAY"), false);
+});
+
+test("Batch 6 v1.18: origin policy matching, intersective managed+server merge, and popup message handlers", async () => {
+  const managed = w.parseOriginPolicy({
+    allowedOrigins: ["https://*.corp.test", "http://localhost:*"],
+    blockedOrigins: ["https://vault.corp.test"],
+  });
+  const merged = w.mergeOriginPolicies(managed, {
+    allowed: ["https://app.corp.test", "https://other.example.com"],
+  });
+  // Intersection of allowlists permits only https://app.corp.test.
+  assert.equal(w.checkOriginPolicy("https://app.corp.test/dash", merged), null);
+  assert.match(
+    w.checkOriginPolicy("https://api.corp.test/v1", merged),
+    /allowlist/i,
+  );
+  assert.match(
+    w.checkOriginPolicy("https://vault.corp.test/keys", merged),
+    /blocked/i,
+  );
+  // Malformed managed rule fails closed.
+  const bad = w.parseOriginPolicy({ allowedOrigins: ["https://*"] });
+  assert.equal(bad.failClosed, true);
+  assert.match(
+    w.checkOriginPolicy("https://app.corp.test", w.mergeOriginPolicies(bad)),
+    /failing closed/i,
+  );
+
+  // Runtime message listener serves popupStatus, popupTogglePause, popupReleaseAll,
+  // and dispatchCommand enforces managed + server origin_policy.
+  let messageListener = null;
+  const worker = loadWorkerFrom(
+    ["makeSession", "makeTabState", "globalThis", "dispatchCommand"],
+    {
+      "runtime.id": "test-ext-id",
+      "storage.managed.get": () =>
+        Promise.resolve({
+          allowedOrigins: ["https://allowed.test"],
+          blockedOrigins: ["https://blocked.test"],
+          disableUpdates: true,
+        }),
+      "storage.local.set": () => Promise.resolve(),
+      "runtime.onMessage.addListener": (fn) => {
+        messageListener = fn;
+      },
+      "tabs.get": async (id) => ({
+        id,
+        windowId: 1,
+        url:
+          id === 31 ? "https://blocked.test/secret" : "https://allowed.test/",
+        title: "Test",
+      }),
+    },
+  );
+  await new Promise((r) => {
+    setTimeout(r, 20);
+  });
+  assert.equal(typeof messageListener, "function");
+
+  const session = worker.makeSession();
+  session.serverId = "4242";
+  session.label = "Cursor";
+  const blockedTab = worker.makeTabState(31, "opened");
+  blockedTab.attached = true;
+  session.tabs.set(31, blockedTab);
+  session.currentTabId = 31;
+  worker.globalThis.sessions.add(session);
+
+  // Navigate to blocked origin and snapshot of already-open blocked tab are both refused.
+  await assert.rejects(
+    () =>
+      worker.dispatchCommand(session, "navigate", {
+        tab_id: 31,
+        url: "https://blocked.test/login",
+      }),
+    /blocked/i,
+  );
+  await assert.rejects(
+    () => worker.dispatchCommand(session, "snapshot", { tab_id: 31 }),
+    /blocked/i,
+  );
+
+  // Popup status reports connected session, tab count, and managed policy flags.
+  const status = await new Promise((resolve) => {
+    messageListener(
+      { type: "chrome_control_mcp.popupStatus" },
+      { id: "test-ext-id" },
+      resolve,
+    );
+  });
+  assert.equal(status.paused, false);
+  assert.equal(status.managedPolicy.active, true);
+  assert.equal(status.managedPolicy.allowedCount, 1);
+  assert.equal(status.managedPolicy.blockedCount, 1);
+  assert.equal(status.managedPolicy.disableUpdates, true);
+  assert.equal(status.sessions.length, 1);
+  assert.equal(status.sessions[0].label, "Cursor");
+  assert.equal(status.sessions[0].tabs, 1);
+
+  // Popup pause toggle pauses and resumes cleanly.
+  const toggled = await new Promise((resolve) => {
+    messageListener(
+      { type: "chrome_control_mcp.popupTogglePause" },
+      { id: "test-ext-id" },
+      resolve,
+    );
+  });
+  assert.equal(toggled.ok, true);
+  assert.equal(toggled.paused, true);
 });

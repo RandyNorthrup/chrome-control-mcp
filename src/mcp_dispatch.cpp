@@ -16,6 +16,7 @@
 #include <QSet>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <optional>
 #include <string_view>
@@ -91,6 +92,53 @@ bool resolveCoreToolset(const QString &raw) {
   }
   // Fail closed on typos to the narrower core toolset.
   return true;
+}
+
+bool resolveDisableUpdates(const QString &raw) {
+  const QString token = raw.trimmed().toLower();
+  if (token.isEmpty() || token == QLatin1String("false") ||
+      token == QLatin1String("0")) {
+    return false;
+  }
+  if (token == QLatin1String("true") || token == QLatin1String("1")) {
+    return true;
+  }
+  qWarning("CHROME_CONTROL_MCP_DISABLE_UPDATES='%s' is not recognized; failing "
+           "closed with updates disabled.",
+           qUtf8Printable(raw));
+  return true;
+}
+
+bool isUpdateNetworkTool(const QString &tool_name) {
+  return tool_name == QLatin1String("browser_update_apply") ||
+         tool_name == QLatin1String("browser_update_check");
+}
+
+void writeAuditIfConfigured(const McpServerPolicy &policy,
+                            const BrowserControl *browser, const QString &tool,
+                            const QJsonObject &arguments,
+                            const QString &target_url, bool ok,
+                            const QString &error,
+                            std::chrono::steady_clock::time_point started) {
+  if (policy.audit_log_path.isEmpty()) {
+    return;
+  }
+  const qint64 elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::steady_clock::now() - started)
+                             .count();
+  AuditRecord rec;
+  rec.client = browser != nullptr ? browser->clientName() : QString();
+  rec.tool = tool;
+  rec.tab_id = arguments.value(QStringLiteral("tab_id")).toInteger(0);
+  rec.origin = target_url;
+  rec.ok = ok;
+  rec.error = ok ? QString() : redactMcpSensitiveText(error);
+  rec.duration_ms = std::max<qint64>(0, elapsed);
+  QString audit_err;
+  if (!appendAuditRecord(policy.audit_log_path, rec, &audit_err)) {
+    qWarning("chrome-control-mcp: audit log write failed: %s",
+             qUtf8Printable(audit_err));
+  }
 }
 
 QJsonObject errorResponse(const QJsonValue &id, int code,
@@ -195,10 +243,7 @@ QJsonArray fullToolCatalog(const BrowserControl *browser,
   for (const QJsonValue tool : raw_tools) {
     QJsonObject entry = tool.toObject();
     const QString name = entry.value(QStringLiteral("name")).toString();
-    if (policy.read_only_profile && !mcpToolIsReadOnly(name)) {
-      continue;
-    }
-    if (policy.core_toolset && !mcpToolIsCore(name)) {
+    if (!policy.isToolPermitted(name)) {
       continue;
     }
     entry.insert(QStringLiteral("annotations"), mcpToolAnnotations(name));
@@ -349,39 +394,65 @@ std::optional<QJsonObject> handleToolsCall(const QJsonValue &id,
       call_ctx.cancelled->load(std::memory_order_acquire)) {
     return std::nullopt;
   }
+  const auto started = std::chrono::steady_clock::now();
   const QString name =
       params.value(QStringLiteral("name")).toString().trimmed();
   if (name.isEmpty()) {
     return errorResponse(id, kInvalidParams,
                          QStringLiteral("tools/call requires params.name"));
   }
-  // Fail closed under a read-only profile: refuse any tool that is not
-  // read-only, so a mutating/input/process tool cannot run even if the client's
-  // own policy gate is bypassed.
+  const QJsonValue arguments_value = params.value(QStringLiteral("arguments"));
+  const QJsonObject audit_args =
+      arguments_value.isObject() ? arguments_value.toObject() : QJsonObject{};
+  const QString target_url = extractToolTargetUrl(name, audit_args);
+  // Fail closed under configured policies: read-only, core toolset,
+  // disable_updates, and granular allow/deny tool filters.
   if (policy.read_only_profile && !mcpToolIsReadOnly(name)) {
-    return errorResponse(
-        id, kInvalidParams,
-        QStringLiteral(
-            "Tool '%1' is not permitted under the read-only security profile")
-            .arg(name));
+    const QString msg =
+        QStringLiteral("Tool '%1' is not permitted under the read-only "
+                       "security profile")
+            .arg(name);
+    writeAuditIfConfigured(policy, browser, name, audit_args, target_url, false,
+                           msg, started);
+    return errorResponse(id, kInvalidParams, msg);
   }
   if (policy.core_toolset && !mcpToolIsCore(name)) {
-    return errorResponse(
-        id, kInvalidParams,
+    const QString msg =
         QStringLiteral("Tool '%1' is not enabled in the core toolset "
                        "(unset CHROME_CONTROL_MCP_TOOLSET for all tools)")
-            .arg(name));
+            .arg(name);
+    writeAuditIfConfigured(policy, browser, name, audit_args, target_url, false,
+                           msg, started);
+    return errorResponse(id, kInvalidParams, msg);
+  }
+  if (policy.disable_updates && isUpdateNetworkTool(name)) {
+    const QString msg = QStringLiteral("Tool '%1' is disabled by "
+                                       "CHROME_CONTROL_MCP_DISABLE_UPDATES")
+                            .arg(name);
+    writeAuditIfConfigured(policy, browser, name, audit_args, target_url, false,
+                           msg, started);
+    return errorResponse(id, kInvalidParams, msg);
+  }
+  if (!policy.tool_filter.isAllowed(name)) {
+    const QString msg =
+        QStringLiteral("Tool '%1' is blocked by server tool policy "
+                       "(CHROME_CONTROL_MCP_DENY_TOOLS / ALLOW_TOOLS)")
+            .arg(name);
+    writeAuditIfConfigured(policy, browser, name, audit_args, target_url, false,
+                           msg, started);
+    return errorResponse(id, kInvalidParams, msg);
   }
   // A present-but-non-object `arguments` must be rejected, not coerced to {}:
   // coercion would let a command run with its destructive defaults (e.g.
   // browser_close_tab closing the active tab) off a malformed envelope. Absent
   // arguments legitimately means "no args".
-  const QJsonValue arguments_value = params.value(QStringLiteral("arguments"));
   if (params.contains(QStringLiteral("arguments")) &&
       !arguments_value.isObject()) {
-    return errorResponse(
-        id, kInvalidParams,
-        QStringLiteral("tools/call arguments must be an object"));
+    const QString msg =
+        QStringLiteral("tools/call arguments must be an object");
+    writeAuditIfConfigured(policy, browser, name, audit_args, target_url, false,
+                           msg, started);
+    return errorResponse(id, kInvalidParams, msg);
   }
   const QJsonObject arguments = arguments_value.toObject();
   // A presentation screenshot writes a file. The tool reads; that use of it
@@ -389,13 +460,30 @@ std::optional<QJsonObject> handleToolsCall(const QJsonValue &id,
   if (policy.read_only_profile && name == QLatin1String("browser_screenshot") &&
       arguments.value(QStringLiteral("purpose")).toString() ==
           QLatin1String("presentation")) {
-    return errorResponse(
-        id, kInvalidParams,
+    const QString msg =
         QStringLiteral("browser_screenshot with purpose \"presentation\" "
                        "saves a file, which the read-only security profile "
-                       "does not permit; take a view screenshot instead"));
+                       "does not permit; take a view screenshot instead");
+    writeAuditIfConfigured(policy, browser, name, arguments, target_url, false,
+                           msg, started);
+    return errorResponse(id, kInvalidParams, msg);
+  }
+  if (policy.origin_policy.active() && !target_url.isEmpty()) {
+    const QString denied = policy.origin_policy.checkUrl(target_url);
+    if (!denied.isEmpty()) {
+      writeAuditIfConfigured(policy, browser, name, arguments, target_url,
+                             false, denied, started);
+      ToolResult refused;
+      refused.is_error = true;
+      refused.text = denied;
+      return resultResponse(
+          id, redactToolCallResult(toolCallResult(refused), policy));
+    }
   }
   if (browser != nullptr && BrowserControl::handles(name)) {
+    if (policy.origin_policy.active()) {
+      browser->setOriginPolicy(policy.origin_policy.toWireJson());
+    }
     // Forward bridge progress beats and chunked-upload progress when the client
     // supplied a valid `_meta.progressToken` (string or number per MCP 2025).
     BrowserControl::CallOptions call_options;
@@ -421,8 +509,13 @@ std::optional<QJsonObject> handleToolsCall(const QJsonValue &id,
     const ToolResult result = browser->invoke(name, arguments, call_options);
     if (call_ctx.cancelled &&
         call_ctx.cancelled->load(std::memory_order_acquire)) {
+      writeAuditIfConfigured(policy, browser, name, arguments, target_url,
+                             false, QStringLiteral("cancelled"), started);
       return std::nullopt;
     }
+    writeAuditIfConfigured(policy, browser, name, arguments, target_url,
+                           !result.is_error,
+                           result.is_error ? result.text : QString(), started);
     return resultResponse(
         id, redactToolCallResult(
                 toolCallResult(result, browser->takeVersionNotice()), policy));
@@ -437,20 +530,28 @@ std::optional<QJsonObject> handleToolsCall(const QJsonValue &id,
   if (schema.has_value()) {
     const QString invalid = mcpValidateArgsAgainstSchema(*schema, arguments);
     if (!invalid.isEmpty()) {
+      writeAuditIfConfigured(policy, browser, name, arguments, target_url,
+                             false, invalid, started);
       return errorResponse(id, kInvalidParams, invalid);
     }
   }
   // The one native tool that has to ask the live connection: which extension
   // Chrome is running is known only to the bridge, never from the disk.
   if (browser != nullptr && name == QLatin1String("browser_extension_status")) {
-    return resultResponse(
-        id, redactToolCallResult(toolCallResult(browserExtensionStatus(
-                                     browser->connectionVersions())),
-                                 policy));
+    const ToolResult res =
+        browserExtensionStatus(browser->connectionVersions());
+    writeAuditIfConfigured(policy, browser, name, arguments, target_url,
+                           !res.is_error, res.is_error ? res.text : QString(),
+                           started);
+    return resultResponse(id,
+                          redactToolCallResult(toolCallResult(res), policy));
   }
+  const ToolResult native_res = invokeTool(name, arguments);
+  writeAuditIfConfigured(
+      policy, browser, name, arguments, target_url, !native_res.is_error,
+      native_res.is_error ? native_res.text : QString(), started);
   return resultResponse(
-      id, redactToolCallResult(toolCallResult(invokeTool(name, arguments)),
-                               policy));
+      id, redactToolCallResult(toolCallResult(native_res), policy));
 }
 
 } // namespace
@@ -468,6 +569,19 @@ QString mcpValidateArgsAgainstSchema(const QJsonObject &input_schema,
   return schemaTypeError(input_schema, args);
 }
 
+bool McpServerPolicy::isToolPermitted(const QString &tool_name) const {
+  if (read_only_profile && !mcpToolIsReadOnly(tool_name)) {
+    return false;
+  }
+  if (core_toolset && !mcpToolIsCore(tool_name)) {
+    return false;
+  }
+  if (disable_updates && isUpdateNetworkTool(tool_name)) {
+    return false;
+  }
+  return tool_filter.isAllowed(tool_name);
+}
+
 McpServerPolicy McpServerPolicy::fromEnvironment() {
   const QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
   McpServerPolicy policy;
@@ -477,6 +591,12 @@ McpServerPolicy McpServerPolicy::fromEnvironment() {
       env.value(QStringLiteral("CHROME_CONTROL_MCP_REDACT_SENSITIVE_OUTPUT")));
   policy.core_toolset = resolveCoreToolset(
       env.value(QStringLiteral("CHROME_CONTROL_MCP_TOOLSET")));
+  policy.disable_updates = resolveDisableUpdates(
+      env.value(QStringLiteral("CHROME_CONTROL_MCP_DISABLE_UPDATES")));
+  policy.origin_policy = OriginPolicy::fromEnvironment();
+  policy.tool_filter = ToolFilterPolicy::fromEnvironment();
+  policy.audit_log_path =
+      env.value(QStringLiteral("CHROME_CONTROL_MCP_AUDIT_LOG")).trimmed();
   return policy;
 }
 
