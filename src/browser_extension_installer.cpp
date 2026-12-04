@@ -881,6 +881,8 @@ ExtensionInstallConfig configForBrowserChannel(BrowserChannel channel,
   cfg.host_exe_path = host_exe_path;
   cfg.system_wide = system_wide;
 #ifdef Q_OS_WIN
+  // Windows registers each Chromium-family browser under its vendor-specific
+  // NativeMessagingHosts registry subkey (HKCU for user, HKLM for --system).
   const QString host = QString::fromLatin1(kNativeHostName);
   switch (channel) {
   case BrowserChannel::Chrome:
@@ -904,6 +906,8 @@ ExtensionInstallConfig configForBrowserChannel(BrowserChannel channel,
         QStringLiteral("Software\\Chromium\\NativeMessagingHosts\\") + host;
     break;
   }
+  // Machine-wide installs store the generated host manifest under %ProgramData%
+  // unless an operator explicitly pinned CHROME_CONTROL_MCP_DATA_DIR.
   if (system_wide &&
       qEnvironmentVariable("CHROME_CONTROL_MCP_DATA_DIR").isEmpty()) {
     const QString program_data = qEnvironmentVariable("ProgramData");
@@ -913,6 +917,8 @@ ExtensionInstallConfig configForBrowserChannel(BrowserChannel channel,
     }
   }
 #elif defined(Q_OS_MACOS)
+  // macOS reads native host manifests from /Library (--system) or the user's
+  // ~/Library/Application Support vendor subdirectory.
   if (qEnvironmentVariable("CHROME_CONTROL_MCP_NATIVE_HOST_DIR").isEmpty()) {
     QString base = system_wide ? QStringLiteral("/Library")
                                : QStandardPaths::writableLocation(
@@ -938,8 +944,11 @@ ExtensionInstallConfig configForBrowserChannel(BrowserChannel channel,
     cfg.native_host_manifest_dir = QDir::cleanPath(QDir(base).filePath(rel));
   }
 #elif defined(Q_OS_LINUX)
+  // Linux uses vendor-specific /etc directories for machine-wide registration
+  // and XDG_CONFIG_HOME (~/.config) subdirectories for per-user installs.
   if (qEnvironmentVariable("CHROME_CONTROL_MCP_NATIVE_HOST_DIR").isEmpty()) {
     if (system_wide) {
+      // System-wide native-messaging host manifests live under /etc.
       switch (channel) {
       case BrowserChannel::Chrome:
         cfg.native_host_manifest_dir =

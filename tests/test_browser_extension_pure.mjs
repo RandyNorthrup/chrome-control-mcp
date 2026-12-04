@@ -4852,11 +4852,33 @@ test("Batch 4: KEY_DEFS, keystrokeDefinition, horizontal scroll, sanitizeHeaders
   assert.equal(clean["X-CSRF-Token"], "[redacted]");
   assert.equal(clean["Content-Type"], "application/json");
 
-  // ReDoS-safe url_regex validation.
+  // ReDoS-safe linear-time Thompson NFA url_regex validation & matching.
   const re = w.compileSafeUrlRegex("/items/[0-9]+$");
   assert.equal(re.test("https://a.test/items/42"), true);
+  assert.equal(re.test("https://a.test/ITEMS/999"), true);
+  assert.equal(re.test("https://a.test/items/42/edit"), false);
+  const anchored = w.compileSafeUrlRegex(
+    "^https://(?:app|api)\\.example\\.com/v\\d+/orders/[^/]{2,6}\\?ok=1$",
+  );
+  assert.equal(
+    anchored.test("https://API.example.com/v2/orders/ab12?ok=1"),
+    true,
+  );
+  assert.equal(
+    anchored.test(
+      "https://evil.test/?next=https://app.example.com/v1/orders/ab?ok=1",
+    ),
+    false,
+  );
+  assert.equal(
+    anchored.test("https://app.example.com/v1/orders/abcdefg?ok=1"),
+    false,
+  );
   assert.throws(() => w.compileSafeUrlRegex("(a+)+$"), /nested quantifiers/i);
   assert.throws(() => w.compileSafeUrlRegex("(a)\\1"), /backreferences/i);
+  assert.throws(() => w.compileSafeUrlRegex("(?=foo)"), /Invalid url_regex/i);
+  assert.throws(() => w.compileSafeUrlRegex("[a-z"), /Invalid url_regex/i);
+  assert.throws(() => w.compileSafeUrlRegex("a{1,200}"), /Invalid url_regex/i);
 
   // Print options: margins, header/footer templates, prefer_css_page_size.
   const printOpts = crossRealm(

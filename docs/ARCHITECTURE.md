@@ -222,21 +222,31 @@ ID. There is no private key, package signing, browser-store dependency, or enter
    snapshot of the tab it came from, and the command is sent to that tab; a `tab_id` that names a
    different tab is refused.
 4. The platform bridge sends one correlated command to the authenticated relay.
-5. The relay forwards it through Chrome native messaging.
-6. The extension acts through CDP and returns exactly one result or error, beating `progress` every
-   5 s while it works.
-7. The bridge correlates the reply, updates that tab's snapshot and ref state, drops refs bound to
-   tabs the session let go of, and returns MCP text or image content.
+5. The relay forwards it through native messaging (Chrome, Edge, Brave, or Chromium).
+6. The extension acts through CDP -- routing main-frame commands on the root session and OOPIF
+   subframe commands on flattened child sessions attached via `Target.setAutoAttach` -- and returns
+   exactly one result or error, beating `progress` every 5 s while it works (forwarded as MCP
+   `notifications/progress` when the client supplied `_meta.progressToken`, and abortable via
+   `notifications/cancelled`).
+7. The bridge correlates the reply, updates that tab and frame's snapshot and ref state, drops refs
+   bound to tabs the session let go of, records an optional JSONL audit entry, and returns MCP text
+   or image content.
 
 ## Browser model
 
 - `browser_snapshot` joins the accessibility tree and DOM geometry into filtered roles, names,
-  values, and `[ref=eN]` handles. A ref is bound to its tab, and a ref name is never reused for the
-  life of the server. The server renders the capture once into lines, leaving out text that repeats
-  its parent and wrappers around one line, and shows them whole, scoped to a ref, filtered, capped by
-  collapsing regions, or -- for `browser_find` -- as the matching lines only; a find installs the
-  capture's refs exactly as a snapshot does. The extension marks main-document elements outside the
-  viewport so the viewport filter and the cap know what is on screen.
+  values, and `[ref=eN]` handles in a single concurrent CDP wave (extracting `<audio>`, `<video>`,
+  hidden `<input type="file">`, and `<iframe>` nodes directly from `DOMSnapshot`, stripping wire
+  `bounds`, and discarding `InlineTextBox`/hidden/zero-area nodes before `MAX_CAPTURE_NODES`).
+  Repeat queries on settled single-document pages reuse the cached capture for up to 20 s after a
+  live in-page mutation/style/scroll/viewport probe. A ref is bound to its tab and frame, and a ref
+  name is never reused for the life of the server; inspecting a subframe via `frame_id` preserves
+  refs from other frames on the same tab. The server renders the capture once into lines, leaving
+  out text that repeats its parent and wrappers around one line, and shows them whole, scoped to a
+  ref, filtered, capped by collapsing regions, or -- for `browser_find` -- as the matching lines
+  only; a find installs the capture's refs exactly as a snapshot does. The extension marks
+  main-document elements outside the viewport so the viewport filter and the cap know what is on
+  screen.
 - Ref actions use CDP `Input`; the user's operating-system mouse and keyboard remain free.
 - A call that names no tab acts on the session's current tab. Only the session's own actions move
   it: `browser_new_tab`, `browser_select_tab`, `browser_window new`/`focus`, and a foreground tab its
@@ -280,9 +290,11 @@ ID. There is no private key, package signing, browser-store dependency, or enter
 
 Every held tab is marked, not only the one being driven: it sits in its agent's tab group, the
 page carries a frame, a badge and an agent cursor, and the toolbar icon shows an `AI` badge for that
-tab. The group, frame, badge and toolbar badge share one colour -- a colour no other live group has
--- and the group and badge share one name: `AI · <agent>`, `AI · <client>`, or `AI CONTROL`. A
-session stood down for idleness loses the frame and badge, and its groups turn grey.
+tab. Clicking the toolbar icon opens the extension popup (`popup.html` / `popup.js`) displaying live
+connection status, active clients, held tabs, managed policy summary, a pause toggle, and one-click
+release controls. The group, frame, badge and toolbar badge share one colour -- a colour no other
+live group has -- and the group and badge share one name: `AI · <agent>`, `AI · <client>`, or
+`AI CONTROL`. A session stood down for idleness loses the frame and badge, and its groups turn grey.
 
 The frame, badge and cursor are registered with `Page.addScriptToEvaluateOnNewDocument`, so each new
 document draws them as it is created. They are built node by node, never through `innerHTML`, so a

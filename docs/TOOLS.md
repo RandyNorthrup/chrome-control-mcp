@@ -372,6 +372,7 @@ them exactly as they take a button's.
 
 ## Inspection and synchronization
 
+- `browser_frames`
 - `browser_wait_for`
 - `browser_get_value`
 - `browser_get_attribute`
@@ -380,6 +381,46 @@ them exactly as they take a button's.
 - `browser_reveal`
 - `browser_console`
 - `browser_network`
+
+### Cross-origin iframes (OOPIFs) and `frame_id`
+
+`browser_frames` lists the main frame, same-origin subframes, and cross-origin out-of-process
+iframes (OOPIFs) attached to the tab (`frame_id`, `parent_frame_id`, `url`, `origin`, `name`,
+`cross_origin`, `oopif`). Snapshots also mint `[ref=eN]` handles for `<iframe>` elements so agents
+can inspect or scroll a frame's bounding box before entering it.
+
+Pass `frame_id` to `browser_snapshot`, `browser_read`, `browser_wait_for`, `browser_scroll`,
+`browser_press_key`, or `browser_upload` to inspect or drive a specific subframe. Element refs
+minted from a subframe snapshot carry their owning `frame_id` automatically: subsequent ref-based
+actions route to that frame without repeating `frame_id`, per-frame refs stay valid when switching
+between frames on the same tab, and cross-frame drags, form fills, or mismatched `frame_id` values
+are refused.
+
+### Automation options and open Shadow DOM
+
+- `browser_wait_for` supports `any` (first-matching condition array), `visible` (wait until a ref
+  or selector is laid out and visible), `url_regex` (ReDoS-guarded), and `response_url` /
+  `response_status` network response waits.
+- `browser_scroll` supports horizontal `left` / `right` scrolling and `to: "top" | "bottom"`.
+- `browser_press_key` accepts `state: "press" | "down" | "up"` for held modifier/key flows, and
+  `browser_type` accepts `delay_ms` for keystroke pacing.
+- `browser_upload` supports folder uploads via `directory: true` alongside `files`.
+- `browser_download` supports `action: "download" | "list" | "wait" | "cancel"` for monitoring and
+  managing active downloads.
+- `browser_emulate` adds `media_features`, `offline`, `network_throttle` (`slow-3g`, `fast-3g`,
+  `4g`, `none`), and `cpu_throttle` (`1..20`).
+- `browser_print` exposes `landscape`, `scale`, `paper_width`/`paper_height`, margins,
+  `display_header_footer`, `header_template`/`footer_template`, `page_ranges`, and
+  `prefer_css_page_size`.
+- `browser_console` adds `source` (`console`, `exception`, `browser`) and multi-frame stack traces;
+  `browser_network` adds `detail` (including bounded response previews), `url_contains`,
+  `status_min`/`status_max`, `method`, and `resource_type`.
+- `browser_read`, `browser_wait_for`, hidden file input discovery, and DOM mutation tracking pierce
+  open Shadow DOM roots automatically.
+
+All 56 tools publish MCP `2025-06-18` `annotations` (`title`, `readOnlyHint`, `destructiveHint`,
+`idempotentHint`, `openWorldHint`), emit `notifications/progress` when the client provides
+`_meta.progressToken`, and honor `notifications/cancelled`.
 
 ### What the page said, and what it fetched
 
@@ -602,12 +643,13 @@ shipped elsewhere. Windows 10 1803 and later include one.
 
 ## Read-only profile
 
-`CHROME_CONTROL_MCP_SECURITY_PROFILE=read_only` advertises 15 tools, 12 browser and 3 native:
+`CHROME_CONTROL_MCP_SECURITY_PROFILE=read_only` advertises 16 tools, 13 browser and 3 native:
 
 - `browser_box`
 - `browser_console`
 - `browser_extension_status`
 - `browser_find`
+- `browser_frames`
 - `browser_get_attribute`
 - `browser_get_value`
 - `browser_network`

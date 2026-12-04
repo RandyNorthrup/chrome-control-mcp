@@ -637,8 +637,439 @@ export function sanitizeHeaders(headersObj) {
   return out;
 }
 
-// Compile a caller-supplied url_regex for browser_wait_for with ReDoS guards:
-// rejects overlong patterns, backreferences, and nested quantifiers before creating RegExp.
+function isAsciiDigit(ch) {
+  return ch >= "0" && ch <= "9";
+}
+
+function isAsciiWord(ch) {
+  return (ch >= "a" && ch <= "z") || (ch >= "0" && ch <= "9") || ch === "_";
+}
+
+function isWhitespaceChar(ch) {
+  return (
+    ch === " " ||
+    ch === "\t" ||
+    ch === "\n" ||
+    ch === "\r" ||
+    ch === "\f" ||
+    ch === "\v"
+  );
+}
+
+function escapePredicate(code) {
+  switch (code) {
+    case "d":
+      return isAsciiDigit;
+    case "D":
+      return (ch) => !isAsciiDigit(ch);
+    case "w":
+      return isAsciiWord;
+    case "W":
+      return (ch) => !isAsciiWord(ch);
+    case "s":
+      return isWhitespaceChar;
+    case "S":
+      return (ch) => !isWhitespaceChar(ch);
+    case "t":
+      return (ch) => ch === "\t";
+    case "n":
+      return (ch) => ch === "\n";
+    case "r":
+      return (ch) => ch === "\r";
+    case "f":
+      return (ch) => ch === "\f";
+    case "v":
+      return (ch) => ch === "\v";
+    default: {
+      const lit = code.toLowerCase();
+      return (ch) => ch === lit;
+    }
+  }
+}
+
+function escapeLiteralChar(code) {
+  switch (code) {
+    case "t":
+      return "\t";
+    case "n":
+      return "\n";
+    case "r":
+      return "\r";
+    case "f":
+      return "\f";
+    case "v":
+      return "\v";
+    default:
+      return code.toLowerCase();
+  }
+}
+
+// Parse a caller-supplied URL regex into a small AST for linear-time Thompson NFA execution
+// (no dynamic RegExp construction, immune to catastrophic backtracking).
+function parseSafeRegexAst(pattern) {
+  const MAX_GROUP_DEPTH = 16;
+  const MAX_REPEAT_BOUND = 64;
+  let pos = 0;
+
+  function parseCharClass() {
+    pos += 1; // consume '['
+    let negated = false;
+    if (pos < pattern.length && pattern[pos] === "^") {
+      negated = true;
+      pos += 1;
+    }
+    const preds = [];
+    let closed = false;
+    while (pos < pattern.length) {
+      if (pattern[pos] === "]" && preds.length > 0) {
+        pos += 1;
+        closed = true;
+        break;
+      }
+      let startChar = null;
+      let startPred = null;
+      if (pattern[pos] === "\\") {
+        if (pos + 1 >= pattern.length) {
+          throw new Error("trailing backslash in character class.");
+        }
+        const esc = pattern[pos + 1];
+        pos += 2;
+        if ("dDwWsS".includes(esc)) {
+          startPred = escapePredicate(esc);
+        } else {
+          startChar = escapeLiteralChar(esc);
+        }
+      } else {
+        startChar = pattern[pos].toLowerCase();
+        pos += 1;
+      }
+      if (
+        startChar !== null &&
+        pos + 1 < pattern.length &&
+        pattern[pos] === "-" &&
+        pattern[pos + 1] !== "]"
+      ) {
+        pos += 1; // consume '-'
+        let endChar;
+        if (pattern[pos] === "\\") {
+          if (pos + 1 >= pattern.length) {
+            throw new Error("trailing backslash in character range.");
+          }
+          const esc = pattern[pos + 1];
+          if ("dDwWsS".includes(esc)) {
+            throw new Error("shorthand class cannot be a range endpoint.");
+          }
+          endChar = escapeLiteralChar(esc);
+          pos += 2;
+        } else {
+          endChar = pattern[pos].toLowerCase();
+          pos += 1;
+        }
+        if (startChar.charCodeAt(0) > endChar.charCodeAt(0)) {
+          throw new Error("reversed character range.");
+        }
+        const lo = startChar.charCodeAt(0);
+        const hi = endChar.charCodeAt(0);
+        preds.push((ch) => {
+          const code = ch.charCodeAt(0);
+          return code >= lo && code <= hi;
+        });
+      } else if (startPred !== null) {
+        preds.push(startPred);
+      } else {
+        const lit = startChar;
+        preds.push((ch) => ch === lit);
+      }
+    }
+    if (!closed) {
+      throw new Error("unclosed character class.");
+    }
+    const pred = (ch) => {
+      for (let i = 0; i < preds.length; i += 1) {
+        if (preds[i](ch)) {
+          return !negated;
+        }
+      }
+      return negated;
+    };
+    return { type: "pred", pred };
+  }
+
+  function parseBraceQuantifier() {
+    pos += 1; // consume '{'
+    const startDigits = pos;
+    while (pos < pattern.length && isAsciiDigit(pattern[pos])) {
+      pos += 1;
+    }
+    if (pos === startDigits) {
+      throw new Error("malformed repeat quantifier.");
+    }
+    const min = Number(pattern.slice(startDigits, pos));
+    let max = min;
+    if (pos < pattern.length && pattern[pos] === ",") {
+      pos += 1;
+      const maxStart = pos;
+      while (pos < pattern.length && isAsciiDigit(pattern[pos])) {
+        pos += 1;
+      }
+      max = pos === maxStart ? Infinity : Number(pattern.slice(maxStart, pos));
+    }
+    if (pos >= pattern.length || pattern[pos] !== "}") {
+      throw new Error("unclosed repeat quantifier.");
+    }
+    pos += 1; // consume '}'
+    if (
+      min > MAX_REPEAT_BOUND ||
+      (max !== Infinity && (max > MAX_REPEAT_BOUND || max < min))
+    ) {
+      throw new Error("repeat quantifier out of range.");
+    }
+    return { min, max };
+  }
+
+  function parseAtom(depth) {
+    const ch = pattern[pos];
+    if (ch === "^" || ch === "$") {
+      pos += 1;
+      return { type: "anchor", where: ch };
+    }
+    if (ch === ".") {
+      pos += 1;
+      return { type: "pred", pred: (c) => c !== "\n" && c !== "\r" };
+    }
+    if (ch === "[") {
+      return parseCharClass();
+    }
+    if (ch === "\\") {
+      if (pos + 1 >= pattern.length) {
+        throw new Error("trailing backslash.");
+      }
+      const esc = pattern[pos + 1];
+      pos += 2;
+      return { type: "pred", pred: escapePredicate(esc) };
+    }
+    if (ch === "(") {
+      if (depth >= MAX_GROUP_DEPTH) {
+        throw new Error("group nesting is too deep.");
+      }
+      pos += 1;
+      if (pos < pattern.length && pattern[pos] === "?") {
+        if (pos + 1 < pattern.length && pattern[pos + 1] === ":") {
+          pos += 2;
+        } else {
+          throw new Error("unsupported group syntax.");
+        }
+      }
+      const inner = parseAlternation(depth + 1);
+      if (pos >= pattern.length || pattern[pos] !== ")") {
+        throw new Error("unclosed group.");
+      }
+      pos += 1;
+      return inner;
+    }
+    if (ch === "*" || ch === "+" || ch === "?" || ch === "{") {
+      throw new Error("nothing to repeat.");
+    }
+    pos += 1;
+    const lit = ch.toLowerCase();
+    return { type: "pred", pred: (c) => c === lit };
+  }
+
+  function parseBranch(depth) {
+    const items = [];
+    while (pos < pattern.length) {
+      const ch = pattern[pos];
+      if (ch === "|" || ch === ")") {
+        break;
+      }
+      let node = parseAtom(depth);
+      if (pos < pattern.length) {
+        const next = pattern[pos];
+        let quant = null;
+        if (next === "*") {
+          pos += 1;
+          quant = { min: 0, max: Infinity };
+        } else if (next === "+") {
+          pos += 1;
+          quant = { min: 1, max: Infinity };
+        } else if (next === "?") {
+          pos += 1;
+          quant = { min: 0, max: 1 };
+        } else if (next === "{") {
+          quant = parseBraceQuantifier();
+        }
+        if (quant !== null) {
+          if (node.type === "anchor") {
+            throw new Error("cannot quantify an anchor.");
+          }
+          // Non-greedy modifier does not change boolean match existence.
+          if (pos < pattern.length && pattern[pos] === "?") {
+            pos += 1;
+          }
+          if (
+            pos < pattern.length &&
+            (pattern[pos] === "*" ||
+              pattern[pos] === "+" ||
+              pattern[pos] === "?" ||
+              pattern[pos] === "{")
+          ) {
+            throw new Error("stacked quantifiers are not supported.");
+          }
+          node = { type: "repeat", node, min: quant.min, max: quant.max };
+        }
+      }
+      items.push(node);
+    }
+    if (items.length === 0) {
+      return { type: "empty" };
+    }
+    return items.length === 1 ? items[0] : { type: "seq", items };
+  }
+
+  function parseAlternation(depth) {
+    const branches = [parseBranch(depth)];
+    while (pos < pattern.length && pattern[pos] === "|") {
+      pos += 1;
+      branches.push(parseBranch(depth));
+    }
+    return branches.length === 1 ? branches[0] : { type: "alt", branches };
+  }
+
+  const ast = parseAlternation(0);
+  if (pos < pattern.length) {
+    throw new Error("unmatched ')'.");
+  }
+  return ast;
+}
+
+function buildThompsonNfa(ast) {
+  const MAX_NFA_STATES = 1024;
+  const states = [{ kind: "match" }];
+
+  function addState(state) {
+    if (states.length >= MAX_NFA_STATES) {
+      throw new Error("pattern expands beyond maximum NFA state budget.");
+    }
+    const id = states.length;
+    states.push(state);
+    return id;
+  }
+
+  function compile(node, nextId) {
+    switch (node.type) {
+      case "empty":
+        return nextId;
+      case "anchor":
+        return addState({ kind: "anchor", where: node.where, out1: nextId });
+      case "pred":
+        return addState({ kind: "atom", pred: node.pred, out1: nextId });
+      case "seq": {
+        let cur = nextId;
+        for (let i = node.items.length - 1; i >= 0; i -= 1) {
+          cur = compile(node.items[i], cur);
+        }
+        return cur;
+      }
+      case "alt": {
+        let cur = compile(node.branches[node.branches.length - 1], nextId);
+        for (let i = node.branches.length - 2; i >= 0; i -= 1) {
+          const left = compile(node.branches[i], nextId);
+          cur = addState({ kind: "split", out1: left, out2: cur });
+        }
+        return cur;
+      }
+      case "repeat": {
+        let tail = nextId;
+        if (node.max === Infinity) {
+          const splitId = addState({ kind: "split", out1: -1, out2: nextId });
+          states[splitId].out1 = compile(node.node, splitId);
+          tail = splitId;
+        } else {
+          for (let i = 0; i < node.max - node.min; i += 1) {
+            const body = compile(node.node, tail);
+            tail = addState({ kind: "split", out1: body, out2: nextId });
+          }
+        }
+        for (let i = 0; i < node.min; i += 1) {
+          tail = compile(node.node, tail);
+        }
+        return tail;
+      }
+      default:
+        throw new Error("unknown regex AST node.");
+    }
+  }
+
+  const start = compile(ast, 0);
+  return { states, start };
+}
+
+function testThompsonNfa(nfa, rawText) {
+  const input = String(rawText ?? "").toLowerCase();
+  const len = input.length;
+  const states = nfa.states;
+  const visited = new Int32Array(states.length);
+  let stepId = 0;
+  let current = [];
+  const stack = [];
+
+  function expand(seeds, pos, outAtoms) {
+    stepId += 1;
+    stack.length = 0;
+    stack.push(nfa.start);
+    for (let i = 0; i < seeds.length; i += 1) {
+      stack.push(seeds[i]);
+    }
+    while (stack.length > 0) {
+      const id = stack.pop();
+      if (visited[id] === stepId) {
+        continue;
+      }
+      visited[id] = stepId;
+      const st = states[id];
+      if (st.kind === "match") {
+        return true;
+      }
+      if (st.kind === "split") {
+        stack.push(st.out2, st.out1);
+      } else if (st.kind === "anchor") {
+        if (
+          (st.where === "^" && pos === 0) ||
+          (st.where === "$" && pos === len)
+        ) {
+          stack.push(st.out1);
+        }
+      } else if (st.kind === "atom") {
+        outAtoms.push(id);
+      }
+    }
+    return false;
+  }
+
+  for (let pos = 0; pos <= len; pos += 1) {
+    const atoms = [];
+    if (expand(current, pos, atoms)) {
+      return true;
+    }
+    if (pos === len) {
+      break;
+    }
+    const ch = input[pos];
+    const next = [];
+    for (let i = 0; i < atoms.length; i += 1) {
+      const st = states[atoms[i]];
+      if (st.pred(ch)) {
+        next.push(st.out1);
+      }
+    }
+    current = next;
+  }
+  return false;
+}
+
+// Compile a caller-supplied url_regex for browser_wait_for into a linear-time
+// Thompson NFA matcher (O(states * input.length)), eliminating dynamic RegExp
+// construction and catastrophic backtracking (ReDoS).
 export function compileSafeUrlRegex(pattern) {
   if (typeof pattern !== "string" || pattern.length === 0) {
     throw new Error("url_regex must be a non-empty string.");
@@ -689,9 +1120,14 @@ export function compileSafeUrlRegex(pattern) {
     }
   }
   try {
-    // Pattern length, backreferences, and nested quantifiers are rejected above.
-    // nosemgrep: javascript.lang.security.audit.detect-non-literal-regexp.detect-non-literal-regexp
-    return new RegExp(pattern, "i");
+    const nfa = buildThompsonNfa(parseSafeRegexAst(pattern));
+    return {
+      source: pattern,
+      flags: "i",
+      test(value) {
+        return testThompsonNfa(nfa, value);
+      },
+    };
   } catch (error) {
     throw new Error(
       "Invalid url_regex: " + (error && error.message ? error.message : error),
