@@ -8,6 +8,7 @@ entry's heading opens its GitHub release page and downloads. To hear about new r
 
 | Version                      | Released   | What it is                                                              |
 | ---------------------------- | ---------- | ----------------------------------------------------------------------- |
+| [1.18.0](#1180---2026-12-03) | 2026-12-03 | MCP 2025, cross-origin iframes, enterprise policy, and multi-browser    |
 | [1.17.0](#1170---2026-12-03) | 2026-12-03 | Leaner prompts, faster browser loops, and hardened builds               |
 | [1.16.0](#1160---2026-11-18) | 2026-11-18 | One extension for Chrome Control MCP and S.A.K. Utility                 |
 | [1.15.0](#1150---2026-11-08) | 2026-11-08 | Actions say what they changed, and forms fill in one call               |
@@ -41,6 +42,53 @@ entry's heading opens its GitHub release page and downloads. To hear about new r
 | [1.1.0](#110---2026-09-21)   | 2026-09-21 | The agent works in a tab of its own                                     |
 | [1.0.1](#101---2026-09-16)   | 2026-09-16 | The bridge recovers when another server takes or removes its record     |
 | [1.0.0](#100---2026-08-20)   | 2026-08-20 | First public release                                                    |
+
+## [1.18.0] - 2026-12-03
+
+MCP `2025-06-18` with full tool annotations, progress, and cancellation; cross-origin OOPIF iframe
+support and `browser_frames`; enterprise origin/tool policies and JSONL audit logging; Edge, Brave,
+and Chromium support; CLI `--doctor`/`--uninstall`/`--system`; VS Code settings UI; Chrome toolbar
+popup; and further browser loop speedups.
+
+### Added
+
+- MCP `2025-06-18` protocol negotiation (with `2024-11-05` fallback), per-tool MCP `annotations`
+  (`title`, `readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) on all 56 tools,
+  live `notifications/progress` forwarding, and `notifications/cancelled` handling.
+- Read-only `browser_frames` tool (56 total tools, 16 read-only), flattened CDP OOPIF auto-attach
+  (`Target.setAutoAttach`), `<iframe>` element refs, optional `frame_id` targeting on
+  `browser_snapshot`, `browser_read`, `browser_wait_for`, `browser_scroll`, `browser_press_key`, and
+  `browser_upload`, per-frame ref preservation, and automatic ref-bound frame routing.
+- Automation completeness: `browser_wait_for` (`any`, `visible`, `url_regex`, `response_url`,
+  `response_status`), `browser_scroll` (`left`/`right`, `to: "top" | "bottom"`), `browser_press_key`
+  (`state: "press" | "down" | "up"`), `browser_type` (`delay_ms`), `browser_upload` (folder uploads),
+  `browser_download` (`list`/`wait`/`cancel`), `browser_emulate` (`media_features`, `offline`,
+  `network_throttle`, `cpu_throttle`), `browser_print` (full page layout options), `browser_console`
+  (`source` filter and top-frame stack traces), `browser_network` (`detail` and request filters), and
+  open Shadow DOM piercing.
+- Enterprise policies in `browser_policy.{h,cpp}` and `managed_schema.json`:
+  `CHROME_CONTROL_MCP_ALLOWED_ORIGINS`, `CHROME_CONTROL_MCP_BLOCKED_ORIGINS` (intersected with Chrome
+  Managed Policy across navigations, redirects, live tab URLs, and OOPIFs),
+  `CHROME_CONTROL_MCP_ALLOW_TOOLS`, `CHROME_CONTROL_MCP_DENY_TOOLS`,
+  `CHROME_CONTROL_MCP_DISABLE_UPDATES`, and secret-redacted, symlink-safe JSONL audit logging via
+  `CHROME_CONTROL_MCP_AUDIT_LOG` (`0600` on POSIX).
+- Multi-browser support (Chrome, Edge, Brave, Chromium) across native-messaging registration and
+  relay ancestor checks, plus CLI `--help`, `--doctor`, `--uninstall`, and
+  `--install --system --browser=...`.
+- VS Code Settings UI (12 configuration settings with live refresh) and `Chrome Control MCP: Run Doctor`
+  command, plus Chrome extension toolbar popup (`popup.html` / `popup.js`) with live session/tab
+  visibility, pause switch, policy summary, and release controls.
+
+### Changed
+
+- Single-wave `DOMSnapshot` extraction of media, hidden file inputs, and iframes; early
+  `InlineTextBox`, hidden, and zero-area pruning before `MAX_CAPTURE_NODES`; stripped wire `bounds`
+  (~45% smaller snapshot IPC JSON); 20 s verified snapshot cache TTL with visibility-style mutation
+  tracking; pipelined mouse/action dispatch; fused `resolveActionTarget` and `scrollOffsetsAndContext`;
+  and HiDPI `fromSurface` screenshot downscaling with overlapped overlay restore.
+- Re-verified background-tab frame-forcing live via `action_latency_e2e.mjs` and defaulted
+  `WARM_FRAMES_LEASE_MS = 0` so every framed action triggers a fresh Chromium background compositor
+  frame (~7–30 ms click, zero 1 s background-tab throttle stalls).
 
 ## [1.17.0] - 2026-12-03
 
@@ -1488,6 +1536,7 @@ tried were broken.
 - Unused JSON-RPC client payload helpers and obsolete test-only native-host loop.
 - Redundant quality branch; development and delivery now happen directly on `main`.
 
+[1.18.0]: https://github.com/RandyNorthrup/chrome-control-mcp/releases/tag/v1.18.0
 [1.17.0]: https://github.com/RandyNorthrup/chrome-control-mcp/releases/tag/v1.17.0
 [1.16.0]: https://github.com/RandyNorthrup/chrome-control-mcp/releases/tag/v1.16.0
 [1.15.0]: https://github.com/RandyNorthrup/chrome-control-mcp/releases/tag/v1.15.0

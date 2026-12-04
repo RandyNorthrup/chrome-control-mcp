@@ -39,6 +39,7 @@
 
 | Version                                                                            | Released   | What changed                                                                                                                                                                                                                                                                                                                                                                          |
 | ---------------------------------------------------------------------------------- | ---------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [1.18.0](https://github.com/RandyNorthrup/chrome-control-mcp/releases/tag/v1.18.0) | 2026-12-03 | **MCP 2025, cross-origin iframes, enterprise policy, and multi-browser.** Upgrades to MCP `2025-06-18` (56 tool annotations, progress, cancellation), adds cross-origin OOPIF frames via `browser_frames` and `frame_id`, ships origin/tool policies, JSONL audit logs, Edge/Brave/Chromium & `--doctor` CLI, VS Code settings UI, toolbar popup, and faster snapshots and clicks.    |
 | [1.17.0](https://github.com/RandyNorthrup/chrome-control-mcp/releases/tag/v1.17.0) | 2026-12-03 | **Leaner prompts, faster browser loops, and hardened builds.** Cuts upfront tool-schema tokens by 31.8% (or 66.4% with `CHROME_CONTROL_MCP_TOOLSET=core`), eliminates multi-second edge-scroll and occluded-screenshot stalls, caches settled snapshots for 11×–21× faster repeat finds, adds compound `clear`/`submit`/`wait_until`/`webp` options, and ships SLSA build provenance. |
 | [1.16.0](https://github.com/RandyNorthrup/chrome-control-mcp/releases/tag/v1.16.0) | 2026-11-18 | **One extension for Chrome Control MCP and S.A.K. Utility.** The Chrome Web Store extension also serves S.A.K. Utility, through a native host of its own, once an administrator turns that on: neither application sees the other's tabs or sessions, and without S.A.K. Utility nothing changes. Three calls no longer do what they did not ask for.                                 |
 | [1.15.0](https://github.com/RandyNorthrup/chrome-control-mcp/releases/tag/v1.15.0) | 2026-11-08 | **Actions say what they changed, and forms fill in one call.** Every click, keystroke or navigation reports whether the page changed, so an agent knows when there is nothing new to read; `snapshot: true` returns the page in the same call; `browser_fill_form` fills a whole form; and an unchanged page answers in one line.                                                     |
@@ -106,13 +107,14 @@ its account email, or a name you give it on the extension's options page (chrome
 Chrome Control MCP → Details → Extension options). A profile without the extension stays out of
 reach.
 
-**Stopping every agent at once:** click the extension's toolbar button while it is connected. Tabs
-the agents opened are left open for you, tabs they borrowed are handed back, and the groups and
-highlights come off. The button then reads "off", and nothing reconnects -- even after a browser
-restart -- until you click it again.
+**Stopping or inspecting agents from the toolbar:** click the extension's toolbar button to open its
+live status popup showing connected clients, held tabs, active policies, a pause toggle, and
+one-click release controls. Pausing leaves opened tabs open for you, hands borrowed tabs back, and
+keeps the extension off -- even after a browser restart -- until you resume it.
 
 File pickers are caught only while an agent's own command runs (and for 2 s after), so your own
-clicks on an upload button still open the normal dialog. Folder pickers are not supported yet.
+clicks on an upload button still open the normal dialog. Folder uploads are supported via
+`browser_upload` with `directory: true`.
 
 ## Install
 
@@ -200,18 +202,31 @@ codex mcp add chrome-control -- "<command path>"
 ```
 
 **VS Code** (GitHub Copilot and other chat extensions): the Marketplace extension registers the
-server for you; or add the command path to `mcp.json` like any other client.
+server for you, exposes 12 enterprise settings under **Settings → Chrome Control MCP** (read-only
+profile, `core` toolset, origin/tool policies, audit log, upload roots, update lockout), and
+provides the **Chrome Control MCP: Run Doctor** command; or add the command path to `mcp.json` like
+any other client.
+
+**CLI administration and multi-browser setup:** Chrome, Microsoft Edge, Brave, and Chromium are all
+supported:
+
+```shell
+chrome_control_mcp --doctor
+chrome_control_mcp --install --browser=chrome,edge,brave,chromium
+chrome_control_mcp --install --system --browser=all
+chrome_control_mcp --uninstall --browser=edge
+```
 
 After an update, restart the server in your client (in Claude Code: `/mcp`, then reconnect) so it
 runs the new build.
 
 ## Tools at a glance
 
-All **55 tools** have strict JSON Schemas; the [tool reference](docs/TOOLS.md) documents each one.
+All **56 tools** have strict JSON Schemas and MCP `2025-06-18` annotations; the [tool reference](docs/TOOLS.md) documents each one.
 
 | Group                  | Tools                                                                                                                                                                                                                                                                                                    |
 | ---------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Look and read          | `browser_snapshot` `browser_find` `browser_read` `browser_screenshot` `browser_get_value` `browser_get_attribute` `browser_box` `browser_console` `browser_network` `browser_wait_for`                                                                                                                   |
+| Look and read          | `browser_snapshot` `browser_find` `browser_read` `browser_frames` `browser_screenshot` `browser_get_value` `browser_get_attribute` `browser_box` `browser_console` `browser_network` `browser_wait_for`                                                                                                  |
 | Act on the page        | `browser_click` `browser_click_at` `browser_js_click` `browser_hover` `browser_drag` `browser_type` `browser_press_key` `browser_select` `browser_set_value` `browser_fill_form` `browser_scroll` `browser_focus` `browser_reveal` `browser_media` `browser_dialog` `browser_upload` `browser_clipboard` |
 | Navigate               | `browser_navigate` `browser_back` `browser_forward` `browser_reload`                                                                                                                                                                                                                                     |
 | Tabs and windows       | `browser_tabs` `browser_new_tab` `browser_select_tab` `browser_close_tab` `browser_group_tabs` `browser_ungroup_tabs` `browser_windows` `browser_window` `browser_release`                                                                                                                               |
@@ -294,16 +309,23 @@ Full browser control is powerful, so the boundaries are explicit:
   `CHROME_CONTROL_MCP_UPLOAD_MAX_MB` says otherwise, and can be confined with
   `CHROME_CONTROL_MCP_UPLOAD_ROOTS`.
 
-For inspection-only use:
+For inspection-only use, origin confinement, granular tool filtering, and audit logging:
 
 ```text
 CHROME_CONTROL_MCP_SECURITY_PROFILE=read_only
 CHROME_CONTROL_MCP_REDACT_SENSITIVE_OUTPUT=true
+CHROME_CONTROL_MCP_TOOLSET=core
+CHROME_CONTROL_MCP_ALLOWED_ORIGINS=https://*.example.com
+CHROME_CONTROL_MCP_BLOCKED_ORIGINS=https://admin.example.com
+CHROME_CONTROL_MCP_DENY_TOOLS=browser_cookies,browser_update_*
+CHROME_CONTROL_MCP_DISABLE_UPDATES=true
+CHROME_CONTROL_MCP_AUDIT_LOG=/path/to/chrome-control-audit.jsonl
 ```
 
-The read-only profile exposes 15 tools -- 12 that look at the browser plus extension status and the
-two update checks -- and independently refuses any hidden mutating call. The extension's
-permissions, and why each is needed, are in [docs/SECURITY.md](docs/SECURITY.md).
+The read-only profile exposes 16 tools -- 13 that look at the browser (including `browser_frames`)
+plus extension status and the two update checks -- and independently refuses any hidden mutating
+call. The extension's permissions, managed policies, and why each is needed are in
+[docs/SECURITY.md](docs/SECURITY.md).
 
 ## Verification
 

@@ -15,11 +15,47 @@ CHROME_CONTROL_MCP_REDACT_SENSITIVE_OUTPUT=true
 ```
 
 Exact `read_only` enables the restricted profile ([TOOLS.md](TOOLS.md#read-only-profile) lists its
-15 tools). Any other non-empty profile token fails closed to read-only. Redaction accepts exact
+16 tools). Any other non-empty profile token fails closed to read-only. Redaction accepts exact
 `true` or `false`; other non-empty values fail closed to redaction.
 
 Redaction is best-effort text masking. Screenshots and unmodeled secret shapes remain outside its
 guarantee.
+
+### Enterprise origin, tool, update, and audit policies
+
+Operators can restrict what sites and tools an agent may reach through environment variables and
+browser Managed Policy (`browser/extension/managed_schema.json`):
+
+```text
+CHROME_CONTROL_MCP_TOOLSET=core
+CHROME_CONTROL_MCP_ALLOWED_ORIGINS=https://*.example.com,http://127.0.0.1:*
+CHROME_CONTROL_MCP_BLOCKED_ORIGINS=https://admin.example.com
+CHROME_CONTROL_MCP_ALLOW_TOOLS=browser_snapshot,browser_find,browser_read
+CHROME_CONTROL_MCP_DENY_TOOLS=browser_cookies,browser_update_*
+CHROME_CONTROL_MCP_DISABLE_UPDATES=true
+CHROME_CONTROL_MCP_AUDIT_LOG=/var/log/chrome-control-mcp/audit.jsonl
+```
+
+- **Origin policy (`ALLOWED_ORIGINS` / `BLOCKED_ORIGINS` + Managed Policy):** Accepts exact origins,
+  wildcard subdomains (`*.example.com`, refusing single-label wildcards such as `*.com`), wildcard
+  ports (`:*`), and scheme wildcards (`*://`). Denylists always override allowlists, malformed rules
+  fail closed, and active server rules are forwarded onto command frames where the extension
+  intersects them with Chrome Managed Policy (`allowedOrigins`, `blockedOrigins`) across
+  navigations, redirects, live tab URLs, and cross-origin OOPIFs.
+- **Granular tool filtering (`ALLOW_TOOLS` / `DENY_TOOLS`) and update lockout (`DISABLE_UPDATES`):**
+  Matches exact tool names or trailing `*` prefix globs, denylist winning over allowlist, failing
+  closed on malformed rules. `CHROME_CONTROL_MCP_DISABLE_UPDATES=true` (and Managed Policy
+  `disableUpdates: true`) hides and refuses `browser_update_check` and `browser_update_apply`.
+- **Structured JSONL audit log (`CHROME_CONTROL_MCP_AUDIT_LOG`):** Appends compact, secret-redacted
+  JSONL entries (`ts`, `pid`, `client`, `tool`, `tab_id`, `origin`, `ok`, `error`, `duration_ms`).
+  Targets are opened without following symlinks (`O_NOFOLLOW` + `fstat(S_ISREG)` + `fchmod(0600)`
+  on POSIX; symlink/junction refusal on Windows).
+- **Multi-browser ancestor allowlisting:** Relay verification accepts Chrome, Microsoft Edge,
+  Brave, and Chromium parent browser processes alongside pinned extension ID, same-user identity,
+  executable path, and rendezvous nonce checks.
+- **OOPIF isolation:** Cross-origin iframes run in flattened CDP child sessions with independent
+  per-frame `domEpoch` counters; refs carry their owning `frame_id`, and cross-frame drags, form
+  fills, or mismatched `frame_id` calls are refused.
 
 ## Extension permissions
 
@@ -337,9 +373,13 @@ rather than two, and is not logged either.
 
 ## What setup writes
 
-Preparation writes only the current-user native-host registration and the generated host manifest.
-Uninstall removes only this project's registration and manifest. Adding the extension -- unpacked,
-or from the Chrome Web Store -- and removing it remain explicit user actions in Chrome.
+User preparation (`--install`) writes only the current-user native-host registration and the
+generated host manifest for the selected browser(s) (`--browser=chrome|edge|brave|chromium|all`).
+Administrator machine-wide preparation (`--install --system`) writes the corresponding system-level
+native-messaging host entry (`HKLM` + `%ProgramData%\ChromeControlMCP` on Windows, `/Library` on
+macOS, `/etc/.../native-messaging-hosts` on Linux). `--uninstall` removes only this project's
+registration and manifest. Adding or removing the extension remains an explicit user or IT policy
+action in the browser.
 
 ## Reporting vulnerabilities
 
