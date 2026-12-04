@@ -7,8 +7,11 @@ import {
   INTERACTABLE_ROLES,
   MAX_CAPTURE_NODES,
   MAX_FILE_INPUT_NODES,
+  MAX_IFRAME_NODES,
+  MAX_LIST_FRAMES,
   MAX_MEDIA_NODES,
   MAX_OMITTED_FRAMES,
+  MAX_TAB_URL_CHARS,
   POINTER_HANDLER_ATTRS,
   STRUCTURAL_ROLES,
 } from "./constants.js";
@@ -535,16 +538,21 @@ export function extractSnapshotMediaAndFileInputs(snapshot, existing) {
   const tagByIndex = new Map();
   for (let i = 0; i < strings.length; i += 1) {
     const raw = strings[i];
-    if (typeof raw !== "string" || raw.length !== 5) {
+    if (typeof raw !== "string" || (raw.length !== 5 && raw.length !== 6)) {
       continue;
     }
     const lower = raw.toLowerCase();
-    if (lower === "audio" || lower === "video" || lower === "input") {
+    if (
+      lower === "audio" ||
+      lower === "video" ||
+      lower === "input" ||
+      lower === "iframe"
+    ) {
       tagByIndex.set(i, lower);
     }
   }
   if (tagByIndex.size === 0) {
-    return { mediaNodes: [], fileNodes: [], truncated: false };
+    return { mediaNodes: [], fileNodes: [], iframeNodes: [], truncated: false };
   }
   const have = new Set();
   for (const n of existing) {
@@ -554,12 +562,14 @@ export function extractSnapshotMediaAndFileInputs(snapshot, existing) {
   }
   const mediaNodes = [];
   const fileNodes = [];
+  const iframeNodes = [];
   const mediaBudget = Math.max(
     0,
     Math.min(MAX_MEDIA_NODES, MAX_CAPTURE_NODES - existing.length),
   );
   let mediaTruncated = false;
   let fileTruncated = false;
+  let iframeTruncated = false;
   for (const doc of docs) {
     const nodes = doc.nodes;
     const nodeNames = nodes.nodeName || [];
@@ -585,6 +595,26 @@ export function extractSnapshotMediaAndFileInputs(snapshot, existing) {
           name: attrs["aria-label"] || attrs.title || tag,
           depth: 0,
           interactable: true,
+          visible: true,
+          backendNodeId: backend,
+        });
+        have.add(backend);
+      } else if (tag === "iframe") {
+        if (iframeNodes.length >= MAX_IFRAME_NODES) {
+          iframeTruncated = true;
+          continue;
+        }
+        const attrs = snapshotAttrMap(attrLists[i], strings);
+        iframeNodes.push({
+          role: "iframe",
+          name:
+            attrs.title ||
+            attrs["aria-label"] ||
+            attrs.name ||
+            attrs.src ||
+            "iframe",
+          depth: 0,
+          interactable: false,
           visible: true,
           backendNodeId: backend,
         });
@@ -622,19 +652,32 @@ export function extractSnapshotMediaAndFileInputs(snapshot, existing) {
       }
     }
   }
-  const remainingBudget = Math.max(
+  const remainingAfterMedia = Math.max(
     0,
     MAX_CAPTURE_NODES - existing.length - mediaNodes.length,
   );
   const keptFiles =
-    fileNodes.length > remainingBudget
-      ? fileNodes.slice(0, remainingBudget)
+    fileNodes.length > remainingAfterMedia
+      ? fileNodes.slice(0, remainingAfterMedia)
       : fileNodes;
+  const remainingAfterFiles = Math.max(
+    0,
+    remainingAfterMedia - keptFiles.length,
+  );
+  const keptIframes =
+    iframeNodes.length > remainingAfterFiles
+      ? iframeNodes.slice(0, remainingAfterFiles)
+      : iframeNodes;
   return {
     mediaNodes,
     fileNodes: keptFiles,
+    iframeNodes: keptIframes,
     truncated:
-      mediaTruncated || fileTruncated || keptFiles.length < fileNodes.length,
+      mediaTruncated ||
+      fileTruncated ||
+      iframeTruncated ||
+      keptFiles.length < fileNodes.length ||
+      keptIframes.length < iframeNodes.length,
   };
 }
 
@@ -721,4 +764,146 @@ export function collectOmittedFrames(snapshot, frameTree) {
   const all = [];
   collectFrameUrls(frameTree, all);
   return capFrameUrls(all, covered);
+}
+
+function originFromFrameUrl(url) {
+  if (typeof url !== "string" || !url) {
+    return "";
+  }
+  try {
+    const parsed = new URL(url);
+    return parsed.origin && parsed.origin !== "null" ? parsed.origin : "";
+  } catch (_e) {
+    return "";
+  }
+}
+
+function capFrameText(value, maxChars) {
+  const text = typeof value === "string" ? value : "";
+  return text.length > maxChars ? text.slice(0, maxChars) : text;
+}
+
+// Flatten a CDP Page.getFrameTree plus any attached OOPIF child sessions and optional nested
+// child frame trees into a bounded list for browser_frames.
+export function flattenFrameTree(
+  rootTree,
+  childSessions = null,
+  childTrees = null,
+  maxFrames = MAX_LIST_FRAMES,
+) {
+  const frames = [];
+  const seen = new Set();
+  let truncated = false;
+  const mainFrame = rootTree && rootTree.frame ? rootTree.frame : null;
+  const mainOrigin = mainFrame
+    ? mainFrame.securityOrigin && mainFrame.securityOrigin !== "://"
+      ? mainFrame.securityOrigin
+      : originFromFrameUrl(mainFrame.url || "")
+    : "";
+
+  const pushFrame = (rawFrame, parentOverride = "") => {
+    if (!rawFrame || !rawFrame.id) {
+      return;
+    }
+    const id = String(rawFrame.id);
+    if (seen.has(id)) {
+      return;
+    }
+    seen.add(id);
+    if (frames.length >= maxFrames) {
+      truncated = true;
+      return;
+    }
+    const child = childSessions ? childSessions.get(id) : null;
+    const url = capFrameText(
+      rawFrame.url || (child && child.url) || "",
+      MAX_TAB_URL_CHARS,
+    );
+    const origin =
+      rawFrame.securityOrigin && rawFrame.securityOrigin !== "://"
+        ? capFrameText(rawFrame.securityOrigin, 256)
+        : originFromFrameUrl(url) || (child && child.origin) || "";
+    const parentId = String(rawFrame.parentId || parentOverride || "");
+    const isMain = frames.length === 0 && !parentId;
+    const oopif = Boolean(child);
+    const crossOrigin = isMain
+      ? false
+      : oopif ||
+        (Boolean(origin) && Boolean(mainOrigin) && origin !== mainOrigin);
+    const entry = {
+      frame_id: id,
+      url,
+      origin,
+      cross_origin: crossOrigin,
+      oopif,
+    };
+    if (parentId) {
+      entry.parent_frame_id = parentId;
+    }
+    const name = capFrameText(rawFrame.name || "", 128).trim();
+    if (name) {
+      entry.name = name;
+    }
+    frames.push(entry);
+  };
+
+  const stack = [];
+  if (rootTree) {
+    stack.push({ node: rootTree, parentId: "" });
+  }
+  while (stack.length > 0) {
+    const { node, parentId } = stack.pop();
+    if (!node || !node.frame) {
+      continue;
+    }
+    pushFrame(node.frame, parentId);
+    const id = String(node.frame.id || "");
+    const nestedTree = childTrees && id ? childTrees.get(id) : null;
+    const children = [];
+    if (Array.isArray(node.childFrames)) {
+      for (const c of node.childFrames) {
+        children.push({ node: c, parentId: id });
+      }
+    }
+    if (nestedTree && Array.isArray(nestedTree.childFrames)) {
+      for (const c of nestedTree.childFrames) {
+        children.push({ node: c, parentId: id });
+      }
+    }
+    for (let i = children.length - 1; i >= 0; i -= 1) {
+      stack.push(children[i]);
+    }
+  }
+  if (childSessions) {
+    for (const [id, child] of childSessions) {
+      if (seen.has(id)) {
+        continue;
+      }
+      pushFrame(
+        {
+          id,
+          parentId: child.parentFrameId || "",
+          url: child.url || "",
+          securityOrigin: child.origin || "",
+        },
+        child.parentFrameId || "",
+      );
+    }
+  }
+  return { frames, count: frames.length, truncated };
+}
+
+// Restrict a multi-document DOMSnapshot to the single document matching @p frameId.
+export function filterSnapshotToFrame(snapshot, frameId) {
+  if (!snapshot || !Array.isArray(snapshot.documents) || !frameId) {
+    return snapshot;
+  }
+  const strings = snapshot.strings || [];
+  const matched = snapshot.documents.filter((doc) => {
+    if (!doc || typeof doc.frameId !== "number") {
+      return false;
+    }
+    return strings[doc.frameId] === frameId;
+  });
+  return { ...snapshot, documents: matched };
 }

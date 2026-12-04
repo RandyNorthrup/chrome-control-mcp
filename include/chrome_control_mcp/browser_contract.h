@@ -55,6 +55,7 @@ struct RefEntry {
   QString role;
   QString name;
   qint64 tab_id{0};
+  QString frame_id;
   bool has_tab_id{false};
   bool tab_id_valid{true};
 };
@@ -87,6 +88,7 @@ struct SnapshotRenderOptions {
 struct SnapshotView {
   QString url;
   QString title;
+  QString frame_id;
   QString outline;
   QJsonObject ref_index;
   QVector<QPair<QString, RefEntry>> ref_entries;

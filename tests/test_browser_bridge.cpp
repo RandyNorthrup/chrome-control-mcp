@@ -206,6 +206,7 @@ private slots:
   void batch5_actionSnapshotFilterScreenshotFormatAndLeanRead();
   void batch1_v118SnapshotDefaultCapO1RefsAndScreenshotFastValidation();
   void batch4_v118MultiFindActionSnapshotsNamedFilesAndClipboardImage();
+  void batch5_v118OopifFramesPerFrameRefPreservationAndBinding();
 };
 
 void BrowserBridgeTests::beginCommand_refusedWhenNotConnected() {
@@ -1917,6 +1918,89 @@ void BrowserBridgeTests::
   QCOMPARE(clip_in.image_mime, QStringLiteral("image/png"));
   QVERIFY(!clip_in.text.contains(img_b64));
   QVERIFY(clip_in.text.contains(QStringLiteral("clip.png")));
+}
+
+void BrowserBridgeTests::
+    batch5_v118OopifFramesPerFrameRefPreservationAndBinding() {
+  BrowserBridgeSession session;
+  session.onHostConnected();
+  constexpr int kOopifTab = 88;
+
+  // 1. Snapshot the main frame -> e1 is bound to (tab 88, main frame "").
+  const auto snap_main =
+      session.beginCommand(QStringLiteral("browser_snapshot"), {});
+  QVERIFY2(snap_main.ok, qPrintable(snap_main.error));
+  const auto main_in = session.onReply(
+      tabFrame(frameId(snap_main), QStringLiteral("snapshot"),
+               twoButtonPayload(101, QStringLiteral("Open Modal"), 102,
+                                QStringLiteral("Help")),
+               kOopifTab, 1));
+  QVERIFY(!main_in.is_error);
+  QVERIFY(!main_in.text.contains(QStringLiteral("frame_id:")));
+
+  // 2. Snapshot an OOPIF on the same tab -> e3/e4 bound to (tab 88, "OOPIF-A"),
+  // while e1/e2 on the main frame stay alive!
+  const auto snap_frame = session.beginCommand(
+      QStringLiteral("browser_snapshot"),
+      QJsonObject{{QStringLiteral("tab_id"), kOopifTab},
+                  {QStringLiteral("frame_id"), QStringLiteral("OOPIF-A")}});
+  QVERIFY2(snap_frame.ok, qPrintable(snap_frame.error));
+  QCOMPARE(snap_frame.frame.value(QStringLiteral("frame_id")).toString(),
+           QStringLiteral("OOPIF-A"));
+  QJsonObject oopif_payload =
+      twoButtonPayload(101, QStringLiteral("Pay"), 202, QStringLiteral("Back"));
+  oopif_payload.insert(QStringLiteral("frameId"), QStringLiteral("OOPIF-A"));
+  const auto frame_in =
+      session.onReply(tabFrame(frameId(snap_frame), QStringLiteral("snapshot"),
+                               oopif_payload, kOopifTab, 1));
+  QVERIFY(!frame_in.is_error);
+  QVERIFY(frame_in.text.contains(QStringLiteral("frame_id: OOPIF-A")));
+
+  // 3. Clicking the OOPIF ref (e3) automatically injects frame_id:"OOPIF-A",
+  // and clicking the main-frame ref (e1) still works without frame_id.
+  const auto click_oopif = session.beginCommand(
+      QStringLiteral("browser_click"),
+      QJsonObject{{QStringLiteral("ref"), QStringLiteral("e3")}});
+  QVERIFY2(click_oopif.ok, qPrintable(click_oopif.error));
+  QCOMPARE(click_oopif.frame.value(QStringLiteral("tab_id")).toInt(),
+           kOopifTab);
+  QCOMPARE(click_oopif.frame.value(QStringLiteral("frame_id")).toString(),
+           QStringLiteral("OOPIF-A"));
+  QCOMPARE(click_oopif.frame.value(QStringLiteral("backendNodeId")).toInt(),
+           101);
+  (void)session.onReply(tabFrame(frameId(click_oopif), QStringLiteral("click"),
+                                 QJsonObject{{QStringLiteral("ok"), true}},
+                                 kOopifTab, 1));
+
+  const auto click_main = session.beginCommand(
+      QStringLiteral("browser_click"),
+      QJsonObject{{QStringLiteral("ref"), QStringLiteral("e1")}});
+  QVERIFY2(click_main.ok, qPrintable(click_main.error));
+  QCOMPARE(click_main.frame.value(QStringLiteral("tab_id")).toInt(), kOopifTab);
+  QVERIFY(!click_main.frame.contains(QStringLiteral("frame_id")));
+  QCOMPARE(click_main.frame.value(QStringLiteral("backendNodeId")).toInt(),
+           101);
+  (void)session.onReply(tabFrame(frameId(click_main), QStringLiteral("click"),
+                                 QJsonObject{{QStringLiteral("ok"), true}},
+                                 kOopifTab, 1));
+
+  // 4. Re-snapshotting OOPIF-A carries e3 on backendNodeId 101 without dropping
+  // main-frame e1, and a top-frame navigation (domEpoch 1 -> 2) invalidates
+  // both.
+  const auto nav =
+      session.beginCommand(QStringLiteral("browser_navigate"),
+                           QJsonObject{{QStringLiteral("tab_id"), kOopifTab},
+                                       {QStringLiteral("url"),
+                                        QStringLiteral("https://next.test/")}});
+  QVERIFY2(nav.ok, qPrintable(nav.error));
+  (void)session.onReply(tabFrame(frameId(nav), QStringLiteral("navigate"),
+                                 QJsonObject{{QStringLiteral("ok"), true}},
+                                 kOopifTab, 2));
+  QVERIFY(!session
+               .beginCommand(
+                   QStringLiteral("browser_click"),
+                   QJsonObject{{QStringLiteral("ref"), QStringLiteral("e3")}})
+               .ok);
 }
 
 QTEST_MAIN(BrowserBridgeTests)

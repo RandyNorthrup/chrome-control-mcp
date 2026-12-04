@@ -15,6 +15,7 @@ import {
   MAX_ENTRY_TEXT_CHARS,
   MAX_ENTRY_URL_CHARS,
   MAX_FILE_INPUT_NODES,
+  MAX_LIST_FRAMES,
   MAX_LIST_TABS,
   MAX_MEDIA_NODES,
   MAX_NETWORK_BODY_CHARS,
@@ -144,6 +145,8 @@ import {
   collectOmittedFrames,
   countFrames,
   extractSnapshotMediaAndFileInputs,
+  filterSnapshotToFrame,
+  flattenFrameTree,
   mainDocumentBackends,
   markOffscreen,
   visibleRect,
@@ -501,6 +504,14 @@ function makeTabState(tabId, origin) {
 
     // True when a command resolved at least one CDP RemoteObject in CDP_OBJECT_GROUP on this tab.
     dirtyObjectGroup: false,
+
+    // Flattened CDP child sessions for cross-origin OOPIFs on this tab:
+    // frameId -> { sessionId, targetId, frameId, parentFrameId, url, origin, domEpoch, lastSnapshotEpoch }
+    childSessions: new Map(),
+    sessionToFrame: new Map(),
+    dirtyChildObjectGroups: new Set(),
+    activeCdpSessionId: null,
+    activeFrameId: "",
 
     // Last drawn control-presence fingerprint (domEpoch|rgb|label|x,y), avoiding redundant
     // Runtime.evaluate(controlPresenceScript) + chrome.action IPC on back-to-back commands.
@@ -1885,9 +1896,14 @@ async function onScreencastFrame(session, tabId, params) {
     // tear the session down.
   }
   if (params && typeof params.sessionId === "number") {
-    await sendCdp(tabId, "Page.screencastFrameAck", {
-      sessionId: params.sessionId,
-    }).catch(() => undefined);
+    await sendCdp(
+      tabId,
+      "Page.screencastFrameAck",
+      {
+        sessionId: params.sessionId,
+      },
+      null,
+    ).catch(() => undefined);
   }
 }
 
@@ -2566,7 +2582,12 @@ async function changesSince(session, tabId, before) {
 // clock does the waiting -- a page's timers in a tab behind the user's run once a second. The
 // document generation rides along, so the server can tell a snapshot of a page that has since
 // been replaced from one it can bind refs to.
-async function settledSnapshot(session, tabId, initialPage = null) {
+async function settledSnapshot(
+  session,
+  tabId,
+  initialPage = null,
+  frameId = "",
+) {
   const tab = tabStateOf(session, tabId);
   const giveUp = Date.now() + SNAPSHOT_SETTLE_CAP_MS;
   let page = initialPage;
@@ -2582,7 +2603,11 @@ async function settledSnapshot(session, tabId, initialPage = null) {
       setTimeout(resolve, SNAPSHOT_SETTLE_POLL_MS);
     });
   }
-  const captured = await captureSnapshot(session, tabId);
+  const captured = await captureSnapshot(
+    session,
+    tabId,
+    frameId ? { frame_id: frameId } : {},
+  );
   return { ...captured, domEpoch: tab.domEpoch };
 }
 
@@ -2599,8 +2624,15 @@ async function withChanges(session, tabId, args, run, baselinePromise = null) {
   const after = await changesSince(session, tabId, before);
   result.changes = after.changes;
   if (args && args.snapshot === true && session.tabs.has(tabId)) {
+    const frameId =
+      typeof args.frame_id === "string" ? args.frame_id.trim() : "";
     try {
-      result.snapshot = await settledSnapshot(session, tabId, after.page);
+      result.snapshot = await settledSnapshot(
+        session,
+        tabId,
+        after.page,
+        frameId,
+      );
     } catch (error) {
       result.snapshot_error = String(
         error && error.message ? error.message : error,
@@ -2688,8 +2720,9 @@ async function runCommand(session, cmd, args) {
 // any plain object, so a frame naming one would pass the "is this a known command?" test
 // and then be called. A Map has no prototype chain to walk, so only keys put here match.
 const COMMAND_TABLE = new Map([
-  ["snapshot", { fn: captureSnapshot, tab: true, args: false }],
+  ["snapshot", { fn: captureSnapshot, tab: true, args: true }],
   ["read", { fn: handleRead, tab: true, args: true }],
+  ["listFrames", { fn: handleListFrames, tab: true, args: false }],
   ["navigate", { fn: handleNavigate, tab: true, args: true }],
   [
     "back",
@@ -2840,6 +2873,7 @@ async function dispatchCommand(session, cmd, args) {
     tab &&
     cmd !== "snapshot" &&
     cmd !== "read" &&
+    cmd !== "listFrames" &&
     cmd !== "console" &&
     cmd !== "network" &&
     cmd !== "getValue" &&
@@ -2850,6 +2884,38 @@ async function dispatchCommand(session, cmd, args) {
   ) {
     tab.lastCapture = null;
   }
+  const runTarget = async () => {
+    const requestedFrame =
+      tab &&
+      args &&
+      typeof args.frame_id === "string" &&
+      args.frame_id.trim() !== "" &&
+      cmd !== "snapshot" &&
+      cmd !== "read" &&
+      cmd !== "waitFor" &&
+      cmd !== "listFrames"
+        ? args.frame_id.trim()
+        : "";
+    if (!requestedFrame) {
+      return await entry.fn(...params);
+    }
+    await ensureAttached(session, tabId);
+    const frameTarget = await resolveFrameTarget(
+      session,
+      tabId,
+      requestedFrame,
+    );
+    if (frameTarget.sessionId) {
+      await scrollFrameOwnerIntoView(tabId, frameTarget.frameId);
+      return await withFrameSession(
+        tab,
+        frameTarget.sessionId,
+        frameTarget.frameId,
+        () => entry.fn(...params),
+      );
+    }
+    return await entry.fn(...params);
+  };
   try {
     if (entry.frames && tabId !== null) {
       // Attached first: the cast is a debugger command, and the handler's own attach would
@@ -2862,23 +2928,16 @@ async function dispatchCommand(session, cmd, args) {
         baselinePromise.catch(() => {});
         return await withFrames(
           tabId,
-          () =>
-            withChanges(
-              session,
-              tabId,
-              args,
-              () => entry.fn(...params),
-              baselinePromise,
-            ),
+          () => withChanges(session, tabId, args, runTarget, baselinePromise),
           { warm: true },
         );
       }
-      return await withFrames(tabId, () => entry.fn(...params), { warm: true });
+      return await withFrames(tabId, runTarget, { warm: true });
     }
     if (tabId !== null && CHANGE_COMMANDS.has(cmd)) {
-      return await withChanges(session, tabId, args, () => entry.fn(...params));
+      return await withChanges(session, tabId, args, runTarget);
     }
-    return await entry.fn(...params);
+    return await runTarget();
   } catch (error) {
     throw await explainUnreachablePage(tab, error);
   } finally {
@@ -5040,24 +5099,38 @@ async function tabInfo(tabId) {
 
 // -- CDP attach lifecycle ----------------------------------------------------
 
-function markCdpObjectGroupDirty(tabId) {
+function markCdpObjectGroupDirty(tabId, sessionId = null) {
   for (const session of sessions) {
     const state = session.tabs.get(tabId);
     if (state) {
-      state.dirtyObjectGroup = true;
+      if (sessionId) {
+        state.dirtyChildObjectGroups.add(sessionId);
+      } else {
+        state.dirtyObjectGroup = true;
+      }
     }
   }
 }
 
-function sendCdp(tabId, method, params) {
+function sendCdp(tabId, method, params, sessionIdOverride = undefined) {
+  let sessionId = null;
+  if (sessionIdOverride !== undefined) {
+    sessionId = sessionIdOverride || null;
+  } else {
+    const held = holderOf(tabId);
+    if (held && held.tab && held.tab.activeCdpSessionId) {
+      sessionId = held.tab.activeCdpSessionId;
+    }
+  }
   if (
     method !== "Runtime.releaseObjectGroup" &&
     params &&
     params.objectGroup === CDP_OBJECT_GROUP
   ) {
-    markCdpObjectGroupDirty(tabId);
+    markCdpObjectGroupDirty(tabId, sessionId);
   }
-  return chrome.debugger.sendCommand({ tabId }, method, params || {});
+  const target = sessionId ? { tabId, sessionId } : { tabId };
+  return chrome.debugger.sendCommand(target, method, params || {});
 }
 
 // Every objectId CDP hands back is a RETAINED handle: it pins the JS wrapper -- and the DOM node
@@ -5075,15 +5148,173 @@ const CDP_OBJECT_GROUP = "chrome_control_mcp";
 async function releaseCdpObjects(session) {
   const state =
     session.actedTabId !== null ? session.tabs.get(session.actedTabId) : null;
-  if (!state || !state.attached || !state.dirtyObjectGroup) {
+  if (!state || !state.attached) {
     return;
   }
-  state.dirtyObjectGroup = false;
-  await sendCdp(state.id, "Runtime.releaseObjectGroup", {
-    objectGroup: CDP_OBJECT_GROUP,
-  }).catch((e) => {
-    console.warn("[ChromeControlMCP] releaseObjectGroup failed:", e);
-  });
+  const tasks = [];
+  if (state.dirtyObjectGroup) {
+    state.dirtyObjectGroup = false;
+    tasks.push(
+      sendCdp(
+        state.id,
+        "Runtime.releaseObjectGroup",
+        { objectGroup: CDP_OBJECT_GROUP },
+        null,
+      ).catch((e) => {
+        console.warn("[ChromeControlMCP] releaseObjectGroup failed:", e);
+      }),
+    );
+  }
+  if (state.dirtyChildObjectGroups && state.dirtyChildObjectGroups.size > 0) {
+    const childIds = [...state.dirtyChildObjectGroups];
+    state.dirtyChildObjectGroups.clear();
+    for (const childSessionId of childIds) {
+      tasks.push(
+        sendCdp(
+          state.id,
+          "Runtime.releaseObjectGroup",
+          { objectGroup: CDP_OBJECT_GROUP },
+          childSessionId,
+        ).catch(() => {}),
+      );
+    }
+  }
+  if (tasks.length > 0) {
+    await Promise.all(tasks);
+  }
+}
+
+async function enableChildFrameDomains(tabId, sessionId) {
+  if (!sessionId) {
+    return;
+  }
+  await Promise.all([
+    sendCdp(tabId, "DOM.enable", {}, sessionId).catch(() => {}),
+    sendCdp(tabId, "Accessibility.enable", {}, sessionId).catch(() => {}),
+    sendCdp(tabId, "Page.enable", {}, sessionId).catch(() => {}),
+    sendCdp(tabId, "Runtime.enable", {}, sessionId).catch(() => {}),
+    sendCdp(
+      tabId,
+      "Target.setAutoAttach",
+      {
+        autoAttach: true,
+        waitForDebuggerOnStart: false,
+        flatten: true,
+        filter: [{ type: "iframe", exclude: false }],
+      },
+      sessionId,
+    ).catch(() => {}),
+  ]);
+}
+
+async function withFrameSession(tab, sessionId, frameId, fn) {
+  const prevSession = tab.activeCdpSessionId;
+  const prevFrame = tab.activeFrameId;
+  tab.activeCdpSessionId = sessionId || null;
+  tab.activeFrameId = frameId || "";
+  try {
+    return await fn();
+  } finally {
+    tab.activeCdpSessionId = prevSession;
+    tab.activeFrameId = prevFrame;
+  }
+}
+
+function findFrameInTree(rootTree, frameId) {
+  if (!rootTree || !frameId) {
+    return null;
+  }
+  const stack = [rootTree];
+  while (stack.length > 0) {
+    const node = stack.pop();
+    if (!node || !node.frame) {
+      continue;
+    }
+    if (String(node.frame.id) === frameId) {
+      return node.frame;
+    }
+    const children = node.childFrames || [];
+    for (let i = children.length - 1; i >= 0; i -= 1) {
+      stack.push(children[i]);
+    }
+  }
+  return null;
+}
+
+async function resolveFrameTarget(session, tabId, rawFrameId) {
+  const frameId = typeof rawFrameId === "string" ? rawFrameId.trim() : "";
+  if (!frameId) {
+    return {
+      isRoot: true,
+      frameId: "",
+      sessionId: null,
+      child: null,
+      sameProcess: false,
+      frame: null,
+    };
+  }
+  const tab = tabStateOf(session, tabId);
+  const child = tab.childSessions.get(frameId);
+  if (child && child.sessionId) {
+    return {
+      isRoot: false,
+      frameId,
+      sessionId: child.sessionId,
+      child,
+      sameProcess: false,
+      frame: null,
+    };
+  }
+  const treeRes = await sendCdp(tabId, "Page.getFrameTree", {}, null).catch(
+    () => null,
+  );
+  const rootTree = treeRes && treeRes.frameTree ? treeRes.frameTree : null;
+  if (rootTree && rootTree.frame && String(rootTree.frame.id) === frameId) {
+    return {
+      isRoot: true,
+      frameId: "",
+      sessionId: null,
+      child: null,
+      sameProcess: false,
+      frame: rootTree.frame,
+    };
+  }
+  const matched = findFrameInTree(rootTree, frameId);
+  if (matched) {
+    return {
+      isRoot: false,
+      frameId,
+      sessionId: null,
+      child: null,
+      sameProcess: true,
+      frame: matched,
+    };
+  }
+  throw new Error(
+    "Unknown or detached frame_id " +
+      JSON.stringify(frameId) +
+      "; call browser_frames to list live frames.",
+  );
+}
+
+async function scrollFrameOwnerIntoView(tabId, frameId) {
+  if (!frameId) {
+    return;
+  }
+  try {
+    const owner = await sendCdp(tabId, "DOM.getFrameOwner", { frameId }, null);
+    const backendNodeId = owner && owner.backendNodeId;
+    if (typeof backendNodeId === "number") {
+      await sendCdp(
+        tabId,
+        "DOM.scrollIntoViewIfNeeded",
+        { backendNodeId },
+        null,
+      ).catch(() => {});
+    }
+  } catch (_e) {
+    // Nested OOPIFs may belong to a child session rather than the root document.
+  }
 }
 
 // The domains a controlled tab cannot run without. getFullAXTree needs DOM + Accessibility;
@@ -5154,6 +5385,17 @@ async function enableSessionDomains(session, state) {
     sendCdp(tabId, "Runtime.evaluate", {
       expression: changesShim,
     }).catch(() => {}),
+    sendCdp(
+      tabId,
+      "Target.setAutoAttach",
+      {
+        autoAttach: true,
+        waitForDebuggerOnStart: false,
+        flatten: true,
+        filter: [{ type: "iframe", exclude: false }],
+      },
+      null,
+    ).catch(() => {}),
   ]);
 }
 
@@ -5264,6 +5506,11 @@ function releaseTabState(session, state) {
   state.lastSnapshotEpoch = null; // and its DOM generation no longer names a live document
   state.lastCapture = null;
   state.dirtyObjectGroup = false;
+  state.childSessions.clear();
+  state.sessionToFrame.clear();
+  state.dirtyChildObjectGroups.clear();
+  state.activeCdpSessionId = null;
+  state.activeFrameId = "";
   state.presenceKey = null;
   state.storageContext = null;
   state.lastShot = null; // and any screenshot coordinates are against a dead render
@@ -5375,6 +5622,121 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
     return;
   }
   const { session, tab } = held;
+  if (method === "Target.attachedToTarget") {
+    const targetInfo = params && params.targetInfo;
+    const childSessionId =
+      params && typeof params.sessionId === "string" ? params.sessionId : "";
+    if (
+      childSessionId &&
+      targetInfo &&
+      targetInfo.type === "iframe" &&
+      typeof targetInfo.targetId === "string" &&
+      targetInfo.targetId
+    ) {
+      const frameId = targetInfo.targetId;
+      const parentFrameId =
+        source.sessionId && tab.sessionToFrame.has(source.sessionId)
+          ? tab.sessionToFrame.get(source.sessionId)
+          : "";
+      const url = typeof targetInfo.url === "string" ? targetInfo.url : "";
+      tab.childSessions.set(frameId, {
+        sessionId: childSessionId,
+        targetId: frameId,
+        frameId,
+        parentFrameId,
+        url,
+        origin: originOf(url),
+        domEpoch: 0,
+        lastSnapshotEpoch: null,
+      });
+      tab.sessionToFrame.set(childSessionId, frameId);
+      void enableChildFrameDomains(source.tabId, childSessionId);
+    }
+    return;
+  }
+  if (method === "Target.detachedFromTarget") {
+    const childSessionId =
+      params && typeof params.sessionId === "string" ? params.sessionId : "";
+    const targetId =
+      params && typeof params.targetId === "string" ? params.targetId : "";
+    const frameId =
+      (childSessionId && tab.sessionToFrame.get(childSessionId)) || targetId;
+    if (childSessionId) {
+      tab.sessionToFrame.delete(childSessionId);
+      tab.dirtyChildObjectGroups.delete(childSessionId);
+    }
+    if (frameId) {
+      const existing = tab.childSessions.get(frameId);
+      if (existing && existing.sessionId) {
+        tab.sessionToFrame.delete(existing.sessionId);
+        tab.dirtyChildObjectGroups.delete(existing.sessionId);
+      }
+      tab.childSessions.delete(frameId);
+    }
+    return;
+  }
+  if (method === "Target.targetInfoChanged") {
+    const targetInfo = params && params.targetInfo;
+    const frameId =
+      targetInfo && typeof targetInfo.targetId === "string"
+        ? targetInfo.targetId
+        : "";
+    const child = frameId ? tab.childSessions.get(frameId) : null;
+    if (child && typeof targetInfo.url === "string") {
+      child.url = targetInfo.url;
+      child.origin = originOf(targetInfo.url);
+    }
+    return;
+  }
+  if (source.sessionId) {
+    const childFrameId = tab.sessionToFrame.get(source.sessionId) || "";
+    const child = childFrameId ? tab.childSessions.get(childFrameId) : null;
+    if (child) {
+      const childTopNav =
+        method === "Page.frameNavigated" &&
+        (!params ||
+          !params.frame ||
+          !params.frame.parentId ||
+          params.frame.id === childFrameId);
+      if (childTopNav || method === "Page.navigatedWithinDocument") {
+        child.domEpoch += 1;
+        child.lastSnapshotEpoch = null;
+        const nextUrl =
+          (params && params.frame && params.frame.url) ||
+          (params && params.url) ||
+          "";
+        if (typeof nextUrl === "string" && nextUrl) {
+          child.url = nextUrl;
+          child.origin = originOf(nextUrl);
+        }
+      }
+    }
+    if (method === "Page.fileChooserOpened") {
+      if (params && Number.isInteger(params.backendNodeId)) {
+        noteFileChooser(session, tab, {
+          kind: "input",
+          backendNodeId: params.backendNodeId,
+          frameId: childFrameId,
+          multiple: params.mode === "selectMultiple",
+          directory: params.mode === "uploadFolder",
+        });
+      }
+    } else if (method === "Page.javascriptDialogOpening") {
+      const rawChildType =
+        params && typeof params.type === "string" ? params.type : "";
+      const childType = DIALOG_TYPES.has(rawChildType)
+        ? rawChildType
+        : "unknown";
+      const childAccept = defaultDialogAccept(childType);
+      void sendCdp(
+        source.tabId,
+        "Page.handleJavaScriptDialog",
+        { accept: childAccept },
+        source.sessionId,
+      ).catch(() => {});
+    }
+    return;
+  }
   // Screencast frames feed a recording, and nothing else: a frame arriving for
   // a session that is not recording is still acknowledged, because CDP holds
   // the next one until the last is acked.
@@ -5738,6 +6100,9 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
     tab.pendingDialogPolicy = null;
     if (topFrameNav) {
       tab.storageContext = null;
+      tab.childSessions.clear();
+      tab.sessionToFrame.clear();
+      tab.dirtyChildObjectGroups.clear();
       // A new document: any in-flight request from the old page is moot -- reset so a request
       // that never reported completion cannot keep network_idle from ever resolving.
       tab.inflightRequests.clear();
@@ -5821,7 +6186,7 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
   // dialog was already gone, the session detached mid-answer), and the page then stays PAUSED --
   // every later command on the tab blocks to the transport deadline. Reporting that dialog as
   // handled would hide the one fact that explains it, and the one-shot arm is already spent.
-  sendCdp(source.tabId, "Page.handleJavaScriptDialog", answer).then(
+  sendCdp(source.tabId, "Page.handleJavaScriptDialog", answer, null).then(
     () => {
       tab.lastDialog = {
         type,
@@ -5862,8 +6227,27 @@ function tabStateOf(session, tabId) {
 // generation it was captured at. The server binds every ref to its tab and sends the command to
 // that tab, so what is checked here is the generation: refuse a ref action when the page moved
 // under it (a navigation the page itself drove, a detach), or when this tab was never snapshotted.
-function requireSnapshotTab(session, tabId) {
+function requireSnapshotTab(session, tabId, frameId = "") {
   const tab = tabStateOf(session, tabId);
+  const effectiveFrame = frameId || tab.activeFrameId || "";
+  if (effectiveFrame && tab.childSessions.has(effectiveFrame)) {
+    const child = tab.childSessions.get(effectiveFrame);
+    if (child.lastSnapshotEpoch === null) {
+      throw new Error(
+        "There is no snapshot of frame " +
+          JSON.stringify(effectiveFrame) +
+          " to act on; call browser_snapshot with frame_id before acting on an element.",
+      );
+    }
+    if (child.domEpoch !== child.lastSnapshotEpoch) {
+      throw new Error(
+        "The iframe changed since its last snapshot; call browser_snapshot with frame_id " +
+          JSON.stringify(effectiveFrame) +
+          " again before acting on an element.",
+      );
+    }
+    return;
+  }
   if (tab.lastSnapshotEpoch === null) {
     throw new Error(
       "There is no snapshot of tab " +
@@ -6122,9 +6506,198 @@ async function viewportAndChangesState(tabId) {
   return { shown, pageChange };
 }
 
-async function captureSnapshot(session, tabId) {
+async function handleListFrames(session, tabId) {
+  await ensureAttached(session, tabId);
+  const tab = tabStateOf(session, tabId);
+  const rootRes = await sendCdp(tabId, "Page.getFrameTree", {}, null);
+  const rootTree = rootRes && rootRes.frameTree ? rootRes.frameTree : null;
+  const childTrees = new Map();
+  if (tab.childSessions.size > 0) {
+    const entries = [...tab.childSessions.entries()];
+    const nested = await Promise.all(
+      entries.map(([, child]) =>
+        sendCdp(tabId, "Page.getFrameTree", {}, child.sessionId).catch(
+          () => null,
+        ),
+      ),
+    );
+    for (let i = 0; i < entries.length; i += 1) {
+      const [frameId] = entries[i];
+      const tree = nested[i] && nested[i].frameTree;
+      if (tree) {
+        childTrees.set(frameId, tree);
+      }
+    }
+  }
+  const listed = flattenFrameTree(
+    rootTree,
+    tab.childSessions,
+    childTrees,
+    MAX_LIST_FRAMES,
+  );
+  return {
+    frames: listed.frames,
+    count: listed.count,
+    ...(listed.truncated ? { truncated: true } : {}),
+  };
+}
+
+async function captureOopifSnapshot(session, tab, frameTarget) {
+  const tabId = tab.id;
+  const { frameId, sessionId, child } = frameTarget;
+  const startTabEpoch = tab.domEpoch;
+  const startFrameEpoch = child.domEpoch;
+  const [snapshot, axTree, shown, frameTree] = await withFrameSession(
+    tab,
+    sessionId,
+    frameId,
+    () =>
+      Promise.all([
+        sendCdp(tabId, "DOMSnapshot.captureSnapshot", {
+          computedStyles: ["cursor"],
+        }),
+        sendCdp(tabId, "Accessibility.getFullAXTree", {}),
+        viewportState(tabId),
+        sendCdp(tabId, "Page.getFrameTree", {}).catch(() => null),
+      ]),
+  );
+  const boundsByBackend = buildBoundsMap(snapshot);
+  const wiredByBackend = buildActionableMap(snapshot);
+  const built = buildNodes(axTree, boundsByBackend, wiredByBackend);
+  const extracted = extractSnapshotMediaAndFileInputs(snapshot, built.nodes);
+  const nodes =
+    extracted !== null
+      ? built.nodes.concat(
+          extracted.mediaNodes,
+          extracted.fileNodes,
+          extracted.iframeNodes || [],
+        )
+      : built.nodes;
+  const truncated =
+    built.truncated || Boolean(extracted && extracted.truncated);
+  if (shown && shown.ok) {
+    markOffscreen(nodes, mainDocumentBackends(snapshot), visibleRect(shown));
+  }
+  for (let i = 0; i < nodes.length; i += 1) {
+    delete nodes[i].bounds;
+  }
+  let iframesOmitted = false;
+  let omittedFrames = [];
+  let omittedFramesTruncated = false;
+  const sameProcessDocs = ((snapshot && snapshot.documents) || []).length;
+  if (frameTree && frameTree.frameTree) {
+    const cut = collectOmittedFrames(snapshot, frameTree.frameTree);
+    omittedFrames = cut.frames;
+    omittedFramesTruncated = cut.truncated;
+    const totalFrames = countFrames(frameTree.frameTree);
+    iframesOmitted = omittedFrames.length > 0 || totalFrames > sameProcessDocs;
+  }
+  if (
+    tab.domEpoch !== startTabEpoch ||
+    child.domEpoch !== startFrameEpoch ||
+    !tab.childSessions.has(frameId)
+  ) {
+    throw new Error(
+      "The iframe navigated while the snapshot was being taken; take another snapshot.",
+    );
+  }
+  child.lastSnapshotEpoch = child.domEpoch;
+  const frameUrl =
+    (shown && shown.ok && shown.href) ||
+    (frameTree && frameTree.frameTree && frameTree.frameTree.frame.url) ||
+    child.url ||
+    "";
+  const frameTitle =
+    (frameTree && frameTree.frameTree && frameTree.frameTree.frame.name) ||
+    frameUrl;
+  return {
+    frameId,
+    url: frameUrl,
+    title: frameTitle,
+    nodes,
+    truncated,
+    iframesOmitted,
+    omittedFrames,
+    omittedFramesTruncated,
+    ...(shown && shown.ok
+      ? {
+          viewport: {
+            scrollX: shown.scrollX,
+            scrollY: shown.scrollY,
+            width: shown.width,
+            height: shown.height,
+            scale: shown.scale,
+          },
+        }
+      : {}),
+  };
+}
+
+async function captureSameProcessFrameSnapshot(session, tab, frameTarget) {
+  const tabId = tab.id;
+  const { frameId, frame } = frameTarget;
+  const startEpoch = tab.domEpoch;
+  const [rawSnapshot, axTree, info] = await Promise.all([
+    sendCdp(tabId, "DOMSnapshot.captureSnapshot", {
+      computedStyles: ["cursor"],
+    }),
+    sendCdp(tabId, "Accessibility.getFullAXTree", { frameId }),
+    tabInfo(tabId),
+  ]);
+  const snapshot = filterSnapshotToFrame(rawSnapshot, frameId);
+  const boundsByBackend = buildBoundsMap(snapshot);
+  const wiredByBackend = buildActionableMap(snapshot);
+  const built = buildNodes(axTree, boundsByBackend, wiredByBackend);
+  const extracted = extractSnapshotMediaAndFileInputs(snapshot, built.nodes);
+  const nodes =
+    extracted !== null
+      ? built.nodes.concat(
+          extracted.mediaNodes,
+          extracted.fileNodes,
+          extracted.iframeNodes || [],
+        )
+      : built.nodes;
+  const truncated =
+    built.truncated || Boolean(extracted && extracted.truncated);
+  for (let i = 0; i < nodes.length; i += 1) {
+    delete nodes[i].bounds;
+  }
+  if (tab.domEpoch !== startEpoch) {
+    throw new Error(
+      "The page navigated while the snapshot was being taken; take another snapshot.",
+    );
+  }
+  tab.lastSnapshotEpoch = tab.domEpoch;
+  return {
+    frameId,
+    url: (frame && frame.url) || info.url,
+    title: (frame && frame.name) || info.title,
+    nodes,
+    truncated,
+    iframesOmitted: false,
+    omittedFrames: [],
+    omittedFramesTruncated: false,
+  };
+}
+
+async function captureSnapshot(session, tabId, args) {
   const tab = tabStateOf(session, tabId);
   await ensureAttached(session, tabId);
+  const requestedFrame =
+    args && typeof args.frame_id === "string" ? args.frame_id.trim() : "";
+  if (requestedFrame) {
+    const frameTarget = await resolveFrameTarget(
+      session,
+      tabId,
+      requestedFrame,
+    );
+    if (frameTarget.sessionId) {
+      return await captureOopifSnapshot(session, tab, frameTarget);
+    }
+    if (frameTarget.sameProcess) {
+      return await captureSameProcessFrameSnapshot(session, tab, frameTarget);
+    }
+  }
   // The capture runs independent CDP reads concurrently in one wave. A top-frame navigation part
   // way through does not throw -- it silently leaves geometry and AX nodes from document A joined
   // to the url/title (and stamped with the epoch) of document B, and backendNodeIds restart across
@@ -6187,7 +6760,11 @@ async function captureSnapshot(session, tabId) {
   let nodes;
   let truncated;
   if (extracted !== null) {
-    nodes = built.nodes.concat(extracted.mediaNodes, extracted.fileNodes);
+    nodes = built.nodes.concat(
+      extracted.mediaNodes,
+      extracted.fileNodes,
+      extracted.iframeNodes || [],
+    );
     truncated = built.truncated || extracted.truncated;
   } else {
     // Fallback for minimal mock snapshots that omit DOMSnapshot documents[*].nodes.nodeName.
@@ -6337,88 +6914,142 @@ async function handleRead(session, tabId, args) {
   const { offset, maxChars } = readWindow(args);
   await ensureAttached(session, tabId);
   const tab = tabStateOf(session, tabId);
-  const startEpoch = tab.domEpoch;
-  if (scope === "ref") {
-    requireSnapshotTab(session, tabId);
-  }
-  const callArgs = [
-    format,
-    scope,
-    scope === "selector" ? args.selector : "",
-    offset,
-    maxChars,
-    PRESENCE_IDS,
-  ];
-  const readPromise =
-    scope === "ref"
-      ? resolveNodeObjectId(tabId, args.backendNodeId).then((objectId) =>
-          sendCdp(tabId, "Runtime.callFunctionOn", {
-            objectId,
-            functionDeclaration: pageReadFn.toString(),
-            arguments: callArgs.map((value) => ({ value })),
-            returnByValue: true,
-          }),
-        )
-      : sendCdp(tabId, "Runtime.evaluate", {
-          expression:
-            "(" +
-            pageReadFn.toString() +
-            ").apply(null, " +
-            JSON.stringify(callArgs) +
-            ")",
-          returnByValue: true,
-        });
-  // Overlap tabInfo and Page.getFrameTree with the page read so all three complete in 1 wave.
-  const [res, prefetchedInfo, frames] = await Promise.all([
-    readPromise,
-    tabInfo(tabId).catch(() => null),
-    readOmittedFrames(tabId),
-  ]);
-  const value = res && res.result ? res.result.value : null;
-  // An evaluation that threw (a page can redefine HTMLElement.prototype.innerText, or the read
-  // can land while document.body is null) has established nothing about the page. Reporting it as
-  // empty content with ok tells the model the page has no text, which is a claim about the page
-  // rather than about the failure.
-  if (value && value.missing === true) {
-    throw new Error(
-      "No element matches the selector " +
-        JSON.stringify(args.selector) +
-        "; check it, or read by ref from browser_find.",
-    );
-  }
-  if (
-    !res ||
-    res.exceptionDetails ||
-    !value ||
-    typeof value.content !== "string" ||
-    !Number.isInteger(value.total)
-  ) {
-    throw new Error(
-      "Could not read the page content; take a fresh snapshot and try again.",
-    );
-  }
-  if (scope === "ref" && tab.domEpoch !== startEpoch) {
-    throw new Error(
-      "The page navigated while reading the element; take a fresh snapshot and try again.",
-    );
-  }
-  const info =
-    prefetchedInfo && tab.domEpoch === startEpoch
-      ? prefetchedInfo
-      : await tabInfo(tabId);
-  return {
-    format,
-    content: value.content,
-    truncated: value.total > offset + value.content.length,
-    offset,
-    total: value.total,
-    scope,
-    url: info.url,
-    title: info.title,
-    iframesOmitted: frames.iframesOmitted,
-    omittedFrames: frames.omittedFrames,
-    omittedFramesTruncated: frames.omittedFramesTruncated,
+  const requestedFrame =
+    args && typeof args.frame_id === "string" ? args.frame_id.trim() : "";
+  const frameTarget = requestedFrame
+    ? await resolveFrameTarget(session, tabId, requestedFrame)
+    : null;
+  const runRead = async () => {
+    const startEpoch = tab.domEpoch;
+    const startFrameEpoch =
+      frameTarget && frameTarget.child ? frameTarget.child.domEpoch : 0;
+    if (scope === "ref") {
+      requireSnapshotTab(
+        session,
+        tabId,
+        frameTarget ? frameTarget.frameId : "",
+      );
+    }
+    const callArgs = [
+      format,
+      scope,
+      scope === "selector" ? args.selector : "",
+      offset,
+      maxChars,
+      PRESENCE_IDS,
+    ];
+    let contextId;
+    if (frameTarget && frameTarget.sameProcess && scope !== "ref") {
+      const world = await sendCdp(
+        tabId,
+        "Page.createIsolatedWorld",
+        {
+          frameId: frameTarget.frameId,
+          worldName: "chrome_control_mcp_read",
+        },
+        null,
+      );
+      contextId = world && world.executionContextId;
+    }
+    const evalParams = {
+      expression:
+        "(" +
+        pageReadFn.toString() +
+        ").apply(null, " +
+        JSON.stringify(callArgs) +
+        ")",
+      returnByValue: true,
+    };
+    if (typeof contextId === "number") {
+      evalParams.contextId = contextId;
+    }
+    const readPromise =
+      scope === "ref"
+        ? resolveNodeObjectId(tabId, args.backendNodeId).then((objectId) =>
+            sendCdp(tabId, "Runtime.callFunctionOn", {
+              objectId,
+              functionDeclaration: pageReadFn.toString(),
+              arguments: callArgs.map((value) => ({ value })),
+              returnByValue: true,
+            }),
+          )
+        : sendCdp(tabId, "Runtime.evaluate", evalParams);
+    // Overlap tabInfo and Page.getFrameTree with the page read so all three complete in 1 wave.
+    const [res, prefetchedInfo, frames] = await Promise.all([
+      readPromise,
+      tabInfo(tabId).catch(() => null),
+      frameTarget && frameTarget.sameProcess
+        ? Promise.resolve({
+            iframesOmitted: false,
+            omittedFrames: [],
+            omittedFramesTruncated: false,
+          })
+        : readOmittedFrames(tabId),
+    ]);
+    const value = res && res.result ? res.result.value : null;
+    if (value && value.missing === true) {
+      throw new Error(
+        "No element matches the selector " +
+          JSON.stringify(args.selector) +
+          "; check it, or read by ref from browser_find.",
+      );
+    }
+    if (
+      !res ||
+      res.exceptionDetails ||
+      !value ||
+      typeof value.content !== "string" ||
+      !Number.isInteger(value.total)
+    ) {
+      throw new Error(
+        "Could not read the page content; take a fresh snapshot and try again.",
+      );
+    }
+    if (
+      scope === "ref" &&
+      (tab.domEpoch !== startEpoch ||
+        (frameTarget &&
+          frameTarget.child &&
+          frameTarget.child.domEpoch !== startFrameEpoch))
+    ) {
+      throw new Error(
+        "The page navigated while reading the element; take a fresh snapshot and try again.",
+      );
+    }
+    const info =
+      prefetchedInfo && tab.domEpoch === startEpoch
+        ? prefetchedInfo
+        : await tabInfo(tabId);
+    const frameUrl =
+      (frameTarget && frameTarget.child && frameTarget.child.url) ||
+      (frameTarget && frameTarget.frame && frameTarget.frame.url) ||
+      info.url;
+    return {
+      format,
+      content: value.content,
+      truncated: value.total > offset + value.content.length,
+      offset,
+      total: value.total,
+      scope,
+      url: frameUrl,
+      title: info.title,
+      ...(frameTarget && frameTarget.frameId
+        ? { frame_id: frameTarget.frameId }
+        : {}),
+      iframesOmitted: frames.iframesOmitted,
+      omittedFrames: frames.omittedFrames,
+      omittedFramesTruncated: frames.omittedFramesTruncated,
+    };
   };
+  if (frameTarget && frameTarget.sessionId) {
+    return await withFrameSession(
+      tab,
+      frameTarget.sessionId,
+      frameTarget.frameId,
+      runRead,
+    );
+  }
+  return await runRead();
 }
 
 // -- screenshot (vision): a PNG of the active tab over CDP --------------------
@@ -6536,7 +7167,9 @@ function stopFramesEntry(tabId, entry) {
     entry.stopping = entry.started
       .then((on) =>
         on && !tabIsRecorded(tabId)
-          ? sendCdp(tabId, "Page.stopScreencast", {}).catch(() => undefined)
+          ? sendCdp(tabId, "Page.stopScreencast", {}, null).catch(
+              () => undefined,
+            )
           : undefined,
       )
       .finally(() => {
@@ -6590,7 +7223,7 @@ async function withFrames(tabId, fn, { warm = false } = {}) {
     framesForced.set(tabId, entry);
     entry.started = prior
       .then(() =>
-        sendCdp(tabId, "Page.startScreencast", FRAME_FORCING_SCREENCAST),
+        sendCdp(tabId, "Page.startScreencast", FRAME_FORCING_SCREENCAST, null),
       )
       .then(
         () => true,
@@ -7358,6 +7991,10 @@ function presenceStateKey(tab, x, y, look) {
 
 async function moveAgentCursor(tabId, x, y) {
   const held = holderOf(tabId);
+  if (held && held.tab && held.tab.activeCdpSessionId) {
+    // Local coordinates inside an OOPIF do not map 1:1 to the root document viewport.
+    return;
+  }
   const look = presenceLook(tabId);
   if (held) {
     held.tab.cursor = { x, y };
@@ -7366,19 +8003,29 @@ async function moveAgentCursor(tabId, x, y) {
   // only when the nudge reports there is nothing to move (a fresh document, or a page that wiped
   // it). Cosmetic either way: a cursor that cannot be drawn must never fail the action it is
   // decorating, which is why both paths swallow their errors.
-  const nudged = await sendCdp(tabId, "Runtime.evaluate", {
-    expression: cursorNudgeScript(x, y),
-    returnByValue: true,
-  }).catch(() => null);
+  const nudged = await sendCdp(
+    tabId,
+    "Runtime.evaluate",
+    {
+      expression: cursorNudgeScript(x, y),
+      returnByValue: true,
+    },
+    null,
+  ).catch(() => null);
   if (nudged && nudged.result && nudged.result.value === true) {
     if (held) {
       held.tab.presenceKey = presenceStateKey(held.tab, x, y, look);
     }
     return;
   }
-  await sendCdp(tabId, "Runtime.evaluate", {
-    expression: controlPresenceScript(x, y, look),
-  }).catch(() => {});
+  await sendCdp(
+    tabId,
+    "Runtime.evaluate",
+    {
+      expression: controlPresenceScript(x, y, look),
+    },
+    null,
+  ).catch(() => {});
   if (held) {
     held.tab.presenceKey = presenceStateKey(held.tab, x, y, look);
   }
@@ -7397,9 +8044,14 @@ async function refreshControlPresence(tabId, force = false) {
   if (!force && held && key !== null && held.tab.presenceKey === key) {
     return;
   }
-  await sendCdp(tabId, "Runtime.evaluate", {
-    expression: controlPresenceScript(cursor.x, cursor.y, look),
-  }).catch(() => {});
+  await sendCdp(
+    tabId,
+    "Runtime.evaluate",
+    {
+      expression: controlPresenceScript(cursor.x, cursor.y, look),
+    },
+    null,
+  ).catch(() => {});
   setTabControlBadge(tabId, true);
   if (held) {
     held.tab.presenceKey = key;
@@ -7412,9 +8064,14 @@ async function removeControlPresence(tabId) {
   if (held) {
     held.tab.presenceKey = null;
   }
-  await sendCdp(tabId, "Runtime.evaluate", {
-    expression: REMOVE_PRESENCE_SCRIPT,
-  }).catch(() => {});
+  await sendCdp(
+    tabId,
+    "Runtime.evaluate",
+    {
+      expression: REMOVE_PRESENCE_SCRIPT,
+    },
+    null,
+  ).catch(() => {});
   setTabControlBadge(tabId, false);
 }
 
@@ -7449,9 +8106,14 @@ async function removeControlPresenceWithoutDebugger(tabId) {
 }
 
 async function setPresenceVisible(tabId, visible) {
-  const res = await sendCdp(tabId, "Runtime.evaluate", {
-    expression: presenceVisibilityScript(visible),
-  }).catch(() => null);
+  const res = await sendCdp(
+    tabId,
+    "Runtime.evaluate",
+    {
+      expression: presenceVisibilityScript(visible),
+    },
+    null,
+  ).catch(() => null);
   const ok = Boolean(res && !res.exceptionDetails);
   if (visible && !ok) {
     // Only invalidate presenceKey if restoring visibility failed; a normal screenshot hide/show
@@ -8818,10 +9480,26 @@ async function evaluateWaitCondition(tab, tabId, cond, sinceMs) {
   try {
     if (cond.text) {
       hit = await bodyContainsText(tabId, cond.text);
-    } else if (cond.urlSub) {
-      hit = (await tabInfo(tabId)).url.includes(cond.urlSub);
-    } else if (cond.urlRegex) {
-      hit = cond.urlRegex.test((await tabInfo(tabId)).url);
+    } else if (cond.urlSub || cond.urlRegex) {
+      let currentUrl;
+      if (tab.activeCdpSessionId) {
+        const res = await sendCdp(tabId, "Runtime.evaluate", {
+          expression: "String(location.href || '')",
+          returnByValue: true,
+        }).catch(() => null);
+        const child = tab.activeFrameId
+          ? tab.childSessions.get(tab.activeFrameId)
+          : null;
+        currentUrl =
+          (res && res.result && typeof res.result.value === "string"
+            ? res.result.value
+            : "") || (child ? child.url : "");
+      } else {
+        currentUrl = (await tabInfo(tabId)).url;
+      }
+      hit = cond.urlSub
+        ? currentUrl.includes(cond.urlSub)
+        : cond.urlRegex.test(currentUrl);
     } else {
       hit = await selectorPresent(tabId, cond.selector, cond.visible);
     }
@@ -8843,6 +9521,11 @@ async function evaluateWaitCondition(tab, tabId, cond, sinceMs) {
 async function handleWaitFor(session, tabId, args) {
   const tab = tabStateOf(session, tabId);
   await ensureAttached(session, tabId);
+  const requestedFrame =
+    args && typeof args.frame_id === "string" ? args.frame_id.trim() : "";
+  const frameTarget = requestedFrame
+    ? await resolveFrameTarget(session, tabId, requestedFrame)
+    : null;
   const gen = session.commandGeneration;
   const timeout = waitDurationMs(args.timeout_ms, "timeout_ms", 8000, 120000);
   const isAny = Array.isArray(args.any);
@@ -8859,7 +9542,12 @@ async function handleWaitFor(session, tabId, args) {
   const attachSnap = async (result) => {
     if (args && args.snapshot === true && session.tabs.has(tabId)) {
       try {
-        result.snapshot = await settledSnapshot(session, tabId);
+        result.snapshot = await settledSnapshot(
+          session,
+          tabId,
+          null,
+          frameTarget ? frameTarget.frameId : "",
+        );
       } catch (error) {
         result.snapshot_error = String(
           error && error.message ? error.message : error,
@@ -8868,6 +9556,12 @@ async function handleWaitFor(session, tabId, args) {
     }
     return result;
   };
+  const evalCondition = (cond) =>
+    frameTarget && frameTarget.sessionId
+      ? withFrameSession(tab, frameTarget.sessionId, frameTarget.frameId, () =>
+          evaluateWaitCondition(tab, tabId, cond, sinceMs),
+        )
+      : evaluateWaitCondition(tab, tabId, cond, sinceMs);
   let untimed = 0;
   let pollAttempt = 0;
   for (;;) {
@@ -8877,7 +9571,7 @@ async function handleWaitFor(session, tabId, args) {
       );
     }
     for (let idx = 0; idx < conditions.length; idx += 1) {
-      if (await evaluateWaitCondition(tab, tabId, conditions[idx], sinceMs)) {
+      if (await evalCondition(conditions[idx])) {
         const res = {
           ok: true,
           satisfied: true,

@@ -193,9 +193,9 @@ bool roleIsContainer(const QString &role) {
   static const QSet<QString> kContainers{
       QStringLiteral("alertdialog"), QStringLiteral("article"),
       QStringLiteral("dialog"),      QStringLiteral("feed"),
-      QStringLiteral("grid"),        QStringLiteral("list"),
-      QStringLiteral("table"),       QStringLiteral("tree"),
-      QStringLiteral("treegrid")};
+      QStringLiteral("grid"),        QStringLiteral("iframe"),
+      QStringLiteral("list"),        QStringLiteral("table"),
+      QStringLiteral("tree"),        QStringLiteral("treegrid")};
   return roleIsLandmark(role) || kContainers.contains(role);
 }
 
@@ -598,6 +598,8 @@ QHash<QString, CmdSpec> inspectionCommandSpecs() {
          {QStringLiteral("idle_ms"), QStringLiteral("int"), false},
          {QStringLiteral("absent"), QStringLiteral("bool"), false},
          {QStringLiteral("timeout_ms"), QStringLiteral("int"), false}}}},
+      {QStringLiteral("browser_frames"),
+       {QStringLiteral("listFrames"), QStringLiteral("none"), {}}},
       {QStringLiteral("browser_get_value"),
        {QStringLiteral("getValue"), QStringLiteral("required"), {}}},
       {QStringLiteral("browser_get_attribute"),
@@ -802,8 +804,26 @@ const QSet<QString> &tabScopedCommands() {
       QStringLiteral("recordStart"), QStringLiteral("httpAuth"),
       QStringLiteral("upload"),      QStringLiteral("closeTab"),
       QStringLiteral("selectTab"),   QStringLiteral("clipboard"),
+      QStringLiteral("listFrames"),
   };
   return kCommands;
+}
+
+// Commands that accept an optional frame_id to inspect or drive a subframe
+// (including cross-origin OOPIFs) returned by browser_frames. Element-ref tools
+// also inherit frame_id automatically from their bound ref via bindRefTab.
+bool acceptsFrameId(const QString &cmd) {
+  static const QSet<QString> kCommands{
+      QStringLiteral("snapshot"), QStringLiteral("read"),
+      QStringLiteral("waitFor"),  QStringLiteral("scroll"),
+      QStringLiteral("pressKey"), QStringLiteral("upload")};
+  return kCommands.contains(cmd);
+}
+
+const ArgSpec &frameIdArgSpec() {
+  static const ArgSpec kSpec{QStringLiteral("frame_id"),
+                             QStringLiteral("string"), false};
+  return kSpec;
 }
 
 // Every tab-scoped command takes tab_id, and so does release, which uses it to
@@ -870,6 +890,7 @@ RefIndexMap refIndexMapFromJson(const QJsonObject &ref_index) {
         obj.value(QStringLiteral("backendNodeId")).toInteger();
     entry.role = obj.value(QStringLiteral("role")).toString();
     entry.name = obj.value(QStringLiteral("name")).toString();
+    entry.frame_id = obj.value(QStringLiteral("frameId")).toString();
     if (obj.contains(QStringLiteral("tabId"))) {
       entry.has_tab_id = true;
       qint64 tab = 0;
@@ -891,28 +912,42 @@ RefIndexMap refIndexMapFromJson(const QJsonObject &ref_index) {
 // without bindings) and adds nothing. Empty on success.
 QString bindRefTab(const QString &ref, const RefEntry &entry,
                    QJsonObject &command) {
-  if (!entry.has_tab_id) {
-    return QString();
+  if (entry.has_tab_id) {
+    if (!entry.tab_id_valid || entry.tab_id <= 0) {
+      return QStringLiteral("Element ref '%1' is not bound to a valid tab; "
+                            "call browser_snapshot to refresh")
+          .arg(ref);
+    }
+    const QJsonValue asked = command.value(QStringLiteral("tab_id"));
+    if (asked.isUndefined()) {
+      command.insert(QStringLiteral("tab_id"), entry.tab_id);
+    } else if (asked.toInteger() != entry.tab_id) {
+      return QStringLiteral(
+                 "Element ref '%1' belongs to tab %2, but tab_id %3 was "
+                 "passed. A ref acts only on the tab its snapshot came from: "
+                 "drop tab_id, or call browser_snapshot with tab_id %3 for "
+                 "that tab's refs.")
+          .arg(ref)
+          .arg(entry.tab_id)
+          .arg(asked.toInteger());
+    }
   }
-  if (!entry.tab_id_valid || entry.tab_id <= 0) {
-    return QStringLiteral("Element ref '%1' is not bound to a valid tab; call "
-                          "browser_snapshot to refresh")
-        .arg(ref);
-  }
-  const QJsonValue asked = command.value(QStringLiteral("tab_id"));
-  if (asked.isUndefined()) {
-    command.insert(QStringLiteral("tab_id"), entry.tab_id);
-    return QString();
-  }
-  if (asked.toInteger() != entry.tab_id) {
+  const QJsonValue asked_frame = command.value(QStringLiteral("frame_id"));
+  if (!entry.frame_id.isEmpty()) {
+    if (asked_frame.isUndefined()) {
+      command.insert(QStringLiteral("frame_id"), entry.frame_id);
+    } else if (asked_frame.toString() != entry.frame_id) {
+      return QStringLiteral(
+                 "Element ref '%1' belongs to frame '%2', but frame_id '%3' "
+                 "was passed. Drop frame_id or call browser_snapshot with "
+                 "frame_id '%3' for that frame's refs.")
+          .arg(ref, entry.frame_id, asked_frame.toString());
+    }
+  } else if (!asked_frame.isUndefined() && !asked_frame.toString().isEmpty()) {
     return QStringLiteral(
-               "Element ref '%1' belongs to tab %2, but tab_id %3 was passed. "
-               "A ref acts only on the tab its snapshot came from: drop "
-               "tab_id, or call browser_snapshot with tab_id %3 for that "
-               "tab's refs.")
-        .arg(ref)
-        .arg(entry.tab_id)
-        .arg(asked.toInteger());
+               "Element ref '%1' belongs to the main frame, but frame_id '%2' "
+               "was passed.")
+        .arg(ref, asked_frame.toString());
   }
   return QString();
 }
@@ -1059,6 +1094,17 @@ QString argSemanticError(const QString &key, const QJsonValue &value) {
     return value.toInt() > 0
                ? QString()
                : QStringLiteral("tab_id must be a positive integer");
+  }
+  if (key == QLatin1String("frame_id")) {
+    const QString frame = value.toString();
+    if (frame.isEmpty() || frame.size() > 256 ||
+        std::any_of(frame.cbegin(), frame.cend(), [](QChar ch) {
+          return ch.unicode() < 0x20U || ch.unicode() == 0x7FU;
+        })) {
+      return QStringLiteral(
+          "frame_id must be a non-empty frame id from browser_frames");
+    }
+    return QString();
   }
   if (key == QLatin1String("button")) {
     return buttonSemanticError(value);
@@ -1255,6 +1301,11 @@ QString applyDragExtra(const QJsonObject &arguments,
             .arg(to_entry.tab_id)
             .arg(from_ref)
             .arg(from_entry.tab_id);
+      }
+      if (from_entry.frame_id != to_entry.frame_id) {
+        return QStringLiteral("to_ref '%1' is in a different frame than ref "
+                              "'%2'; a drag cannot cross frames")
+            .arg(to_ref, from_ref);
       }
     }
   }
@@ -1811,6 +1862,7 @@ QString applyFillFormFields(const QJsonObject &arguments,
   qsizetype total_chars = 0;
   QString first_ref;
   qint64 first_tab = 0;
+  QString first_frame;
   // Validate each {ref, value} entry and reject duplicate or cross-tab refs
   // before mutating any control on the page.
   for (qsizetype index = 0; index < fields.size(); ++index) {
@@ -1866,6 +1918,7 @@ QString applyFillFormFields(const QJsonObject &arguments,
     if (index == 0) {
       first_ref = ref;
       first_tab = tab;
+      first_frame = entry.frame_id;
     } else if (tab != first_tab) {
       return QStringLiteral("ref '%1' is on tab %2 but ref '%3' is on tab %4; "
                             "a form is filled on one tab")
@@ -1873,10 +1926,14 @@ QString applyFillFormFields(const QJsonObject &arguments,
           .arg(tab)
           .arg(first_ref)
           .arg(first_tab);
+    } else if (entry.frame_id != first_frame) {
+      return QStringLiteral("ref '%1' is in a different frame than ref '%2'; a "
+                            "form is filled in one frame")
+          .arg(ref, first_ref);
     }
     // Bind every field ref to the same tab so a single fill_form call cannot
     // straddle two documents.
-    const QString unbound = bindRefTab(ref, entry, command);
+    QString unbound = bindRefTab(ref, entry, command);
     if (!unbound.isEmpty()) {
       return unbound;
     }
@@ -1918,7 +1975,12 @@ QString applyFillFormFields(const QJsonObject &arguments,
           .arg(first_ref)
           .arg(first_tab);
     }
-    const QString unbound = bindRefTab(submit_ref, submit_entry, command);
+    if (submit_entry.frame_id != first_frame) {
+      return QStringLiteral("submit_ref '%1' is in a different frame than ref "
+                            "'%2'; a form is filled in one frame")
+          .arg(submit_ref, first_ref);
+    }
+    QString unbound = bindRefTab(submit_ref, submit_entry, command);
     if (!unbound.isEmpty()) {
       return unbound;
     }
@@ -2539,6 +2601,9 @@ const QSet<QString> &allowedArgKeys(const QString &tool) {
       if (acceptsTabId(spec.m_cmd)) {
         allowed.insert(tabIdArgSpec().m_key);
       }
+      if (acceptsFrameId(spec.m_cmd)) {
+        allowed.insert(frameIdArgSpec().m_key);
+      }
       for (const ArgSpec &arg : spec.m_args) {
         allowed.insert(arg.m_key);
       }
@@ -2740,6 +2805,32 @@ QJsonArray withActionSnapshotArguments(const QJsonArray &tools,
                                             QStringLiteral("viewport")}));
       schema.insert(QStringLiteral("properties"), properties);
       tool.insert(QStringLiteral("inputSchema"), schema);
+    }
+    out.append(tool);
+  }
+  return out;
+}
+
+QJsonArray withFrameIdArguments(const QJsonArray &tools,
+                                const QHash<QString, CmdSpec> &specs) {
+  QJsonArray out;
+  for (const QJsonValue value : tools) {
+    QJsonObject tool = value.toObject();
+    const QString name = tool.value(QStringLiteral("name")).toString();
+    const auto spec = specs.constFind(name);
+    if (spec != specs.constEnd() && acceptsFrameId(spec->m_cmd)) {
+      QJsonObject schema = tool.value(QStringLiteral("inputSchema")).toObject();
+      QJsonObject properties =
+          schema.value(QStringLiteral("properties")).toObject();
+      if (!properties.contains(frameIdArgSpec().m_key)) {
+        properties.insert(frameIdArgSpec().m_key,
+                          name == QLatin1String("browser_snapshot")
+                              ? stringProperty(QStringLiteral(
+                                    "Subframe/OOPIF id from browser_frames."))
+                              : bareProperty(QStringLiteral("string")));
+        schema.insert(QStringLiteral("properties"), properties);
+        tool.insert(QStringLiteral("inputSchema"), schema);
+      }
     }
     out.append(tool);
   }
@@ -3358,6 +3449,11 @@ void appendWaitForTool(QJsonArray &tools) {
 
 void appendInspectionTools(QJsonArray &tools) {
   tools.append(toolEntry(
+      QStringLiteral("browser_frames"),
+      QStringLiteral("List main, same-origin, and cross-origin OOPIF frames "
+                     "(frame_id, url, origin, cross_origin, oopif)."),
+      toolSchema({}, {})));
+  tools.append(toolEntry(
       QStringLiteral("browser_get_value"),
       QStringLiteral("Read control [ref] value, checked, selected, disabled."),
       toolSchema(QJsonObject{{QStringLiteral("ref"),
@@ -3708,8 +3804,9 @@ void appendOmittedFramesNote(const QJsonObject &capture, QString &outline) {
       capture.value(QStringLiteral("omittedFrames")).toArray();
   if (!frames.isEmpty()) {
     outline +=
-        QStringLiteral("  ... (cross-origin iframe content not included; "
-                       "browser_navigate to a frame URL to read it):\n");
+        QStringLiteral("  ... (cross-origin iframe content not included; call "
+                       "browser_frames and pass frame_id to inspect or "
+                       "interact inside a frame):\n");
     bool cut = capture.value(QStringLiteral("omittedFramesTruncated")).toBool();
     int listed = 0;
     for (const QJsonValue value : frames) {
@@ -3731,7 +3828,8 @@ void appendOmittedFramesNote(const QJsonObject &capture, QString &outline) {
   }
   if (capture.value(QStringLiteral("iframesOmitted")).toBool()) {
     outline += QStringLiteral("  ... (cross-origin iframe content is not "
-                              "included in this snapshot)\n");
+                              "included in this snapshot; call browser_frames "
+                              "to inspect subframes)\n");
   }
 }
 
@@ -4593,6 +4691,8 @@ SnapshotView renderSnapshot(const QJsonObject &capture,
       oneLine(capture.value(QStringLiteral("url")).toString(), kMaxUrlChars);
   view.title = oneLine(capture.value(QStringLiteral("title")).toString(),
                        kMaxTitleChars);
+  view.frame_id =
+      oneLine(capture.value(QStringLiteral("frameId")).toString(), 256);
   view.positions = capture.value(QStringLiteral("viewport")).isObject();
 
   QJsonObject ref_index;
@@ -4678,13 +4778,17 @@ SnapshotView renderSnapshot(const QJsonObject &capture,
                                              .role = role,
                                              .name = name,
                                              .tab_id = 0,
+                                             .frame_id = view.frame_id,
                                              .has_tab_id = false,
                                              .tab_id_valid = true}});
       if (options.build_json_ref_index) {
-        ref_index.insert(
-            ref, QJsonObject{{QStringLiteral("backendNodeId"), backend_id},
-                             {QStringLiteral("role"), role},
-                             {QStringLiteral("name"), name}});
+        QJsonObject entry_json{{QStringLiteral("backendNodeId"), backend_id},
+                               {QStringLiteral("role"), role},
+                               {QStringLiteral("name"), name}};
+        if (!view.frame_id.isEmpty()) {
+          entry_json.insert(QStringLiteral("frameId"), view.frame_id);
+        }
+        ref_index.insert(ref, entry_json);
       }
     }
     raw.append({node, role, name, ref, stateSuffix(node),
@@ -5171,8 +5275,10 @@ QJsonArray browserToolCatalog() {
     appendRecordTools(tools);
     appendHttpAuthTool(tools);
     appendAdvancedInputTools(tools);
-    return withTabIdArguments(
-        withActionSnapshotArguments(tools, commandSpecs()), commandSpecs());
+    return withFrameIdArguments(
+        withTabIdArguments(withActionSnapshotArguments(tools, commandSpecs()),
+                           commandSpecs()),
+        commandSpecs());
   }();
   return kCatalog;
 }
@@ -5203,6 +5309,12 @@ ExtensionCommand buildExtensionCommandWithRefs(const QString &tool,
   // then.
   if (acceptsTabId(spec.m_cmd)) {
     const QString error = copyArg(arguments, tabIdArgSpec(), command);
+    if (!error.isEmpty()) {
+      return fail(error);
+    }
+  }
+  if (acceptsFrameId(spec.m_cmd)) {
+    const QString error = copyArg(arguments, frameIdArgSpec(), command);
     if (!error.isEmpty()) {
       return fail(error);
     }

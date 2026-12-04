@@ -143,10 +143,14 @@ export const UNFOCUSED_CAPTURE_DEADLINE_MS = 350;
 // immediately on any page change.
 export const SNAPSHOT_CACHE_TTL_MS = 20000;
 
-// How long a frame-forcing screencast stays warm after an interactive command finishes so
-// back-to-back click/type/scroll/screenshot loops skip repeating Page.startScreencast and
-// Page.stopScreencast on every step. Stopped immediately on error, recording start, or detach.
-export const WARM_FRAMES_LEASE_MS = 1500;
+// Default warm screencast lease duration after an interactive command finishes.
+// Kept at 0 by default: live background-tab measurements (action_latency_e2e.mjs)
+// show Chromium only pumps an immediate refresh frame on a fresh Page.startScreencast,
+// while holding a warm 1x1 cast open across commands can hit Chromium's 1 Hz
+// background-tab throttle (~1,020 ms). Starting/stopping per command costs ~1-2 ms
+// (click completes in ~7-13 ms) with zero 1 s spikes. Tests can still override via
+// setWarmFramesLeaseMs().
+export const WARM_FRAMES_LEASE_MS = 0;
 
 // The bound on a forced capture. Every path here must end well inside the app's transport
 // deadline so a screenshot that cannot be taken is one failed tool call, not a dead bridge.
@@ -525,6 +529,10 @@ export const MAX_MEDIA_NODES = 100;
 // round trip and the count is the page's to choose. Lower, because a page with more than a few
 // dozen file inputs is not a page anyone is uploading to by name.
 export const MAX_FILE_INPUT_NODES = 50;
+
+export const MAX_IFRAME_NODES = 50;
+
+export const MAX_LIST_FRAMES = 100;
 
 // Bringing an element into view moves the page, and the move is not always finished when the
 // command that asked for it returns. A box read while the page is still settling describes where
