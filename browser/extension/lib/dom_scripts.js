@@ -302,9 +302,25 @@ export function summarizeChanges(before, after) {
       after.page.count - before.page.count,
       after.page.elements,
     );
+    if (
+      changes.dom === "none" &&
+      (changes.url !== undefined ||
+        (after.spaNavCount !== undefined &&
+          before.spaNavCount !== undefined &&
+          after.spaNavCount !== before.spaNavCount))
+    ) {
+      changes.dom = "some";
+    }
     if (after.page.focus && after.page.focusId !== before.page.focusId) {
       changes.focus = describeFocus(after.page.focus);
     }
+  } else if (
+    changes.url !== undefined ||
+    (after.spaNavCount !== undefined &&
+      before.spaNavCount !== undefined &&
+      after.spaNavCount !== before.spaNavCount)
+  ) {
+    changes.dom = "some";
   }
   return changes;
 }
@@ -886,6 +902,7 @@ export function pageReadFn(
   offset,
   maxChars,
   presenceIds,
+  readAll = false,
 ) {
   const lifted = [];
   for (const id of presenceIds) {
@@ -896,6 +913,240 @@ export function pageReadFn(
     }
   }
   try {
+    const isVisibleEl = (el) => {
+      if (!el || typeof el.getBoundingClientRect !== "function") {
+        return true;
+      }
+      const r = el.getBoundingClientRect();
+      if (!(r.width > 0 && r.height > 0)) {
+        return false;
+      }
+      if (typeof getComputedStyle === "function") {
+        const s = getComputedStyle(el);
+        if (
+          !s ||
+          s.display === "none" ||
+          s.visibility === "hidden" ||
+          s.visibility === "collapse" ||
+          parseFloat(s.opacity) <= 0
+        ) {
+          return false;
+        }
+      }
+      return true;
+    };
+    const deepQueryAll = (root, sel, acc) => {
+      if (!root || typeof root.querySelectorAll !== "function") {
+        return;
+      }
+      for (const hit of root.querySelectorAll(sel)) {
+        acc.push(hit);
+      }
+      if (typeof document.createTreeWalker !== "function") {
+        return;
+      }
+      const tw = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
+      for (let cur = tw.nextNode(); cur; cur = tw.nextNode()) {
+        if (cur.shadowRoot) {
+          deepQueryAll(cur.shadowRoot, sel, acc);
+        }
+      }
+    };
+    const SKIP_TAGS = {
+      SCRIPT: 1,
+      STYLE: 1,
+      NOSCRIPT: 1,
+      TEMPLATE: 1,
+      SVG: 1,
+      HEAD: 1,
+      TITLE: 1,
+      META: 1,
+      LINK: 1,
+    };
+    const BLOCK_TAGS = {
+      ADDRESS: 1,
+      ARTICLE: 1,
+      ASIDE: 1,
+      BLOCKQUOTE: 1,
+      DD: 1,
+      DETAILS: 1,
+      DIALOG: 1,
+      DIV: 1,
+      DL: 1,
+      DT: 1,
+      FIELDSET: 1,
+      FIGCAPTION: 1,
+      FIGURE: 1,
+      FOOTER: 1,
+      FORM: 1,
+      H1: 1,
+      H2: 1,
+      H3: 1,
+      H4: 1,
+      H5: 1,
+      H6: 1,
+      HEADER: 1,
+      HR: 1,
+      LI: 1,
+      MAIN: 1,
+      NAV: 1,
+      OL: 1,
+      P: 1,
+      PRE: 1,
+      SECTION: 1,
+      SUMMARY: 1,
+      TABLE: 1,
+      TBODY: 1,
+      THEAD: 1,
+      TR: 1,
+      UL: 1,
+    };
+    let closedShadowPossible = false;
+    // Shadow-piercing visible text extraction: traverses open shadow roots (e.g. Reddit Chat),
+    // skips <script>/<style>/<noscript> (script-only proxy frames) and hidden/aria-hidden/
+    // sr-only clip-hidden spam spans (Facebook noise), and strips zero-width obfuscation chars.
+    const extractText = (rootEl) => {
+      if (!rootEl) {
+        return "";
+      }
+      if (
+        typeof rootEl.nodeType !== "number" ||
+        typeof getComputedStyle !== "function"
+      ) {
+        return rootEl.innerText || "";
+      }
+      const parts = [];
+      const walk = (node, isRoot) => {
+        if (!node) {
+          return;
+        }
+        if (node.nodeType === 3) {
+          const cleaned = String(node.nodeValue || "").replace(
+            /[\u200B-\u200D\uFEFF\u2060]/g,
+            "",
+          );
+          if (cleaned) {
+            parts.push(cleaned);
+          }
+          return;
+        }
+        if (node.nodeType === 11) {
+          for (let c = node.firstChild; c; c = c.nextSibling) {
+            walk(c, false);
+          }
+          return;
+        }
+        if (node.nodeType !== 1) {
+          return;
+        }
+        const tag = String(node.tagName || "").toUpperCase();
+        if (SKIP_TAGS[tag]) {
+          return;
+        }
+        if (tag === "BR") {
+          parts.push("\n");
+          return;
+        }
+        if (!isRoot) {
+          if (node.hidden || node.getAttribute("aria-hidden") === "true") {
+            return;
+          }
+          const cs = getComputedStyle(node);
+          if (
+            !cs ||
+            cs.display === "none" ||
+            cs.visibility === "hidden" ||
+            cs.visibility === "collapse" ||
+            parseFloat(cs.opacity) <= 0
+          ) {
+            return;
+          }
+          if (
+            cs.clip === "rect(0px, 0px, 0px, 0px)" ||
+            (cs.clipPath && cs.clipPath.indexOf("inset(50%") === 0)
+          ) {
+            return;
+          }
+          if (
+            typeof node.getBoundingClientRect === "function" &&
+            cs.overflow === "hidden"
+          ) {
+            const rect = node.getBoundingClientRect();
+            if (rect.width <= 1 && rect.height <= 1) {
+              return;
+            }
+          }
+        }
+        const isBlock = Boolean(BLOCK_TAGS[tag]);
+        if (isBlock) {
+          parts.push("\n");
+        }
+        if (node.shadowRoot) {
+          walk(node.shadowRoot, false);
+        } else {
+          if (
+            tag.indexOf("-") > 0 &&
+            !node.firstChild &&
+            typeof node.getBoundingClientRect === "function"
+          ) {
+            const r = node.getBoundingClientRect();
+            if (r.width > 0 && r.height > 0) {
+              closedShadowPossible = true;
+            }
+          }
+          for (let c = node.firstChild; c; c = c.nextSibling) {
+            walk(c, false);
+          }
+        }
+        if (tag === "TD" || tag === "TH") {
+          parts.push("\t");
+        } else if (isBlock) {
+          parts.push("\n");
+        }
+      };
+      walk(rootEl, true);
+      const rawLines = parts.join("").split("\n");
+      const outLines = [];
+      let prevShort = "";
+      let shortRun = 0;
+      let blankRun = 0;
+      for (let i = 0; i < rawLines.length; i += 1) {
+        const line = rawLines[i].replace(/[ \t]+/g, " ").trim();
+        if (!line) {
+          if (outLines.length > 0 && blankRun < 1) {
+            outLines.push("");
+            blankRun += 1;
+          }
+          continue;
+        }
+        // Collapse repeated one-word filler runs (e.g. 44x "Facebook" placeholders),
+        // even when block wrappers insert blank lines between each repeated token.
+        const isShortSingle = line.length <= 24 && line.indexOf(" ") < 0;
+        if (isShortSingle && line === prevShort) {
+          shortRun += 1;
+          if (shortRun >= 2) {
+            if (outLines.length > 0 && outLines[outLines.length - 1] === "") {
+              outLines.pop();
+            }
+            continue;
+          }
+        } else {
+          prevShort = isShortSingle ? line : "";
+          shortRun = 1;
+        }
+        blankRun = 0;
+        outLines.push(line);
+      }
+      while (outLines.length > 0 && outLines[outLines.length - 1] === "") {
+        outLines.pop();
+      }
+      return outLines.join("\n");
+    };
+
+    let element = null;
+    let elements = null;
+    let matchedCount = null;
+    let visibleMatchedCount = null;
     const deepQuery = (root, sel) => {
       if (!root || typeof root.querySelector !== "function") {
         return null;
@@ -918,37 +1169,35 @@ export function pageReadFn(
       }
       return null;
     };
-    const deepQueryAll = (root, sel, acc) => {
-      if (!root || typeof root.querySelectorAll !== "function") {
-        return;
-      }
-      for (const hit of root.querySelectorAll(sel)) {
-        acc.push(hit);
-      }
-      if (typeof document.createTreeWalker !== "function") {
-        return;
-      }
-      const tw = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
-      for (let cur = tw.nextNode(); cur; cur = tw.nextNode()) {
-        if (cur.shadowRoot) {
-          deepQueryAll(cur.shadowRoot, sel, acc);
-        }
-      }
-    };
-    let element = null;
     if (scope === "ref") {
       element = this;
     } else if (scope === "selector") {
-      element = deepQuery(document, selector);
-      if (!element) {
-        return { missing: true };
+      if (typeof document.nodeType !== "number" && !readAll) {
+        element = deepQuery(document, selector);
+        if (!element) {
+          return { missing: true };
+        }
+      } else {
+        const hits = [];
+        deepQueryAll(document, selector, hits);
+        if (hits.length === 0) {
+          return { missing: true };
+        }
+        matchedCount = hits.length;
+        const visibleHits = hits.filter(isVisibleEl);
+        visibleMatchedCount = visibleHits.length;
+        if (readAll) {
+          elements = visibleHits.length > 0 ? visibleHits : hits;
+        } else {
+          element = visibleHits.length > 0 ? visibleHits[0] : hits[0];
+        }
       }
     } else if (scope === "main") {
       const candidates = [];
       deepQueryAll(document, "main, [role=main], article", candidates);
       let longest = -1;
       for (const candidate of candidates) {
-        const length = (candidate.innerText || "").length;
+        const length = extractText(candidate).length;
         if (length > longest) {
           element = candidate;
           longest = length;
@@ -958,16 +1207,48 @@ export function pageReadFn(
     const root = document.body || document.documentElement;
     let text = "";
     if (format === "html") {
-      const source = element || document.documentElement;
-      text = source ? source.outerHTML : "";
+      if (elements) {
+        text = elements
+          .map((el) => (el ? el.outerHTML || "" : ""))
+          .filter(Boolean)
+          .join("\n\n");
+      } else {
+        const source = element || document.documentElement;
+        text = source ? source.outerHTML : "";
+      }
+    } else if (elements) {
+      text = elements.map(extractText).filter(Boolean).join("\n\n");
     } else {
       const source = element || root;
-      text = source ? source.innerText || "" : "";
+      text = extractText(source);
     }
-    return {
+    const out = {
       total: text.length,
       content: text.slice(offset, offset + maxChars),
     };
+    if (matchedCount !== null) {
+      out.matched = matchedCount;
+      if (visibleMatchedCount !== null && visibleMatchedCount < matchedCount) {
+        out.visible_matched = visibleMatchedCount;
+      }
+    }
+    if (closedShadowPossible && text.trim().length < 80) {
+      out.closed_shadow_roots_possible = true;
+    }
+    if (typeof document.readyState === "string") {
+      out.readyState = document.readyState;
+    }
+    if (typeof document.title === "string") {
+      out.title = document.title;
+    }
+    if (
+      typeof location !== "undefined" &&
+      location &&
+      typeof location.href === "string"
+    ) {
+      out.url = location.href;
+    }
+    return out;
   } finally {
     for (let i = lifted.length - 1; i >= 0; i--) {
       const [node, parent, next] = lifted[i];
@@ -1083,37 +1364,96 @@ export function whollyInViewFn(withViewport) {
 //
 // Only x and y are interpolated, and both are coerced to finite integers, exactly as the full
 // script does -- nothing page- or model-controlled is ever injected as code.
+// Static stylesheet injected through chrome.scripting.insertCSS (top-frame only, exempt from
+// page Content-Security-Policy style-src directives). Every visual style and colour palette lives
+// here so the control overlay never injects <style> tags or inline style attributes into pages.
+export const PRESENCE_OVERLAY_CSS =
+  "@keyframes chromeControlMcpPulse{0%{transform:scale(.6);opacity:.85}" +
+  "70%{transform:scale(1.6);opacity:0}100%{transform:scale(1.6);opacity:0}}" +
+  "#" +
+  CONTROL_FRAME_ID +
+  ",#" +
+  CONTROL_BADGE_ID +
+  ",#" +
+  AGENT_CURSOR_ID +
+  "{--ccm-rgb:255,45,149;--ccm-hex:#ff2d95;pointer-events:none!important}" +
+  "[data-ccm-color='grey']{--ccm-rgb:95,99,104;--ccm-hex:#5f6368}" +
+  "[data-ccm-color='blue']{--ccm-rgb:26,115,232;--ccm-hex:#1a73e8}" +
+  "[data-ccm-color='red']{--ccm-rgb:217,48,37;--ccm-hex:#d93025}" +
+  "[data-ccm-color='yellow']{--ccm-rgb:249,171,0;--ccm-hex:#f9ab00}" +
+  "[data-ccm-color='green']{--ccm-rgb:24,128,56;--ccm-hex:#188038}" +
+  "[data-ccm-color='pink']{--ccm-rgb:255,45,149;--ccm-hex:#ff2d95}" +
+  "[data-ccm-color='purple']{--ccm-rgb:161,66,244;--ccm-hex:#a142f4}" +
+  "[data-ccm-color='cyan']{--ccm-rgb:0,123,131;--ccm-hex:#007b83}" +
+  "[data-ccm-color='orange']{--ccm-rgb:250,144,62;--ccm-hex:#fa903e}" +
+  "#" +
+  CONTROL_FRAME_ID +
+  "{position:fixed;inset:0;z-index:2147483644;border:3px solid rgba(var(--ccm-rgb),.9);" +
+  "box-shadow:inset 0 0 14px rgba(var(--ccm-rgb),.45);border-radius:3px}" +
+  "#" +
+  CONTROL_BADGE_ID +
+  "{position:fixed;top:10px;right:12px;z-index:2147483646;" +
+  "font:600 11px/1.5 -apple-system,BlinkMacSystemFont,Segoe UI,sans-serif;color:#fff;" +
+  "background:#12001a;border:1px solid var(--ccm-hex);border-radius:11px;padding:2px 9px;" +
+  "letter-spacing:.07em;box-shadow:0 0 8px rgba(var(--ccm-rgb),.8)}" +
+  "#" +
+  AGENT_CURSOR_ID +
+  "{position:fixed;inset:0;width:100vw;height:100vh;z-index:2147483647;overflow:visible;" +
+  "filter:drop-shadow(0 0 2px var(--ccm-hex)) drop-shadow(0 0 5px rgba(var(--ccm-rgb),.95)) " +
+  "drop-shadow(0 0 10px rgba(var(--ccm-rgb),.65))}" +
+  "#" +
+  AGENT_CURSOR_ID +
+  " .ccm-halo{fill:rgba(var(--ccm-rgb),.45);transform-box:fill-box;transform-origin:center;" +
+  "animation:chromeControlMcpPulse 1.6s ease-out infinite}" +
+  "#" +
+  CONTROL_FRAME_ID +
+  "[data-ccm-hidden='1'],#" +
+  CONTROL_BADGE_ID +
+  "[data-ccm-hidden='1'],#" +
+  AGENT_CURSOR_ID +
+  "[data-ccm-hidden='1']{display:none!important}";
+
 export function cursorNudgeScript(x, y) {
   // The same tip offset the full build uses; the two MUST agree or the cursor jumps by a couple
   // of pixels depending on which path drew it.
   const px = (Number.isFinite(x) ? Math.round(x) : 0) - 2;
   const py = (Number.isFinite(y) ? Math.round(y) : 0) - 1;
   return (
-    "(function(){var c=document.getElementById('" +
+    "(function(){if(typeof window.top==='object'&&window.top&&window!==window.top){return false;}" +
+    "var c=document.getElementById('" +
     AGENT_CURSOR_ID +
     "');if(!c){return false;}var v=window.visualViewport||{offsetLeft:0,offsetTop:0};" +
-    "c.style.transform='translate('+(" +
+    "var g=c.firstChild;if(g&&typeof g.setAttribute==='function'){" +
+    "g.setAttribute('transform','translate('+(" +
+    px +
+    "+v.offsetLeft)+','+(" +
+    py +
+    "+v.offsetTop)+')');return true;}" +
+    "if(c.style){c.style.transform='translate('+(" +
     px +
     "+v.offsetLeft)+'px,'+(" +
     py +
-    "+v.offsetTop)+'px)';return true;})()"
+    "+v.offsetTop)+'px)';}return true;})()"
   );
 }
 
-// Toggle the presence overlay's visibility without removing it (used to hide it for the duration
-// of a screenshot capture so it never appears in the image / over page media).
+// Toggle the presence overlay's visibility without removing it or mutating inline CSS styles
+// (CSP-safe: controlled via data-ccm-hidden attribute matched by PRESENCE_OVERLAY_CSS).
 export function presenceVisibilityScript(visible) {
-  const disp = visible ? "" : "none";
+  const op = visible
+    ? "e.removeAttribute('data-ccm-hidden');"
+    : "e.setAttribute('data-ccm-hidden','1');";
   return (
-    "(function(){['" +
+    "(function(){if(typeof window.top==='object'&&window.top&&window!==window.top){return;}" +
+    "['" +
     CONTROL_FRAME_ID +
     "','" +
     CONTROL_BADGE_ID +
     "','" +
     AGENT_CURSOR_ID +
-    "'].forEach(function(id){var e=document.getElementById(id);if(e){e.style.display='" +
-    disp +
-    "';}});})();"
+    "'].forEach(function(id){var e=document.getElementById(id);if(e){" +
+    op +
+    "}});})();"
   );
 }
 

@@ -151,6 +151,8 @@ private slots:
   static void session_findInstallsRefsAClickCanUse();
   static void session_snapshotOptionsAndReadPaging();
   static void session_aRefusedViewStillInstallsTheCapture();
+  static void find_v1181PlaceholderEntityFilterAndBlankTitle();
+  static void v1181_findMatchingDisambiguationHrefAndSubtreeCounts();
 };
 
 void BrowserViewsTests::slim_dropsTextThatRepeatsItsParent() {
@@ -687,6 +689,194 @@ void BrowserViewsTests::session_aRefusedViewStillInstallsTheCapture() {
       QStringLiteral("browser_click"),
       QJsonObject{{QStringLiteral("ref"), QStringLiteral("e3")}});
   QVERIFY2(click.ok, qPrintable(click.error));
+}
+
+void BrowserViewsTests::find_v1181PlaceholderEntityFilterAndBlankTitle() {
+  // P1: browser_find matches unnamed inputs by placeholder for text, natural
+  // query, and regex searches.
+  QJsonObject sidebar =
+      rec(1, QStringLiteral("complementary"), QStringLiteral("Sidebar"), 0);
+  QJsonObject filter_box =
+      rec(2, QStringLiteral("textbox"), QString(), 1, true);
+  filter_box.insert(QStringLiteral("placeholder"), QStringLiteral("Filter"));
+  QJsonObject entity_noise =
+      rec(3, QStringLiteral("statictext"), QStringLiteral("&lt;"), 1, false);
+  QJsonObject footer_link =
+      rec(4, QStringLiteral("link"), QStringLiteral("footer"), 1, true);
+  const SnapshotView view = renderSnapshot(
+      capture(QJsonArray{sidebar, filter_box, entity_noise, footer_link}));
+
+  FindQuery by_text;
+  QVERIFY(findQueryFrom(
+              QJsonObject{{QStringLiteral("text"), QStringLiteral("Filter")}},
+              &by_text)
+              .isEmpty());
+  const QString found_text = renderFind(view, by_text);
+  QVERIFY2(found_text.contains(QStringLiteral("placeholder=Filter")),
+           qPrintable(found_text));
+  QVERIFY2(found_text.contains(QStringLiteral("in: complementary \"Sidebar\"")),
+           qPrintable(found_text));
+
+  FindQuery by_query;
+  QVERIFY(findQueryFrom(QJsonObject{{QStringLiteral("query"),
+                                     QStringLiteral("Filter textbox")}},
+                        &by_query)
+              .isEmpty());
+  const QString found_query = renderFind(view, by_query);
+  QVERIFY2(found_query.contains(QStringLiteral("- textbox [ref=")),
+           qPrintable(found_query));
+
+  // P9: Closest names skips raw HTML entity fragments like "&lt;".
+  FindQuery miss;
+  QVERIFY(
+      findQueryFrom(
+          QJsonObject{{QStringLiteral("text"), QStringLiteral("Flter")}}, &miss)
+          .isEmpty());
+  const QString missed = renderFind(view, miss);
+  QVERIFY2(!missed.contains(QStringLiteral("&lt;")), qPrintable(missed));
+  QVERIFY2(missed.contains(QStringLiteral("\"Filter\"")) ||
+               missed.contains(QStringLiteral("\"footer\"")),
+           qPrintable(missed));
+
+  // P7: Snapshot reply for a frame with no <title> omits the blank title line.
+  BrowserBridgeSession session;
+  session.onHostConnected();
+  const auto snap = session.beginCommand(
+      QStringLiteral("browser_snapshot"),
+      QJsonObject{{QStringLiteral("frame_id"), QStringLiteral("OSM-1")}});
+  QVERIFY2(snap.ok, qPrintable(snap.error));
+  const QJsonObject blank_title_capture{
+      {QStringLiteral("frameId"), QStringLiteral("OSM-1")},
+      {QStringLiteral("url"),
+       QStringLiteral("https://www.openstreetmap.org/export/embed.html")},
+      {QStringLiteral("title"), QString()},
+      {QStringLiteral("nodes"), QJsonArray{footer_link}}};
+  const auto reply =
+      session.onReply(frame(snap.frame.value(QStringLiteral("id")).toString(),
+                            QStringLiteral("snapshot"), blank_title_capture));
+  QVERIFY(!reply.is_error);
+  QVERIFY2(!reply.text.contains(QStringLiteral("\ntitle:")),
+           qPrintable(reply.text));
+  QVERIFY2(reply.text.contains(QStringLiteral("frame_id: OSM-1\n")),
+           qPrintable(reply.text));
+}
+
+void BrowserViewsTests::v1181_findMatchingDisambiguationHrefAndSubtreeCounts() {
+  // Build a realistic social-feed snapshot covering #9b, #20a-f, and #21b.
+  QJsonObject editor =
+      rec(10, QStringLiteral("generic"), QStringLiteral("RichText"), 1, true);
+  editor.insert(QStringLiteral("editable"), true);
+
+  QJsonObject post1 = rec(20, QStringLiteral("article"),
+                          QStringLiteral("Alice post"), 1, false);
+  QJsonObject ts_link =
+      rec(21, QStringLiteral("link"), QStringLiteral("6 hours ago"), 2, true);
+  ts_link.insert(QStringLiteral("href"),
+                 QStringLiteral("https://bsky.app/profile/alice/post/1"));
+  QJsonObject ts_text =
+      rec(22, QStringLiteral("statictext"), QStringLiteral("6h"), 3, false);
+  QJsonObject reply1 =
+      rec(23, QStringLiteral("button"), QStringLiteral("Reply"), 2, true);
+  QJsonObject comment1 =
+      rec(24, QStringLiteral("link"), QStringLiteral("1 comment"), 2, true);
+
+  QJsonObject post2 =
+      rec(30, QStringLiteral("article"), QStringLiteral("Bob post"), 1, false);
+  QJsonObject reply2 =
+      rec(31, QStringLiteral("button"), QStringLiteral("Reply"), 2, true);
+  QJsonObject comment42 =
+      rec(32, QStringLiteral("link"), QStringLiteral("42 comments"), 2, true);
+  QJsonObject comment_word =
+      rec(33, QStringLiteral("button"), QStringLiteral("Add comment"), 2, true);
+
+  const SnapshotView view = renderSnapshot(capture(QJsonArray{
+      rec(1, QStringLiteral("main"), QString(), 0), editor, post1, ts_link,
+      ts_text, reply1, comment1, post2, reply2, comment42, comment_word}));
+
+  // #9b: Subtree snapshot scoped to post1 counts only post1's lines & refs.
+  const QString post1_ref =
+      view.ref_index.keys().at(0); // find ref of post1 via outline below
+  Q_UNUSED(post1_ref);
+  QString article_ref;
+  for (const auto &line : view.lines) {
+    if (line.role == QLatin1String("article") &&
+        line.name == QLatin1String("Alice post")) {
+      article_ref = line.ref;
+      break;
+    }
+  }
+  QVERIFY(!article_ref.isEmpty());
+  OutlineOptions sub_opts;
+  sub_opts.ref = article_ref;
+  const Outline sub_out = renderOutline(view, sub_opts);
+  QVERIFY(sub_out.scoped_ref);
+  QVERIFY2(sub_out.total < view.lines.size(),
+           qPrintable(QStringLiteral("total=%1 full=%2")
+                          .arg(sub_out.total)
+                          .arg(view.lines.size())));
+  // post1 itself + ts_link + reply1 + comment1 = 4 refs (not the full 9).
+  QCOMPARE(sub_out.elements, 4);
+
+  // #20a & #20b: Role-only search for textbox matches generic(editable), and
+  // query "editor" maps to editable controls.
+  FindQuery role_only;
+  QCOMPARE(findQueryFrom(
+               QJsonObject{{QStringLiteral("role"), QStringLiteral("textbox")}},
+               &role_only),
+           QString());
+  const QString found_tb = renderFind(view, role_only);
+  QVERIFY2(found_tb.contains(QStringLiteral("\"RichText\"")),
+           qPrintable(found_tb));
+
+  FindQuery by_editor;
+  QCOMPARE(findQueryFrom(
+               QJsonObject{{QStringLiteral("query"), QStringLiteral("editor")}},
+               &by_editor),
+           QString());
+  const QString found_ed = renderFind(view, by_editor);
+  QVERIFY2(found_ed.contains(QStringLiteral("\"RichText\"")),
+           qPrintable(found_ed));
+
+  // #20c & #21b: Link with aria-label "6 hours ago" and child statictext "6h"
+  // matches text:"6h" AND include:["href"] appends href="...".
+  FindQuery by_vis_text;
+  QCOMPARE(
+      findQueryFrom(QJsonObject{{QStringLiteral("text"), QStringLiteral("6h")},
+                                {QStringLiteral("include"),
+                                 QJsonArray{QStringLiteral("href")}}},
+                    &by_vis_text),
+      QString());
+  const QString found_6h = renderFind(view, by_vis_text);
+  QVERIFY2(found_6h.contains(QStringLiteral("\"6 hours ago\"")),
+           qPrintable(found_6h));
+  QVERIFY2(found_6h.contains(QStringLiteral(
+               "href=\"https://bsky.app/profile/alice/post/1\"")),
+           qPrintable(found_6h));
+
+  // #20e: "1 comment" keeps the single-digit token "1" and drops weak partial
+  // overlaps ("Add comment") when an exact/strong match exists.
+  FindQuery one_comment;
+  QCOMPARE(findQueryFrom(QJsonObject{{QStringLiteral("query"),
+                                      QStringLiteral("1 comment")}},
+                         &one_comment),
+           QString());
+  const QString found_1c = renderFind(view, one_comment);
+  QVERIFY2(found_1c.contains(QStringLiteral("\"1 comment\"")),
+           qPrintable(found_1c));
+  QVERIFY2(!found_1c.contains(QStringLiteral("\"Add comment\"")),
+           qPrintable(found_1c));
+
+  // #20f: Duplicate button "Reply" entries get disambiguating context
+  // (container / near:).
+  FindQuery replies;
+  QCOMPARE(findQueryFrom(
+               QJsonObject{{QStringLiteral("text"), QStringLiteral("Reply")}},
+               &replies),
+           QString());
+  const QString found_replies = renderFind(view, replies);
+  QVERIFY2(found_replies.contains(QStringLiteral("Alice post")) &&
+               found_replies.contains(QStringLiteral("Bob post")),
+           qPrintable(found_replies));
 }
 
 QTEST_MAIN(BrowserViewsTests)

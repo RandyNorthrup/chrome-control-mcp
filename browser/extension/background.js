@@ -6,7 +6,6 @@ import {
   CLIPBOARD_STATE_KEY,
   CONTROL_BADGE_ID,
   CONTROL_FRAME_ID,
-  CONTROL_STYLE_ID,
   FORCED_CAPTURE_DEADLINE_MS,
   FRAME_FORCING_SCREENCAST,
   KEY_DEFS,
@@ -72,6 +71,7 @@ import {
   WARM_FRAMES_LEASE_MS,
 } from "./lib/constants.js";
 import {
+  PRESENCE_OVERLAY_CSS,
   REMOVE_PRESENCE_SCRIPT,
   SCROLLER_PATH_SOURCE,
   agentCopyFn,
@@ -82,6 +82,7 @@ import {
   clipboardStandInScript,
   clipboardTargetFn,
   cursorNudgeScript,
+  describeFocus,
   domChangesScript,
   filePickerArmScript,
   filePickerRestoreScript,
@@ -138,9 +139,12 @@ import {
   zoomFactor,
 } from "./lib/png.js";
 import {
+  axRootTitle,
   buildActionableMap,
   buildBoundsMap,
+  buildHrefMap,
   buildNodes,
+  buildPlaceholderMap,
   capFrameUrls,
   collectFrameUrls,
   collectOmittedFrames,
@@ -248,7 +252,26 @@ const HOST_NAME = "com.chromecontrolmcp.browser";
 // current tab was -- the wrong page, silently -- which is why this is a version and not a field.
 const BRIDGE_PROTOCOL = 2;
 
+function isExtensionOverlayCspError(entry) {
+  if (!entry || typeof entry.text !== "string") {
+    return false;
+  }
+  return (
+    entry.text.includes("__chrome_control_mcp_") &&
+    /Content Security Policy/i.test(entry.text)
+  );
+}
+
 function recordConsole(tab, entry) {
+  if (isExtensionOverlayCspError(entry)) {
+    return;
+  }
+  if (entry && entry.epoch === undefined) {
+    entry.epoch = tab.domEpoch;
+  }
+  if (entry && Array.isArray(entry.frames) && entry.frames.length > 3) {
+    entry.frames = entry.frames.slice(0, 3);
+  }
   if (entry && entry.level === "error") {
     tab.consoleErrors += 1;
   }
@@ -494,6 +517,8 @@ function makeTabState(tabId, origin) {
     // navigation cannot leave a stale ref addressable. Per tab: a navigation in one agent's tab
     // must not retire another agent's refs.
     domEpoch: 0,
+    spaNavCount: 0,
+    presenceCssEpoch: -1,
 
     // The domEpoch the last snapshot of this tab was captured at, or null with none outstanding.
     // Blink allocates backendNodeIds from a per-renderer counter, so after a cross-site navigation a
@@ -516,6 +541,7 @@ function makeTabState(tabId, origin) {
     dirtyChildObjectGroups: new Set(),
     activeCdpSessionId: null,
     activeFrameId: "",
+    mainFrameId: "",
 
     // Last drawn control-presence fingerprint (domEpoch|rgb|label|x,y), avoiding redundant
     // Runtime.evaluate(controlPresenceScript) + chrome.action IPC on back-to-back commands.
@@ -2605,28 +2631,44 @@ const CHANGE_COMMANDS = new Set([
 // The page's counter, read: {count, quietMs, elements, focusId, focus}, or null for a page that
 // has none (one that was loaded before the session attached and refused the evaluate, or a page
 // the counter could not reach).
-async function readPageChanges(tabId, withFocus) {
-  const res = await sendCdp(tabId, "Runtime.evaluate", {
-    expression:
-      "(function(){var c=window.__chrome_control_mcp_changes__;" +
-      "return c?c.read(" +
-      (withFocus ? "true" : "false") +
-      "):null;})()",
-    returnByValue: true,
-  }).catch(() => null);
+async function readPageChanges(
+  tabId,
+  withFocus,
+  sessionIdOverride = undefined,
+) {
+  const res = await sendCdp(
+    tabId,
+    "Runtime.evaluate",
+    {
+      expression:
+        "(function(){var c=window.__chrome_control_mcp_changes__;" +
+        "return c?c.read(" +
+        (withFocus ? "true" : "false") +
+        "):null;})()",
+      returnByValue: true,
+    },
+    sessionIdOverride,
+  ).catch(() => null);
   const value = res && res.result ? res.result.value : null;
   return value && Number.isFinite(value.count) ? value : null;
 }
 
-async function changeBaseline(session, tabId) {
+async function changeBaseline(session, tabId, frameTarget = null) {
   const tab = tabStateOf(session, tabId);
   await ensureAttached(session, tabId);
+  const child = frameTarget && frameTarget.child ? frameTarget.child : null;
+  const sessionId =
+    frameTarget && frameTarget.sessionId ? frameTarget.sessionId : undefined;
   const [info, page] = await Promise.all([
     tabInfo(tabId).catch(() => null),
-    readPageChanges(tabId, false),
+    readPageChanges(tabId, false, sessionId),
   ]);
   return {
     epoch: tab.domEpoch,
+    spaNavCount: tab.spaNavCount || 0,
+    frameId: child ? child.frameId : "",
+    frameEpoch: child ? child.domEpoch : null,
+    frameSpaNavCount: child ? child.spaNavCount || 0 : null,
     url: info ? info.url : undefined,
     title: info ? info.title : undefined,
     errors: tab.consoleErrors,
@@ -2635,18 +2677,54 @@ async function changeBaseline(session, tabId) {
   };
 }
 
-async function changesSince(session, tabId, before) {
+async function changesSince(session, tabId, before, frameTarget = null) {
   const tab = session.tabs.get(tabId);
   if (!tab) {
     return { changes: {}, page: null }; // the action let the tab go; nothing about it is the agent's to report
   }
-  const initiallyNavigated = tab.domEpoch !== before.epoch;
+  const child = before.frameId ? tab.childSessions.get(before.frameId) : null;
+  const sessionId =
+    frameTarget && frameTarget.sessionId
+      ? frameTarget.sessionId
+      : child
+        ? child.sessionId
+        : undefined;
+  const frameNavigated =
+    Boolean(before.frameId) && (!child || child.domEpoch !== before.frameEpoch);
+  const initiallyNavigated = tab.domEpoch !== before.epoch || frameNavigated;
   let [info, page] = await Promise.all([
     tabInfo(tabId).catch(() => null),
     // summarizeChanges returns immediately with dom: "new document" when domEpoch moved;
     // skip the wasted Runtime.evaluate against the outgoing/incoming document.
-    initiallyNavigated ? Promise.resolve(null) : readPageChanges(tabId, true),
+    initiallyNavigated
+      ? Promise.resolve(null)
+      : readPageChanges(tabId, true, sessionId),
   ]);
+  // A same-document SPA route change (history.pushState/replaceState) keeps the same DOM and
+  // backendNodeIds; refresh live location.href/title once if chrome.tabs.get has not caught up.
+  if (
+    !initiallyNavigated &&
+    (tab.spaNavCount || 0) !== (before.spaNavCount || 0) &&
+    (!info || info.url === before.url)
+  ) {
+    const doc = await sendCdp(
+      tabId,
+      "Runtime.evaluate",
+      {
+        expression:
+          "({url:String(location.href||''),title:String(document.title||'')})",
+        returnByValue: true,
+      },
+      null,
+    ).catch(() => null);
+    const val = doc && doc.result ? doc.result.value : null;
+    if (val && typeof val === "object") {
+      info = {
+        url: val.url || (info ? info.url : ""),
+        title: val.title || (info ? info.title : ""),
+      };
+    }
+  }
   // A fast click that triggers a navigation can bump domEpoch just as tabInfo reads the
   // outgoing URL/title, or before the new document's <title> parses. Re-read briefly so
   // changes.url and changes.title are reported reliably alongside dom: "new document".
@@ -2681,11 +2759,16 @@ async function changesSince(session, tabId, before) {
         });
       }
       if (!info || info.url === before.url || info.title === before.title) {
-        const doc = await sendCdp(tabId, "Runtime.evaluate", {
-          expression:
-            "({url:String(location.href||''),title:String(document.title||'')})",
-          returnByValue: true,
-        }).catch(() => null);
+        const doc = await sendCdp(
+          tabId,
+          "Runtime.evaluate",
+          {
+            expression:
+              "({url:String(location.href||''),title:String(document.title||'')})",
+            returnByValue: true,
+          },
+          null,
+        ).catch(() => null);
         const val = doc && doc.result ? doc.result.value : null;
         if (val && typeof val === "object") {
           info = {
@@ -2696,8 +2779,17 @@ async function changesSince(session, tabId, before) {
       }
     }
   }
+  const effectiveEpoch =
+    frameNavigated && tab.domEpoch === before.epoch
+      ? before.epoch + 1
+      : tab.domEpoch;
   const changes = summarizeChanges(before, {
-    epoch: tab.domEpoch,
+    epoch: effectiveEpoch,
+    spaNavCount: before.frameId
+      ? child
+        ? child.spaNavCount || 0
+        : before.frameSpaNavCount || 0
+      : tab.spaNavCount || 0,
     url: info ? info.url : undefined,
     title: info ? info.title : undefined,
     errors: tab.consoleErrors,
@@ -2718,13 +2810,14 @@ async function settledSnapshot(
   tabId,
   initialPage = null,
   frameId = "",
+  frameSessionId = undefined,
 ) {
   const tab = tabStateOf(session, tabId);
   const giveUp = Date.now() + SNAPSHOT_SETTLE_CAP_MS;
   let page = initialPage;
   for (;;) {
     if (!page) {
-      page = await readPageChanges(tabId, false);
+      page = await readPageChanges(tabId, false, frameSessionId);
     }
     if (!page || page.quietMs >= SNAPSHOT_QUIET_MS || Date.now() >= giveUp) {
       break;
@@ -2744,25 +2837,35 @@ async function settledSnapshot(
 
 // Run an action and add what it changed to its reply, and the snapshot it was asked for. A
 // snapshot that cannot be taken does not undo an action that happened: the reply says why instead.
-async function withChanges(session, tabId, args, run, baselinePromise = null) {
+async function withChanges(
+  session,
+  tabId,
+  args,
+  run,
+  baselinePromise = null,
+  frameTarget = null,
+) {
   const before = baselinePromise
     ? await baselinePromise
-    : await changeBaseline(session, tabId);
+    : await changeBaseline(session, tabId, frameTarget);
   const result = await run();
   if (!result || typeof result !== "object" || Array.isArray(result)) {
     return result;
   }
-  const after = await changesSince(session, tabId, before);
+  const after = await changesSince(session, tabId, before, frameTarget);
   result.changes = after.changes;
   if (args && args.snapshot === true && session.tabs.has(tabId)) {
     const frameId =
       typeof args.frame_id === "string" ? args.frame_id.trim() : "";
+    const frameSessionId =
+      frameTarget && frameTarget.sessionId ? frameTarget.sessionId : undefined;
     try {
       result.snapshot = await settledSnapshot(
         session,
         tabId,
         after.page,
         frameId,
+        frameSessionId,
       );
     } catch (error) {
       result.snapshot_error = String(
@@ -2853,7 +2956,7 @@ async function runCommand(session, cmd, args) {
 const COMMAND_TABLE = new Map([
   ["snapshot", { fn: captureSnapshot, tab: true, args: true }],
   ["read", { fn: handleRead, tab: true, args: true }],
-  ["listFrames", { fn: handleListFrames, tab: true, args: false }],
+  ["listFrames", { fn: handleListFrames, tab: true, args: true }],
   ["navigate", { fn: handleNavigate, tab: true, args: true }],
   [
     "back",
@@ -3053,73 +3156,72 @@ async function dispatchCommand(session, cmd, args) {
   ) {
     tab.lastCapture = null;
   }
-  const runTarget = async () => {
-    const requestedFrame =
-      tab &&
-      args &&
-      typeof args.frame_id === "string" &&
-      args.frame_id.trim() !== "" &&
-      cmd !== "snapshot" &&
-      cmd !== "read" &&
-      cmd !== "waitFor" &&
-      cmd !== "listFrames"
-        ? args.frame_id.trim()
-        : "";
-    if (!requestedFrame) {
-      return await entry.fn(...params);
-    }
-    await ensureAttached(session, tabId);
-    const frameTarget = await resolveFrameTarget(
-      session,
-      tabId,
-      requestedFrame,
-    );
-    const framePolicy = mergeOriginPolicies(
-      managedOriginPolicy,
-      args && args.origin_policy,
-    );
-    if (framePolicy.active) {
-      const frameUrl =
-        (frameTarget.child && frameTarget.child.url) ||
-        (frameTarget.frame && frameTarget.frame.url) ||
-        "";
-      if (frameUrl && /^https?:\/\//i.test(frameUrl)) {
-        const denied = checkOriginPolicy(frameUrl, framePolicy);
-        if (denied) {
-          throw new Error(denied);
-        }
+  const requestedFrame =
+    tab &&
+    args &&
+    typeof args.frame_id === "string" &&
+    args.frame_id.trim() !== "" &&
+    cmd !== "snapshot" &&
+    cmd !== "read" &&
+    cmd !== "waitFor" &&
+    cmd !== "listFrames" &&
+    cmd !== "screenshot"
+      ? args.frame_id.trim()
+      : "";
+  try {
+    let frameTarget = null;
+    if (requestedFrame) {
+      await ensureAttached(session, tabId);
+      frameTarget = await resolveFrameTarget(session, tabId, requestedFrame);
+      enforceFrameOriginPolicy(frameTarget, args);
+      if (frameTarget.sessionId) {
+        await scrollFrameOwnerIntoView(tab, tabId, frameTarget.frameId);
       }
     }
-    if (frameTarget.sessionId) {
-      await scrollFrameOwnerIntoView(tabId, frameTarget.frameId);
-      return await withFrameSession(
-        tab,
-        frameTarget.sessionId,
-        frameTarget.frameId,
-        () => entry.fn(...params),
-      );
-    }
-    return await entry.fn(...params);
-  };
-  try {
+    const runTarget = async () => {
+      if (frameTarget && frameTarget.sessionId) {
+        return await withFrameSession(
+          tab,
+          frameTarget.sessionId,
+          frameTarget.frameId,
+          () => entry.fn(...params),
+        );
+      }
+      return await entry.fn(...params);
+    };
     if (entry.frames && tabId !== null) {
       // Attached first: the cast is a debugger command, and the handler's own attach would
       // come after it. Start Page.startScreencast in parallel with changeBaseline so Chromium's
       // compositor begins waking the background tab before the action's input events arrive.
       await ensureAttached(session, tabId);
       if (CHANGE_COMMANDS.has(cmd)) {
-        const baselinePromise = changeBaseline(session, tabId);
+        const baselinePromise = changeBaseline(session, tabId, frameTarget);
         baselinePromise.catch(() => {});
         return await withFrames(
           tabId,
-          () => withChanges(session, tabId, args, runTarget, baselinePromise),
+          () =>
+            withChanges(
+              session,
+              tabId,
+              args,
+              runTarget,
+              baselinePromise,
+              frameTarget,
+            ),
           { warm: true },
         );
       }
       return await withFrames(tabId, runTarget, { warm: true });
     }
     if (tabId !== null && CHANGE_COMMANDS.has(cmd)) {
-      return await withChanges(session, tabId, args, runTarget);
+      return await withChanges(
+        session,
+        tabId,
+        args,
+        runTarget,
+        null,
+        frameTarget,
+      );
     }
     return await runTarget();
   } catch (error) {
@@ -4332,6 +4434,8 @@ async function closeTabs(tabIds) {
 async function handleRelease(session, args) {
   const closeOpened = !(args && args.keep_open === true);
   const named = args ? args.tab_id : undefined;
+  const targetAgent =
+    args && typeof args.agent === "string" ? args.agent.trim() : "";
   if (named !== undefined && named !== null) {
     if (!Number.isInteger(named) || named <= 0) {
       throw new Error("tab_id must be a positive integer.");
@@ -4344,11 +4448,38 @@ async function handleRelease(session, args) {
           " is not one of this session's tabs; nothing was released.",
       );
     }
+    const releasedAgent = state.agent || "";
     const result = await releaseTabs(session, releaseScope(session, state), {
       closeOpened,
     });
+    if (releasedAgent) {
+      let ownRemaining = 0;
+      for (const s of session.tabs.values()) {
+        if ((s.agent || "") === releasedAgent) {
+          ownRemaining += 1;
+        }
+      }
+      const otherRemaining = session.tabs.size - ownRemaining;
+      return Object.assign({ ok: true }, result, {
+        tabs_still_held: ownRemaining,
+        ...(otherRemaining > 0
+          ? { other_agents_tabs_held: otherRemaining }
+          : {}),
+      });
+    }
     return Object.assign({ ok: true }, result, {
       tabs_still_held: session.tabs.size,
+    });
+  }
+  if (targetAgent) {
+    const owned = [...session.tabs.values()].filter(
+      (s) => (s.agent || "") === targetAgent,
+    );
+    const result = await releaseTabs(session, owned, { closeOpened });
+    const otherRemaining = session.tabs.size;
+    return Object.assign({ ok: true }, result, {
+      tabs_still_held: 0,
+      ...(otherRemaining > 0 ? { other_agents_tabs_held: otherRemaining } : {}),
     });
   }
   const result = await standDown(session, { closeOpened });
@@ -5372,11 +5503,24 @@ async function enableChildFrameDomains(tabId, sessionId) {
   if (!sessionId) {
     return;
   }
+  const changesShim = domChangesScript();
   await Promise.all([
     sendCdp(tabId, "DOM.enable", {}, sessionId).catch(() => {}),
     sendCdp(tabId, "Accessibility.enable", {}, sessionId).catch(() => {}),
     sendCdp(tabId, "Page.enable", {}, sessionId).catch(() => {}),
     sendCdp(tabId, "Runtime.enable", {}, sessionId).catch(() => {}),
+    sendCdp(
+      tabId,
+      "Page.addScriptToEvaluateOnNewDocument",
+      { source: changesShim },
+      sessionId,
+    ).catch(() => {}),
+    sendCdp(
+      tabId,
+      "Runtime.evaluate",
+      { expression: changesShim, returnByValue: true },
+      sessionId,
+    ).catch(() => {}),
     sendCdp(
       tabId,
       "Target.setAutoAttach",
@@ -5481,23 +5625,168 @@ async function resolveFrameTarget(session, tabId, rawFrameId) {
   );
 }
 
-async function scrollFrameOwnerIntoView(tabId, frameId) {
+function enforceFrameOriginPolicy(frameTarget, args) {
+  const framePolicy = mergeOriginPolicies(
+    managedOriginPolicy,
+    args && args.origin_policy,
+  );
+  if (!framePolicy.active) {
+    return;
+  }
+  const frameUrl =
+    (frameTarget.child && frameTarget.child.url) ||
+    (frameTarget.frame && frameTarget.frame.url) ||
+    "";
+  if (frameUrl && /^https?:\/\//i.test(frameUrl)) {
+    const denied = checkOriginPolicy(frameUrl, framePolicy);
+    if (denied) {
+      throw new Error(denied);
+    }
+  }
+}
+
+// Build the ancestor chain [{ frameId, ownerSessionId }, ...] from the target OOPIF up to the
+// top-level document (innermost first), bounded to guard against malformed parent cycles.
+function frameChainToRoot(tab, frameId) {
+  const chain = [];
+  const seen = new Set();
+  let cur = frameId;
+  while (cur && !seen.has(cur) && chain.length < 16) {
+    seen.add(cur);
+    const child = tab.childSessions.get(cur);
+    const parentId = (child && child.parentFrameId) || "";
+    const parentChild = parentId ? tab.childSessions.get(parentId) : null;
+    const ownerSessionId =
+      parentChild && parentChild.sessionId ? parentChild.sessionId : null;
+    chain.push({ frameId: cur, ownerSessionId });
+    if (!parentChild) {
+      break;
+    }
+    cur = parentId;
+  }
+  return chain;
+}
+
+// Read the content box of the <iframe> element owning `childFrameId` in `ownerSessionId`, in
+// the owner session's visual-viewport CSS pixels.
+async function frameOwnerBox(tabId, ownerSessionId, childFrameId) {
+  try {
+    const owner = await sendCdp(
+      tabId,
+      "DOM.getFrameOwner",
+      { frameId: childFrameId },
+      ownerSessionId,
+    );
+    const backendNodeId = owner && owner.backendNodeId;
+    if (typeof backendNodeId !== "number") {
+      return null;
+    }
+    const model = await sendCdp(
+      tabId,
+      "DOM.getBoxModel",
+      { backendNodeId },
+      ownerSessionId,
+    );
+    const quad = model && model.model && model.model.content;
+    if (!quad || quad.length < 8) {
+      return null;
+    }
+    const xs = [quad[0], quad[2], quad[4], quad[6]];
+    const ys = [quad[1], quad[3], quad[5], quad[7]];
+    const left = Math.min(...xs);
+    const top = Math.min(...ys);
+    const right = Math.max(...xs);
+    const bottom = Math.max(...ys);
+    return {
+      left,
+      top,
+      right,
+      bottom,
+      width: Math.max(0, right - left),
+      height: Math.max(0, bottom - top),
+    };
+  } catch (_e) {
+    return null;
+  }
+}
+
+// Walk the OOPIF ancestor chain to obtain both the cumulative top-level viewport offset and
+// every enclosing iframe's content box (innermost first) for coordinate translation and clipping.
+async function resolveFrameViewportOffset(tab, tabId, frameId) {
+  const chain = frameChainToRoot(tab, frameId);
+  if (chain.length === 0) {
+    return { ok: false, x: 0, y: 0, boxes: [] };
+  }
+  const boxes = [];
+  let x = 0;
+  let y = 0;
+  for (const step of chain) {
+    const box = await frameOwnerBox(tabId, step.ownerSessionId, step.frameId);
+    if (!box) {
+      return { ok: false, x: 0, y: 0, boxes: [] };
+    }
+    boxes.push(box);
+    x += box.left;
+    y += box.top;
+  }
+  return { ok: true, x, y, boxes };
+}
+
+// Translate an element's CSS quad from its innermost OOPIF viewport through each enclosing
+// iframe content box into top-level visual-viewport CSS coordinates, returning null if clipped
+// completely outside any ancestor iframe viewport.
+function translateQuadToTopViewport(quad, boxes) {
+  const xs = [quad[0], quad[2], quad[4], quad[6]];
+  const ys = [quad[1], quad[3], quad[5], quad[7]];
+  let left = Math.min(...xs);
+  let top = Math.min(...ys);
+  let right = Math.max(...xs);
+  let bottom = Math.max(...ys);
+  for (const box of boxes) {
+    left = Math.max(0, left);
+    top = Math.max(0, top);
+    right = Math.min(box.width, right);
+    bottom = Math.min(box.height, bottom);
+    if (right <= left || bottom <= top) {
+      return null;
+    }
+    left += box.left;
+    right += box.left;
+    top += box.top;
+    bottom += box.top;
+  }
+  return [left, top, right, top, right, bottom, left, bottom];
+}
+
+async function scrollFrameOwnerIntoView(tab, tabId, frameId) {
   if (!frameId) {
     return;
   }
-  try {
-    const owner = await sendCdp(tabId, "DOM.getFrameOwner", { frameId }, null);
-    const backendNodeId = owner && owner.backendNodeId;
-    if (typeof backendNodeId === "number") {
-      await sendCdp(
+  const chain = tab
+    ? frameChainToRoot(tab, frameId)
+    : [{ frameId, ownerSessionId: null }];
+  // Scroll outermost iframe first, then nested iframes inward so each child owner is reachable.
+  for (let i = chain.length - 1; i >= 0; i -= 1) {
+    const step = chain[i];
+    try {
+      const owner = await sendCdp(
         tabId,
-        "DOM.scrollIntoViewIfNeeded",
-        { backendNodeId },
-        null,
-      ).catch(() => {});
+        "DOM.getFrameOwner",
+        { frameId: step.frameId },
+        step.ownerSessionId,
+      );
+      const backendNodeId = owner && owner.backendNodeId;
+      if (typeof backendNodeId === "number") {
+        await sendCdp(
+          tabId,
+          "DOM.scrollIntoViewIfNeeded",
+          { backendNodeId },
+          step.ownerSessionId,
+        ).catch(() => {});
+      }
+    } catch (_e) {
+      // Frame may have detached or belong to an unattached intermediate frame.
     }
-  } catch (_e) {
-    // Nested OOPIFs may belong to a child session rather than the root document.
   }
 }
 
@@ -5580,6 +5869,7 @@ async function enableSessionDomains(session, state) {
       },
       null,
     ).catch(() => {}),
+    ensurePresenceCss(tabId),
   ]);
 }
 
@@ -5821,7 +6111,7 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
       const parentFrameId =
         source.sessionId && tab.sessionToFrame.has(source.sessionId)
           ? tab.sessionToFrame.get(source.sessionId)
-          : "";
+          : tab.mainFrameId || "";
       const url = typeof targetInfo.url === "string" ? targetInfo.url : "";
       tab.childSessions.set(frameId, {
         sessionId: childSessionId,
@@ -5831,6 +6121,8 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
         url,
         origin: originOf(url),
         domEpoch: 0,
+        spaNavCount: 0,
+        presenceCssEpoch: -1,
         lastSnapshotEpoch: null,
       });
       tab.sessionToFrame.set(childSessionId, frameId);
@@ -5882,13 +6174,22 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
           !params.frame ||
           !params.frame.parentId ||
           params.frame.id === childFrameId);
-      if (childTopNav || method === "Page.navigatedWithinDocument") {
+      if (childTopNav) {
         child.domEpoch += 1;
         child.lastSnapshotEpoch = null;
         const nextUrl =
           (params && params.frame && params.frame.url) ||
           (params && params.url) ||
           "";
+        if (typeof nextUrl === "string" && nextUrl) {
+          child.url = nextUrl;
+          child.origin = originOf(nextUrl);
+        }
+      } else if (method === "Page.navigatedWithinDocument") {
+        // Same-document pushState/hash navigation in an OOPIF keeps the same DOM and
+        // backendNodeIds; update the cached URL without invalidating live refs.
+        child.spaNavCount = (child.spaNavCount || 0) + 1;
+        const nextUrl = (params && params.url) || "";
         if (typeof nextUrl === "string" && nextUrl) {
           child.url = nextUrl;
           child.origin = originOf(nextUrl);
@@ -6267,67 +6568,74 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
     }).catch((e) => recordFetchError(tab, e));
     return;
   }
-  // A navigation ends the page an armed response was meant for; drop it so an accept armed
-  // for page A cannot auto-confirm page B's first dialog. Cover both a real document swap
-  // (top-frame Page.frameNavigated) and a client-side/SPA route change
-  // (Page.navigatedWithinDocument). A beforeunload for the navigation itself fires BEFORE the
-  // commit, so an arm meant for it is still honored.
+  // A real document swap (top-frame Page.frameNavigated) replaces the renderer document and
+  // restarts backendNodeIds, so every prior ref must be retired. By contrast, a same-document
+  // SPA route change (Page.navigatedWithinDocument, i.e. history.pushState/replaceState/hash)
+  // keeps the same document and backendNodeIds: clear the snapshot cache and record the SPA
+  // navigation so `changes` reports `dom: "some"` + `url`, while keeping attached refs alive.
   const topFrameNav =
     method === "Page.frameNavigated" &&
     params &&
     params.frame &&
     !params.frame.parentId;
-  if (topFrameNav || method === "Page.navigatedWithinDocument") {
-    tab.domEpoch++; // the document/route changed: any prior ref_index is stale
+  if (method === "Page.navigatedWithinDocument") {
+    tab.spaNavCount = (tab.spaNavCount || 0) + 1;
     tab.lastCapture = null;
-    tab.presenceKey = null;
     tab.pendingDialogPolicy = null;
-    if (topFrameNav) {
-      tab.storageContext = null;
-      tab.childSessions.clear();
-      tab.sessionToFrame.clear();
-      tab.dirtyChildObjectGroups.clear();
-      // A new document: any in-flight request from the old page is moot -- reset so a request
-      // that never reported completion cannot keep network_idle from ever resolving.
-      tab.inflightRequests.clear();
-      // A request the old document started and that never answered will never answer now, so its
-      // pending entry would sit in the map for the life of the session and be counted as in
-      // flight for ever. Anything that DID answer was already logged when its response arrived,
-      // including the document request that caused this navigation. The completed log is kept:
-      // what the last page loaded is still true, and every entry names its own URL.
-      tab.networkPending.clear();
-      tab.lastNetworkActivityMs = Date.now();
-      // Armed HTTP-auth credentials were meant for the page being left; disarm them and disable
-      // Fetch interception so the new document does not pay urlPattern:"*" overhead or leak creds.
-      tab.httpAuthCreds = null;
-      tab.authAttempted.clear();
-      if (tab.fetchEnabled) {
-        tab.fetchEnabled = false;
-        void sendCdp(source.tabId, "Fetch.disable").catch(() => {});
-      }
-      // Release any keys held via browser_press_key(state:"down") before navigation clears them.
-      if (tab.heldKeys && tab.heldKeys.size > 0) {
-        for (const heldKey of tab.heldKeys.values()) {
-          void sendCdp(
-            source.tabId,
-            "Input.dispatchKeyEvent",
-            Object.assign(
-              { type: "keyUp" },
-              keyEventBase(heldKey.def, heldKey.modifiers),
-            ),
-          ).catch(() => {});
-        }
-        tab.heldKeys.clear();
-      }
-      // A file input the old document asked to fill is gone with it.
-      tab.fileChooser = null;
-      // The new document draws its own frame as it is created (enableSessionDomains). Re-drawing
-      // from here raced it, landing in the old document or before the new one could take it.
-      return;
-    }
     // An in-document route change keeps the document, but a framework re-rendering the page may
     // have taken the frame with it.
     void refreshControlPresence(source.tabId, true);
+    return;
+  }
+  if (topFrameNav) {
+    tab.domEpoch++; // the document changed: any prior ref_index is stale
+    tab.lastCapture = null;
+    tab.presenceKey = null;
+    tab.presenceCssEpoch = -1;
+    tab.pendingDialogPolicy = null;
+    tab.mainFrameId = params.frame.id ? String(params.frame.id) : "";
+    tab.storageContext = null;
+    tab.childSessions.clear();
+    tab.sessionToFrame.clear();
+    tab.dirtyChildObjectGroups.clear();
+    // A new document: any in-flight request from the old page is moot -- reset so a request
+    // that never reported completion cannot keep network_idle from ever resolving.
+    tab.inflightRequests.clear();
+    // A request the old document started and that never answered will never answer now, so its
+    // pending entry would sit in the map for the life of the session and be counted as in
+    // flight for ever. Anything that DID answer was already logged when its response arrived,
+    // including the document request that caused this navigation. The completed log is kept:
+    // what the last page loaded is still true, and every entry names its own URL.
+    tab.networkPending.clear();
+    tab.lastNetworkActivityMs = Date.now();
+    // Armed HTTP-auth credentials were meant for the page being left; disarm them and disable
+    // Fetch interception so the new document does not pay urlPattern:"*" overhead or leak creds.
+    tab.httpAuthCreds = null;
+    tab.authAttempted.clear();
+    if (tab.fetchEnabled) {
+      tab.fetchEnabled = false;
+      void sendCdp(source.tabId, "Fetch.disable").catch(() => {});
+    }
+    // Release any keys held via browser_press_key(state:"down") before navigation clears them.
+    if (tab.heldKeys && tab.heldKeys.size > 0) {
+      for (const heldKey of tab.heldKeys.values()) {
+        void sendCdp(
+          source.tabId,
+          "Input.dispatchKeyEvent",
+          Object.assign(
+            { type: "keyUp" },
+            keyEventBase(heldKey.def, heldKey.modifiers),
+          ),
+        ).catch(() => {});
+      }
+      tab.heldKeys.clear();
+    }
+    // A file input the old document asked to fill is gone with it.
+    tab.fileChooser = null;
+    // Inject extension overlay CSS (CSP-exempt, top-frame only) into the new document.
+    void ensurePresenceCss(source.tabId);
+    // The new document draws its own frame as it is created (enableSessionDomains). Re-drawing
+    // from here raced it, landing in the old document or before the new one could take it.
     return;
   }
   if (method !== "Page.javascriptDialogOpening") {
@@ -6441,8 +6749,8 @@ function requireSnapshotTab(session, tabId, frameId = "") {
   }
   if (tab.domEpoch !== tab.lastSnapshotEpoch) {
     throw new Error(
-      "The page changed since the last snapshot; call browser_snapshot again before " +
-        "acting on an element.",
+      "The page changed since the last capture; call browser_find or browser_snapshot again " +
+        "before acting on an element.",
     );
   }
 }
@@ -6690,11 +6998,31 @@ async function viewportAndChangesState(tabId) {
   return { shown, pageChange };
 }
 
-async function handleListFrames(session, tabId) {
+function collectFrameParentMap(tree, map) {
+  if (!tree || !tree.frame) {
+    return;
+  }
+  const id = String(tree.frame.id || "");
+  for (const child of tree.childFrames || []) {
+    if (child && child.frame && child.frame.id) {
+      map.set(String(child.frame.id), id);
+    }
+    collectFrameParentMap(child, map);
+  }
+}
+
+async function handleListFrames(session, tabId, args) {
   await ensureAttached(session, tabId);
   const tab = tabStateOf(session, tabId);
   const rootRes = await sendCdp(tabId, "Page.getFrameTree", {}, null);
   const rootTree = rootRes && rootRes.frameTree ? rootRes.frameTree : null;
+  const mainFrameId =
+    rootTree && rootTree.frame && rootTree.frame.id
+      ? String(rootTree.frame.id)
+      : "";
+  if (mainFrameId) {
+    tab.mainFrameId = mainFrameId;
+  }
   const childTrees = new Map();
   if (tab.childSessions.size > 0) {
     const entries = [...tab.childSessions.entries()];
@@ -6713,16 +7041,29 @@ async function handleListFrames(session, tabId) {
       }
     }
   }
+  const parentMap = new Map();
+  collectFrameParentMap(rootTree, parentMap);
+  for (const tree of childTrees.values()) {
+    collectFrameParentMap(tree, parentMap);
+  }
+  for (const [frameId, child] of tab.childSessions) {
+    if (!child.parentFrameId) {
+      child.parentFrameId = parentMap.get(frameId) || mainFrameId || "";
+    }
+  }
+  const fullUrls = Boolean(args && args.full_urls === true);
   const listed = flattenFrameTree(
     rootTree,
     tab.childSessions,
     childTrees,
     MAX_LIST_FRAMES,
+    { fullUrls },
   );
   return {
     frames: listed.frames,
     count: listed.count,
     ...(listed.truncated ? { truncated: true } : {}),
+    ...(listed.urlsShortened ? { urls_shortened: true } : {}),
   };
 }
 
@@ -6747,7 +7088,19 @@ async function captureOopifSnapshot(session, tab, frameTarget) {
   );
   const boundsByBackend = buildBoundsMap(snapshot);
   const wiredByBackend = buildActionableMap(snapshot);
-  const built = buildNodes(axTree, boundsByBackend, wiredByBackend);
+  const placeholderByBackend = buildPlaceholderMap(snapshot);
+  const hrefByBackend = buildHrefMap(snapshot);
+  const mainBackends = mainDocumentBackends(snapshot);
+  const viewportArg =
+    shown && shown.ok ? { rect: visibleRect(shown), mainBackends } : null;
+  const built = buildNodes(
+    axTree,
+    boundsByBackend,
+    wiredByBackend,
+    viewportArg,
+    placeholderByBackend,
+    hrefByBackend,
+  );
   const extracted = extractSnapshotMediaAndFileInputs(snapshot, built.nodes);
   const nodes =
     extracted !== null
@@ -6760,7 +7113,7 @@ async function captureOopifSnapshot(session, tab, frameTarget) {
   const truncated =
     built.truncated || Boolean(extracted && extracted.truncated);
   if (shown && shown.ok) {
-    markOffscreen(nodes, mainDocumentBackends(snapshot), visibleRect(shown));
+    markOffscreen(nodes, mainBackends, visibleRect(shown));
   }
   for (let i = 0; i < nodes.length; i += 1) {
     delete nodes[i].bounds;
@@ -6792,8 +7145,10 @@ async function captureOopifSnapshot(session, tab, frameTarget) {
     child.url ||
     "";
   const frameTitle =
+    (shown && shown.ok && shown.title) ||
+    axRootTitle(axTree) ||
     (frameTree && frameTree.frameTree && frameTree.frameTree.frame.name) ||
-    frameUrl;
+    "";
   return {
     frameId,
     url: frameUrl,
@@ -6831,7 +7186,16 @@ async function captureSameProcessFrameSnapshot(session, tab, frameTarget) {
   const snapshot = filterSnapshotToFrame(rawSnapshot, frameId);
   const boundsByBackend = buildBoundsMap(snapshot);
   const wiredByBackend = buildActionableMap(snapshot);
-  const built = buildNodes(axTree, boundsByBackend, wiredByBackend);
+  const placeholderByBackend = buildPlaceholderMap(snapshot);
+  const hrefByBackend = buildHrefMap(snapshot);
+  const built = buildNodes(
+    axTree,
+    boundsByBackend,
+    wiredByBackend,
+    null,
+    placeholderByBackend,
+    hrefByBackend,
+  );
   const extracted = extractSnapshotMediaAndFileInputs(snapshot, built.nodes);
   const nodes =
     extracted !== null
@@ -6855,7 +7219,7 @@ async function captureSameProcessFrameSnapshot(session, tab, frameTarget) {
   return {
     frameId,
     url: (frame && frame.url) || info.url,
-    title: (frame && frame.name) || info.title,
+    title: axRootTitle(axTree) || (frame && frame.name) || "",
     nodes,
     truncated,
     iframesOmitted: false,
@@ -6955,7 +7319,20 @@ async function captureSnapshot(session, tabId, args) {
   const { shown, pageChange } = vpAndChanges;
   const boundsByBackend = buildBoundsMap(snapshot);
   const wiredByBackend = buildActionableMap(snapshot);
-  const built = buildNodes(axTree, boundsByBackend, wiredByBackend);
+  const placeholderByBackend = buildPlaceholderMap(snapshot);
+  const hrefByBackend = buildHrefMap(snapshot);
+  const mainBackends = mainDocumentBackends(snapshot);
+  const viewportArg = shown.ok
+    ? { rect: visibleRect(shown), mainBackends }
+    : null;
+  const built = buildNodes(
+    axTree,
+    boundsByBackend,
+    wiredByBackend,
+    viewportArg,
+    placeholderByBackend,
+    hrefByBackend,
+  );
   const extracted = extractSnapshotMediaAndFileInputs(snapshot, built.nodes);
   let nodes;
   let truncated;
@@ -6991,7 +7368,7 @@ async function captureSnapshot(session, tabId, args) {
   // filter, browser_find's ordering and the elision of long outlines read these. A capture whose
   // viewport could not be read carries none, and is read as an older extension's.
   if (shown.ok) {
-    markOffscreen(nodes, mainDocumentBackends(snapshot), visibleRect(shown));
+    markOffscreen(nodes, mainBackends, visibleRect(shown));
   }
   // Zero-area nodes were already filtered in axNodeToCapture and offscreen status was already
   // computed above; stripping `bounds` cuts ~45% of wire JSON serialized over native messaging.
@@ -7137,6 +7514,7 @@ async function handleRead(session, tabId, args) {
       offset,
       maxChars,
       PRESENCE_IDS,
+      Boolean(args && args.all === true),
     ];
     let contextId;
     if (frameTarget && frameTarget.sameProcess && scope !== "ref") {
@@ -7220,19 +7598,28 @@ async function handleRead(session, tabId, args) {
       prefetchedInfo && tab.domEpoch === startEpoch
         ? prefetchedInfo
         : await tabInfo(tabId);
-    const frameUrl =
-      (frameTarget && frameTarget.child && frameTarget.child.url) ||
-      (frameTarget && frameTarget.frame && frameTarget.frame.url) ||
-      info.url;
-    return {
+    const isSubframe = Boolean(frameTarget && !frameTarget.isRoot);
+    const frameUrl = isSubframe
+      ? (typeof value.url === "string" && value.url) ||
+        (frameTarget.child && frameTarget.child.url) ||
+        (frameTarget.frame && frameTarget.frame.url) ||
+        info.url
+      : info.url;
+    const frameTitle = isSubframe
+      ? typeof value.title === "string"
+        ? value.title
+        : ""
+      : info.title;
+    const effectiveScope = isSubframe && scope === "page" ? "frame" : scope;
+    const reply = {
       format,
       content: value.content,
       truncated: value.total > offset + value.content.length,
       offset,
       total: value.total,
-      scope,
+      scope: effectiveScope,
       url: frameUrl,
-      title: info.title,
+      title: frameTitle,
       ...(frameTarget && frameTarget.frameId
         ? { frame_id: frameTarget.frameId }
         : {}),
@@ -7240,6 +7627,28 @@ async function handleRead(session, tabId, args) {
       omittedFrames: frames.omittedFrames,
       omittedFramesTruncated: frames.omittedFramesTruncated,
     };
+    if (typeof value.matched === "number") {
+      reply.matched = value.matched;
+      if (typeof value.visible_matched === "number") {
+        reply.visible_matched = value.visible_matched;
+      }
+    }
+    if (value.closed_shadow_roots_possible === true) {
+      reply.shadow_roots_closed_possible = true;
+    }
+    if (
+      format === "text" &&
+      (value.total === 0 || (scope === "main" && value.total < 40)) &&
+      (value.total === 0 ||
+        tab.inflightRequests.size > 0 ||
+        (value.readyState && value.readyState !== "complete"))
+    ) {
+      reply.note =
+        scope === "main"
+          ? "Main region is empty or minimal; the page may still be rendering (try browser_wait_for)."
+          : "Page text is empty; the page may still be rendering (try browser_wait_for).";
+    }
+    return reply;
   };
   if (frameTarget && frameTarget.sessionId) {
     return await withFrameSession(
@@ -7274,8 +7683,8 @@ async function viewportState(tabId) {
   const res = await sendCdp(tabId, "Runtime.evaluate", {
     expression:
       "({dpr: window.devicePixelRatio, sx: window.scrollX, sy: window.scrollY, href: location.href," +
-      " iw: window.innerWidth, ih: window.innerHeight, vs: visualViewport.scale," +
-      " vl: visualViewport.offsetLeft, vt: visualViewport.offsetTop})",
+      " title: document.title, iw: window.innerWidth, ih: window.innerHeight," +
+      " vs: visualViewport.scale, vl: visualViewport.offsetLeft, vt: visualViewport.offsetTop})",
     returnByValue: true,
   }).catch(() => null);
   const v = res && res.result && res.result.value ? res.result.value : null;
@@ -7306,6 +7715,7 @@ async function viewportState(tabId) {
       scrollX: 0,
       scrollY: 0,
       href: "",
+      title: "",
       width: 0,
       height: 0,
     };
@@ -7319,6 +7729,7 @@ async function viewportState(tabId) {
     scrollX: v.sx,
     scrollY: v.sy,
     href: v.href,
+    title: typeof v.title === "string" ? v.title : "",
     width: Math.round(v.iw),
     height: Math.round(v.ih),
   };
@@ -7552,6 +7963,62 @@ async function captureScreenshotWithFrames(tabId, params) {
   return forced.value;
 }
 
+// Resolve the element's top-level viewport quad for browser_screenshot ref=..., translating
+// OOPIF element coordinates through any enclosing iframe owners so Page.captureScreenshot
+// always runs on the top-level target instead of failing inside a child OOPIF session.
+async function resolveScreenshotZoomQuad(session, tab, tabId, args) {
+  const requestedFrame =
+    args && typeof args.frame_id === "string" ? args.frame_id.trim() : "";
+  if (requestedFrame) {
+    const frameTarget = await resolveFrameTarget(
+      session,
+      tabId,
+      requestedFrame,
+    );
+    enforceFrameOriginPolicy(frameTarget, args);
+    if (frameTarget.sessionId) {
+      requireSnapshotTab(session, tabId, frameTarget.frameId);
+      const localQuad = await withFrameSession(
+        tab,
+        frameTarget.sessionId,
+        frameTarget.frameId,
+        () => boxModelQuad(tabId, args.backendNodeId),
+      );
+      if (!localQuad) {
+        throw new Error(
+          "The element is not laid out (hidden or gone); take a fresh snapshot.",
+        );
+      }
+      const offset = await resolveFrameViewportOffset(
+        tab,
+        tabId,
+        frameTarget.frameId,
+      );
+      if (!offset.ok) {
+        throw new Error(
+          "Could not locate the element's iframe in the page viewport; take a fresh snapshot.",
+        );
+      }
+      const topQuad = translateQuadToTopViewport(localQuad, offset.boxes);
+      if (!topQuad) {
+        throw new Error(
+          "The element is off screen; bring it into view (browser_reveal or browser_scroll) " +
+            "and zoom again.",
+        );
+      }
+      return topQuad;
+    }
+  }
+  requireSnapshotTab(session, tabId);
+  const quad = await boxModelQuad(tabId, args.backendNodeId);
+  if (!quad) {
+    throw new Error(
+      "The element is not laid out (hidden or gone); take a fresh snapshot.",
+    );
+  }
+  return quad;
+}
+
 async function handleScreenshot(session, tabId, args) {
   const tab = tabStateOf(session, tabId);
   await ensureAttached(session, tabId);
@@ -7567,13 +8034,7 @@ async function handleScreenshot(session, tabId, args) {
   // a read-only tool), so an element off screen is reported as such rather than scrolled to.
   let zoomQuad = null;
   if (request.byRef) {
-    requireSnapshotTab(session, tabId);
-    zoomQuad = await boxModelQuad(tabId, args.backendNodeId);
-    if (!zoomQuad) {
-      throw new Error(
-        "The element is not laid out (hidden or gone); take a fresh snapshot.",
-      );
-    }
+    zoomQuad = await resolveScreenshotZoomQuad(session, tab, tabId, args);
   }
   // Run independent pre-capture queries in parallel (layout metrics, viewport state, tab info,
   // and hiding the control overlay) to eliminate 2-3 serial round-trips before rasterization.
@@ -7811,6 +8272,23 @@ async function handleScreenshot(session, tabId, args) {
           outputMime,
           request.quality / 100,
         );
+        const clippedEdges = [];
+        if (zoomQuad) {
+          const viewW = capturedSize.width * k;
+          const viewH = capturedSize.height * k;
+          if (region.y < -1) {
+            clippedEdges.push("top");
+          }
+          if (region.y + region.height > viewH + 1) {
+            clippedEdges.push("bottom");
+          }
+          if (region.x < -1) {
+            clippedEdges.push("left");
+          }
+          if (region.x + region.width > viewW + 1) {
+            clippedEdges.push("right");
+          }
+        }
         zoom = {
           x: Math.round(crop.x * k),
           y: Math.round(crop.y * k),
@@ -7818,6 +8296,9 @@ async function handleScreenshot(session, tabId, args) {
           height: Math.round(crop.height * k),
           pixels_per_screenshot_pixel:
             Math.round((shaped.width / (crop.width * k)) * 100) / 100,
+          ...(clippedEdges.length > 0
+            ? { clipped: true, clipped_edges: clippedEdges }
+            : {}),
         };
       } else if (presentation) {
         shaped = {
@@ -8101,90 +8582,102 @@ async function resolveActionTarget(
 // comes from presenceLook below: the colour from a fixed table, the label from the agent or client
 // name the server already stripped to printable text, and it reaches the page only as a JSON
 // string literal assigned to textContent, never as markup or code.
+function presenceColorNameFor(tabId) {
+  const held = tabId === null ? null : holderOf(tabId);
+  if (!held) {
+    return "pink";
+  }
+  if (held.session.idle) {
+    return "grey";
+  }
+  const color = agentColor(held.session, held.tab.agent);
+  return GROUP_COLOR_HEX[color] ? color : "pink";
+}
+
+// Inject the static presence overlay stylesheet via chrome.scripting.insertCSS (top frame only,
+// exempt from page Content-Security-Policy style-src directives), cached once per document epoch.
+async function ensurePresenceCss(tabId) {
+  if (!chrome.scripting || typeof chrome.scripting.insertCSS !== "function") {
+    return;
+  }
+  const held = holderOf(tabId);
+  if (held && held.tab.presenceCssEpoch === held.tab.domEpoch) {
+    return;
+  }
+  try {
+    await Promise.resolve(
+      chrome.scripting.insertCSS({
+        target: { tabId, allFrames: false },
+        css: PRESENCE_OVERLAY_CSS,
+      }),
+    );
+    if (held) {
+      held.tab.presenceCssEpoch = held.tab.domEpoch;
+    }
+  } catch (_e) {
+    // Restricted URLs (chrome://, Web Store) disallow scripting; skip silently.
+  }
+}
+
 function controlPresenceScript(x, y, look) {
-  const { rgb, hex, label } = look || presenceLook(null);
+  const { label, colorName } = look || presenceLook(null);
+  const safeColor =
+    typeof colorName === "string" && GROUP_COLOR_HEX[colorName]
+      ? colorName
+      : "pink";
   // The arrow's tip is at (2,1) in the 24-unit viewBox, rendered at 24px: scale exactly 1, so the
   // tip is at (2,1) in page pixels and the offset that puts it on the action point is exact
   // rather than the rounding the old 32px render needed.
   const px = (Number.isFinite(x) ? Math.round(x) : 0) - 2;
   const py = (Number.isFinite(y) ? Math.round(y) : 0) - 1;
+  // Top-frame only (never draw inside same-origin child iframes such as ad cards) and zero
+  // inline CSS / <style> tags (strict CSP style-src 'self' / 'none' safe; styling lives in
+  // PRESENCE_OVERLAY_CSS injected via chrome.scripting.insertCSS).
   return (
-    "(function(){" +
-    "function mk(id,tag){var e=document.getElementById(id);if(!e){e=document.createElement(tag);" +
+    "(function(){if(typeof window.top==='object'&&window.top&&window!==window.top){return;}" +
+    "var NS='http://www.w3.org/2000/svg';" +
+    "function mk(id,tag,ns){var e=document.getElementById(id);if(!e){" +
+    "e=ns?document.createElementNS(ns,tag):document.createElement(tag);" +
     "e.id=id;(document.body||document.documentElement).appendChild(e);}" +
-    "e.setAttribute('aria-hidden','true');e.setAttribute('role','presentation');return e;}" +
-    // Keyframes for the cursor halo pulse (injected once).
-    "var st=document.getElementById('" +
-    CONTROL_STYLE_ID +
-    "');" +
-    "if(!st){st=document.createElement('style');st.id='" +
-    CONTROL_STYLE_ID +
-    "';" +
-    "st.textContent='@keyframes chromeControlMcpPulse{0%{transform:scale(.6);opacity:.85}" +
-    "70%{transform:scale(1.6);opacity:0}100%{transform:scale(1.6);opacity:0}}';" +
-    "(document.head||document.documentElement).appendChild(st);}" +
-    // Viewport frame: thin neon border, hollow + pointer-events:none so it never covers content
-    // or intercepts a hit-test.
-    "var f=mk('" +
+    "e.setAttribute('aria-hidden','true');e.setAttribute('role','presentation');" +
+    "e.setAttribute('data-ccm-color'," +
+    JSON.stringify(safeColor) +
+    ");return e;}" +
+    "mk('" +
     CONTROL_FRAME_ID +
-    "','div');" +
-    "f.style.cssText='position:fixed;inset:0;z-index:2147483644;pointer-events:none;" +
-    `border:3px solid rgba(${rgb},.9);box-shadow:inset 0 0 14px rgba(${rgb},.45);` +
-    "border-radius:3px';" +
-    // Badge pill, top-right.
+    "','div',null);" +
     "var b=mk('" +
     CONTROL_BADGE_ID +
-    "','div');" +
-    "b.style.cssText='position:fixed;top:10px;right:12px;z-index:2147483646;pointer-events:none;" +
-    "font:600 11px/1.5 -apple-system,BlinkMacSystemFont,Segoe UI,sans-serif;color:#fff;" +
-    `background:#12001a;border:1px solid ${hex};border-radius:11px;padding:2px 9px;` +
-    `letter-spacing:.07em;box-shadow:0 0 8px rgba(${rgb},.8)';` +
+    "','div',null);" +
     "b.textContent=" +
     JSON.stringify(label) +
     ";" +
-    // Cursor container with a pulsing halo behind a bold neon pointer.
     "var c=mk('" +
     AGENT_CURSOR_ID +
-    "','div');" +
-    "c.style.cssText='position:fixed;left:0;top:0;z-index:2147483647;width:24px;height:24px;" +
-    "pointer-events:none;will-change:transform;" +
-    "transition:transform .12s cubic-bezier(.22,1,.36,1);" +
-    `filter:drop-shadow(0 0 2px ${hex}) drop-shadow(0 0 5px rgba(${rgb},.95)) ` +
-    `drop-shadow(0 0 10px rgba(${rgb},.65))';` +
-    // Built node by node, never through innerHTML. A page that enforces Trusted Types -- YouTube,
-    // Gmail, Google Docs, Chrome's own error pages -- refuses an innerHTML assignment, which threw
-    // here: the cursor was never drawn, and the page's console carried an exception this extension
-    // caused, which browser_console then reported to the agent as the page's own.
-    "var NS='http://www.w3.org/2000/svg';" +
-    "var h=c.firstChild;if(!h||h.nodeName!=='DIV'){" +
+    "','svg',NS);" +
+    "var g=c.firstChild;if(!g||g.nodeName!=='g'){" +
     "while(c.firstChild){c.removeChild(c.firstChild);}" +
-    "h=document.createElement('div');c.appendChild(h);" +
-    "var s=document.createElementNS(NS,'svg');" +
-    "[['width','24'],['height','24'],['viewBox','0 0 24 24']].forEach(function(a){s.setAttribute(a[0],a[1]);});" +
-    "s.style.position='relative';" +
+    "g=document.createElementNS(NS,'g');" +
+    "var h=document.createElementNS(NS,'circle');" +
+    "[['class','ccm-halo'],['cx','6'],['cy','6'],['r','13']].forEach(function(a){h.setAttribute(a[0],a[1]);});" +
     "var p=document.createElementNS(NS,'path');" +
-    "[['d','M2 1 L2 19 L7 14 L10.5 21 L13.6 19.6 L10.1 13 L17 13 Z'],['fill','#ffffff']," +
-    "['stroke','#12001a'],['stroke-width','1.3'],['stroke-linejoin','round']]" +
+    "[['class','ccm-arrow'],['d','M2 1 L2 19 L7 14 L10.5 21 L13.6 19.6 L10.1 13 L17 13 Z']," +
+    "['fill','#ffffff'],['stroke','#12001a'],['stroke-width','1.3'],['stroke-linejoin','round']]" +
     ".forEach(function(a){p.setAttribute(a[0],a[1]);});" +
-    "s.appendChild(p);c.appendChild(s);}" +
-    // The halo is re-coloured on every draw, so a tab moved to another agent's group follows it.
-    "h.style.cssText='position:absolute;left:-7px;top:-7px;width:26px;height:26px;" +
-    `border-radius:50%;background:radial-gradient(circle,rgba(${rgb},.55),rgba(${rgb},0) 70%);` +
-    "animation:chromeControlMcpPulse 1.6s ease-out infinite';" +
-    // The point is in the visual viewport's coordinates and position:fixed in the layout
-    // viewport's; they differ by the pinch's offset.
+    "g.appendChild(h);g.appendChild(p);c.appendChild(g);}" +
     "var v=window.visualViewport||{offsetLeft:0,offsetTop:0};" +
-    "c.style.transform='translate('+(" +
+    "g.setAttribute('transform','translate('+(" +
     px +
-    "+v.offsetLeft)+'px,'+(" +
+    "+v.offsetLeft)+','+(" +
     py +
-    "+v.offsetTop)+'px)';})();"
+    "+v.offsetTop)+')');})();"
   );
 }
 
 // How a held tab's frame and badge look: its group's colour and its agent's (or client's) name.
 function presenceLook(tabId) {
   const held = tabId === null ? null : holderOf(tabId);
+  const colorName = presenceColorNameFor(tabId);
   const hex = tabId === null ? GROUP_COLOR_HEX.pink : presenceColorFor(tabId);
   const label = held
     ? hostLabel(held.session.hub, held.tab.agent, held.session.label)
@@ -8192,7 +8685,7 @@ function presenceLook(tabId) {
   const rgb = [1, 3, 5]
     .map((at) => parseInt(hex.slice(at, at + 2), 16))
     .join(",");
-  return { rgb, hex, label };
+  return { rgb, hex, label, colorName };
 }
 
 // Where a held tab's cursor is, so a redraw puts it back where it was.
@@ -8207,7 +8700,8 @@ function cursorOf(tabId) {
 function presenceOnNewDocumentScript(tabId) {
   const cursor = cursorOf(tabId);
   return (
-    "(function(){var draw=function(){" +
+    "(function(){if(typeof window.top==='object'&&window.top&&window!==window.top){return;}" +
+    "var draw=function(){" +
     controlPresenceScript(cursor.x, cursor.y, presenceLook(tabId)) +
     "};if(document.readyState==='loading'){" +
     "document.addEventListener('DOMContentLoaded',draw,{once:true});}else{draw();}})();"
@@ -8273,14 +8767,17 @@ async function refreshControlPresence(tabId, force = false) {
   if (!force && held && key !== null && held.tab.presenceKey === key) {
     return;
   }
-  await sendCdp(
-    tabId,
-    "Runtime.evaluate",
-    {
-      expression: controlPresenceScript(cursor.x, cursor.y, look),
-    },
-    null,
-  ).catch(() => {});
+  await Promise.all([
+    ensurePresenceCss(tabId),
+    sendCdp(
+      tabId,
+      "Runtime.evaluate",
+      {
+        expression: controlPresenceScript(cursor.x, cursor.y, look),
+      },
+      null,
+    ).catch(() => {}),
+  ]);
   setTabControlBadge(tabId, true);
   if (held) {
     held.tab.presenceKey = key;
@@ -8596,7 +9093,30 @@ async function reachablePoint(tabId, backendNodeId) {
   }
 }
 
+async function formatActionCoords(tab, tabId, point) {
+  const localX = Math.round(point.x);
+  const localY = Math.round(point.y);
+  if (!tab || !tab.activeCdpSessionId || !tab.activeFrameId) {
+    return { x: localX, y: localY };
+  }
+  const offset = await resolveFrameViewportOffset(
+    tab,
+    tabId,
+    tab.activeFrameId,
+  );
+  if (offset.ok) {
+    return {
+      x: Math.round(point.x + offset.x),
+      y: Math.round(point.y + offset.y),
+      frame_x: localX,
+      frame_y: localY,
+    };
+  }
+  return { frame_x: localX, frame_y: localY };
+}
+
 async function handleClick(session, tabId, args) {
+  const tab = tabStateOf(session, tabId);
   await ensureAttached(session, tabId);
   requireSnapshotTab(session, tabId);
   const button = mouseButton(args.button);
@@ -8629,19 +9149,40 @@ async function handleClick(session, tabId, args) {
         ">; dismiss the overlay or use browser_js_click.",
     );
   }
+  const coordsPromise = formatActionCoords(tab, tabId, point).catch(() => ({
+    frame_x: Math.round(point.x),
+    frame_y: Math.round(point.y),
+  }));
   await clickAt(tabId, point.x, point.y, { button, clickCount, modifiers });
-  return {
+  const coords = await coordsPromise;
+  const reply = {
     ok: true,
-    x: Math.round(point.x),
-    y: Math.round(point.y),
+    ...coords,
     button,
     click_count: clickCount,
   };
+  if (
+    !tab.activeCdpSessionId &&
+    tab.lastShot &&
+    !tab.lastShot.fullPage &&
+    tab.lastShot.tabId === tabId
+  ) {
+    const perCss =
+      tab.lastShot.dpr *
+      tab.lastShot.scale *
+      (tab.lastShot.factor > 0 ? tab.lastShot.factor : 1);
+    if (Number.isFinite(perCss) && Math.abs(perCss - 1) > 0.01) {
+      reply.screenshot_x = Math.round(point.x * perCss);
+      reply.screenshot_y = Math.round(point.y * perCss);
+    }
+  }
+  return reply;
 }
 
 // Move-only pointer over a target so :hover/mouseenter UI (menus, tooltips) reveals; the model
 // then re-snapshots to read what appeared. Optional dwell lets hover-intent JS settle.
 async function handleHover(session, tabId, args) {
+  const tab = tabStateOf(session, tabId);
   await ensureAttached(session, tabId);
   // Not every hoverable thing gets a ref. An <a> with no href, or a <div> with only an
   // onmouseenter handler, has no accessibility role that says "interactable", so the snapshot
@@ -8672,6 +9213,12 @@ async function handleHover(session, tabId, args) {
       flushFrameMs: 35,
     });
   }
+  const coordsPromise = byPoint
+    ? Promise.resolve({ x: Math.round(point.x), y: Math.round(point.y) })
+    : formatActionCoords(tab, tabId, point).catch(() => ({
+        frame_x: Math.round(point.x),
+        frame_y: Math.round(point.y),
+      }));
   // Move the on-page cursor before dispatching mouseMoved so the cursor overlay queues a
   // compositor frame before the pointer event hits the browser InputRouter (avoids software-GPU
   // hover stalls on headless/background tabs).
@@ -8688,7 +9235,8 @@ async function handleHover(session, tabId, args) {
   if (dwell > 0) {
     await pageDelay(tabId, dwell);
   }
-  return { ok: true, x: Math.round(point.x), y: Math.round(point.y) };
+  const coords = await coordsPromise;
+  return { ok: true, ...coords };
 }
 
 // Drag from a source (ref or x,y) to a target (ref or x,y) with interpolated moves so drag
@@ -8918,10 +9466,17 @@ async function handleClickAt(session, tabId, args) {
     clickCount,
     modifiers: parseModifiers(args.modifiers),
   });
+  const roundedSx = Math.round(sx);
+  const roundedSy = Math.round(sy);
+  const cssX = Math.round(point.x);
+  const cssY = Math.round(point.y);
   return {
     ok: true,
-    x: Math.round(sx),
-    y: Math.round(sy),
+    x: roundedSx,
+    y: roundedSy,
+    ...(cssX !== roundedSx || cssY !== roundedSy
+      ? { css_x: cssX, css_y: cssY }
+      : {}),
     button,
     click_count: clickCount,
   };
@@ -8953,6 +9508,70 @@ async function nodeHasFocus(tabId, backendNodeId) {
     return false;
   };
   return (await callOnNode(tabId, objectId, focusFn, [])) === true;
+}
+
+// Detect whether a live typeahead/framework (e.g. Wikipedia's Codex search swap) replaced the
+// target input or moved focus to a different control while typing, so the agent knows why
+// browser_get_value on the old ref will not reflect the full typed string.
+async function detectPostTypeFocusChange(tabId, objectId) {
+  if (!objectId) {
+    return null;
+  }
+  const checkFn = function () {
+    const el = this;
+    const connected = Boolean(el && el.isConnected);
+    let node = document.activeElement;
+    let stillFocused = false;
+    while (node) {
+      if (node === el || (el && el.contains(node))) {
+        stillFocused = true;
+        break;
+      }
+      if (node.shadowRoot && node.shadowRoot.activeElement) {
+        node = node.shadowRoot.activeElement;
+        continue;
+      }
+      break;
+    }
+    if (connected && stillFocused) {
+      return { replaced: false, focus_moved: false };
+    }
+    const c = window.__chrome_control_mcp_changes__;
+    const snap = c ? c.read(true) : null;
+    return {
+      replaced: !connected,
+      focus_moved: !stillFocused,
+      active_focus: snap && snap.focus ? snap.focus : null,
+    };
+  };
+  const post = await callOnNode(tabId, objectId, checkFn, []).catch(() => null);
+  if (!post || typeof post !== "object") {
+    return null;
+  }
+  if (post.replaced !== true && post.focus_moved !== true) {
+    return null;
+  }
+  const activeDesc = post.active_focus
+    ? describeFocus(post.active_focus)
+    : "another element";
+  const out = {};
+  if (post.replaced === true) {
+    out.target_replaced = true;
+    out.note =
+      "Target element was replaced during typing; subsequent keystrokes went to " +
+      activeDesc +
+      ". Take a fresh snapshot to get its ref.";
+  } else {
+    out.focus_moved = true;
+    out.note =
+      "Focus moved off the target element during typing; subsequent keystrokes went to " +
+      activeDesc +
+      ". Take a fresh snapshot to get its ref.";
+  }
+  if (post.active_focus) {
+    out.focused = activeDesc;
+  }
+  return out;
 }
 
 async function handleType(session, tabId, args) {
@@ -9085,7 +9704,16 @@ async function handleType(session, tabId, args) {
     if (shouldSubmit) {
       await dispatchKey(tabId, KEY_DEFS.enter, 0);
     }
-    return { ok: true, typed: text.length, keystroke: true };
+    const shift =
+      !shouldSubmit && text.length > 0
+        ? await detectPostTypeFocusChange(tabId, objectId)
+        : null;
+    return {
+      ok: true,
+      typed: text.length,
+      keystroke: true,
+      ...(shift || {}),
+    };
   }
   const inputWave = [];
   if (shouldDelete) {
@@ -9125,10 +9753,15 @@ async function handleType(session, tabId, args) {
     }
     await Promise.all(inputWave);
   }
+  const shift =
+    !shouldSubmit && text.length > 0
+      ? await detectPostTypeFocusChange(tabId, objectId)
+      : null;
   const reply = {
     ok: true,
     typed: text.length,
     submitted: args.submit === true,
+    ...(shift || {}),
   };
   if (args.clear === true) {
     reply.cleared = true;
@@ -9452,7 +10085,37 @@ async function handleMedia(session, tabId, args) {
   }
   const objectId = await resolveNodeObjectId(tabId, args.backendNodeId);
   const mediaFn = async function (requestedAction, numericValue) {
-    const el = this;
+    let el = this;
+    // Accept a player container ref (e.g. YouTube's "YouTube Video Player" wrapper) when it
+    // encloses a <video> or <audio> element (piercing open shadow roots).
+    if (el && el.tagName !== "VIDEO" && el.tagName !== "AUDIO") {
+      const findMedia = (root) => {
+        if (!root || typeof root.querySelectorAll !== "function") {
+          return [];
+        }
+        const found = Array.prototype.slice.call(
+          root.querySelectorAll("video, audio"),
+        );
+        if (typeof document.createTreeWalker === "function") {
+          const tw = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
+          for (let cur = tw.nextNode(); cur; cur = tw.nextNode()) {
+            if (cur.shadowRoot) {
+              found.push.apply(found, findMedia(cur.shadowRoot));
+            }
+          }
+        }
+        return found;
+      };
+      const nested = findMedia(el);
+      if (nested.length === 1) {
+        el = nested[0];
+      } else if (nested.length > 1) {
+        el =
+          nested.find((m) => !m.paused) ||
+          nested.find((m) => m.readyState > 0) ||
+          nested[0];
+      }
+    }
     if (!el || (el.tagName !== "VIDEO" && el.tagName !== "AUDIO")) {
       return {
         ok: false,
@@ -9590,29 +10253,213 @@ async function selectorPresent(tabId, selector, visibleOnly = false) {
   return val.matched === true;
 }
 
-// Check whether the page's visible text contains `needle` inside the renderer, returning only a
-// boolean over CDP rather than serializing the full document innerText every poll. A failed read
-// throws transientReadError so `absent` never treats an unreadable page as satisfied.
-async function bodyContainsText(tabId, needle) {
+// Check whether visible page text OR visible accessible labels (aria-label/alt/title) match
+// `needle` inside the renderer, piercing open shadow roots and skipping hidden/script subtrees.
+// Optionally scopes to elements matching `selector` (and `visible`), folds case when
+// `caseSensitive` is false, and skips editable controls when `excludeEditable` is true.
+async function bodyContainsText(tabId, needle, opts = {}) {
+  const caseSensitive = opts.caseSensitive !== false;
+  const excludeEditable = opts.excludeEditable === true;
+  const selector =
+    typeof opts.selector === "string" && opts.selector.length > 0
+      ? opts.selector
+      : null;
+  const visibleOnly = opts.visible === true;
+  const checkFn = function (q, cs, exEdit, sel, visOnly) {
+    if (typeof document === "undefined" || !document) {
+      return { transient: true };
+    }
+    const target = cs ? q : q.toLowerCase();
+    const matchesStr = (s) => {
+      if (!s) {
+        return false;
+      }
+      const clean = String(s).replace(/[\u200B-\u200D\uFEFF\u2060]/g, "");
+      return (cs ? clean : clean.toLowerCase()).includes(target);
+    };
+    const isVis = (el) => {
+      if (!el || typeof el.getBoundingClientRect !== "function") {
+        return true;
+      }
+      const r = el.getBoundingClientRect();
+      if (!(r.width > 0 && r.height > 0)) {
+        return false;
+      }
+      if (typeof getComputedStyle === "function") {
+        const st = getComputedStyle(el);
+        if (
+          !st ||
+          st.display === "none" ||
+          st.visibility === "hidden" ||
+          st.visibility === "collapse" ||
+          parseFloat(st.opacity) <= 0
+        ) {
+          return false;
+        }
+      }
+      return true;
+    };
+    const SKIP = {
+      SCRIPT: 1,
+      STYLE: 1,
+      NOSCRIPT: 1,
+      TEMPLATE: 1,
+      HEAD: 1,
+      TITLE: 1,
+      META: 1,
+      LINK: 1,
+    };
+    const isEditableEl = (el) => {
+      if (!el || el.nodeType !== 1) {
+        return false;
+      }
+      const t = String(el.tagName || "").toUpperCase();
+      return (
+        t === "INPUT" ||
+        t === "TEXTAREA" ||
+        Boolean(el.isContentEditable) ||
+        el.getAttribute("contenteditable") === "true" ||
+        el.getAttribute("contenteditable") === ""
+      );
+    };
+    const walkHasText = (node) => {
+      if (!node) {
+        return false;
+      }
+      if (node.nodeType === 3) {
+        return matchesStr(node.nodeValue);
+      }
+      if (node.nodeType === 11) {
+        for (let c = node.firstChild; c; c = c.nextSibling) {
+          if (walkHasText(c)) {
+            return true;
+          }
+        }
+        return false;
+      }
+      if (node.nodeType !== 1) {
+        return false;
+      }
+      const tag = String(node.tagName || "").toUpperCase();
+      if (SKIP[tag] || node.hidden) {
+        return false;
+      }
+      if (exEdit && isEditableEl(node)) {
+        return false;
+      }
+      if (typeof getComputedStyle === "function") {
+        const st = getComputedStyle(node);
+        if (
+          st &&
+          (st.display === "none" ||
+            st.visibility === "hidden" ||
+            st.visibility === "collapse" ||
+            parseFloat(st.opacity) <= 0)
+        ) {
+          return false;
+        }
+      }
+      // Match accessible labels (aria-label / alt / title) on visible elements just like browser_find.
+      if (
+        matchesStr(node.getAttribute("aria-label")) ||
+        matchesStr(node.getAttribute("alt")) ||
+        matchesStr(node.getAttribute("title"))
+      ) {
+        if (isVis(node)) {
+          return true;
+        }
+      }
+      if (node.shadowRoot && walkHasText(node.shadowRoot)) {
+        return true;
+      }
+      for (let c = node.firstChild; c; c = c.nextSibling) {
+        if (walkHasText(c)) {
+          return true;
+        }
+      }
+      return false;
+    };
+    if (sel) {
+      const roots = [];
+      const collect = (r) => {
+        if (!r || typeof r.querySelectorAll !== "function") {
+          return;
+        }
+        const list = r.querySelectorAll(sel);
+        for (let i = 0; i < list.length; i += 1) {
+          if (!visOnly || isVis(list[i])) {
+            roots.push(list[i]);
+          }
+        }
+        if (typeof document.createTreeWalker === "function") {
+          const tw = document.createTreeWalker(r, NodeFilter.SHOW_ELEMENT);
+          for (let cur = tw.nextNode(); cur; cur = tw.nextNode()) {
+            if (cur.shadowRoot) {
+              collect(cur.shadowRoot);
+            }
+          }
+        }
+      };
+      collect(document);
+      for (let i = 0; i < roots.length; i += 1) {
+        if (walkHasText(roots[i])) {
+          return { matched: true };
+        }
+      }
+      return { matched: false };
+    }
+    const root = document.body || document.documentElement;
+    if (!root) {
+      return { matched: false };
+    }
+    if (walkHasText(root)) {
+      return { matched: true };
+    }
+    if (
+      !exEdit &&
+      typeof root.innerText === "string" &&
+      matchesStr(root.innerText)
+    ) {
+      return { matched: true };
+    }
+    return { matched: false };
+  };
   const res = await sendCdp(tabId, "Runtime.evaluate", {
     expression: presenceFreeReadScript(
-      "(document.body ? document.body.innerText : '').includes(" +
+      "(" +
+        checkFn.toString() +
+        ")(" +
         JSON.stringify(needle) +
+        "," +
+        (caseSensitive ? "true" : "false") +
+        "," +
+        (excludeEditable ? "true" : "false") +
+        "," +
+        JSON.stringify(selector) +
+        "," +
+        (visibleOnly ? "true" : "false") +
         ")",
     ),
     returnByValue: true,
   });
-  if (
-    !res ||
-    res.exceptionDetails ||
-    !res.result ||
-    typeof res.result.value !== "boolean"
-  ) {
+  if (res && res.exceptionDetails) {
+    if (selector) {
+      throw new Error("Invalid selector for browser_wait_for: " + selector);
+    }
     throw transientReadError(
       "Could not read the page text; it may be navigating.",
     );
   }
-  return res.result.value;
+  const val = res && res.result ? res.result.value : undefined;
+  if (typeof val === "boolean") {
+    return val;
+  }
+  if (!val || typeof val !== "object" || val.transient) {
+    throw transientReadError(
+      "Could not read the page text; it may be navigating.",
+    );
+  }
+  return val.matched === true;
 }
 
 const WAIT_POLL_BACKOFF_MS = [50, 100, 150, 200];
@@ -9621,14 +10468,17 @@ function parseWaitCondition(spec) {
   const absent = spec.absent === true;
   const text =
     typeof spec.text === "string" && spec.text.length > 0 ? spec.text : null;
+  const caseSensitive = spec.case_sensitive !== false;
+  const excludeEditable = spec.exclude_editable === true;
   const urlSub =
     typeof spec.url_contains === "string" && spec.url_contains.length > 0
       ? spec.url_contains
       : null;
-  const urlRegex =
+  const urlRegexRaw =
     typeof spec.url_regex === "string" && spec.url_regex.length > 0
-      ? compileSafeUrlRegex(spec.url_regex)
+      ? spec.url_regex
       : null;
+  const urlRegex = urlRegexRaw ? compileSafeUrlRegex(urlRegexRaw) : null;
   const selector =
     typeof spec.selector === "string" && spec.selector.length > 0
       ? spec.selector
@@ -9652,17 +10502,21 @@ function parseWaitCondition(spec) {
     (selector ? 1 : 0) +
     (responseUrl ? 1 : 0) +
     (netIdle ? 1 : 0);
-  if (count !== 1) {
+  const selectorWithText = count === 2 && Boolean(selector) && Boolean(text);
+  if (count !== 1 && !selectorWithText) {
     throw new Error(
-      "browser_wait_for needs exactly one of text, url_contains, url_regex, selector, response_url, or network_idle.",
+      "browser_wait_for needs exactly one of text, url_contains, url_regex, selector (optionally with text), response_url, or network_idle.",
     );
   }
   const idleMs = waitDurationMs(spec.idle_ms, "idle_ms", 500, 30000);
   return {
     absent,
     text,
+    caseSensitive,
+    excludeEditable,
     urlSub,
     urlRegex,
+    urlRegexRaw,
     selector,
     visible,
     responseUrl,
@@ -9670,6 +10524,94 @@ function parseWaitCondition(spec) {
     netIdle,
     idleMs,
   };
+}
+
+function describeWaitCondition(cond) {
+  const out = {};
+  if (cond.selector) {
+    out.selector = cond.selector;
+    if (cond.visible) {
+      out.visible = true;
+    }
+  }
+  if (cond.text) {
+    out.text = cond.text;
+    if (!cond.caseSensitive) {
+      out.case_sensitive = false;
+    }
+    if (cond.excludeEditable) {
+      out.exclude_editable = true;
+    }
+  } else if (cond.urlSub) {
+    out.url_contains = cond.urlSub;
+  } else if (cond.urlRegexRaw) {
+    out.url_regex = cond.urlRegexRaw;
+  } else if (cond.responseUrl) {
+    out.response_url = cond.responseUrl;
+    if (cond.responseStatus !== null) {
+      out.response_status = cond.responseStatus;
+    }
+  } else if (cond.netIdle) {
+    out.network_idle = true;
+    out.idle_ms = cond.idleMs;
+  }
+  if (cond.absent) {
+    out.absent = true;
+  }
+  return out;
+}
+
+// Gather live page/frame state on wait_for timeout so agents immediately see why a regex,
+// selector, or `any` entry failed instead of receiving a bare timed_out: true.
+async function waitTimeoutDiagnostics(
+  tab,
+  tabId,
+  frameTarget,
+  conditions,
+  isAny,
+) {
+  let url;
+  let title;
+  if (frameTarget && frameTarget.sessionId) {
+    const res = await sendCdp(
+      tabId,
+      "Runtime.evaluate",
+      {
+        expression:
+          "({url:String(location.href||''),title:String(document.title||'')})",
+        returnByValue: true,
+      },
+      frameTarget.sessionId,
+    ).catch(() => null);
+    const val = res && res.result ? res.result.value : null;
+    url =
+      (val && typeof val.url === "string" && val.url) ||
+      (frameTarget.child && frameTarget.child.url) ||
+      "";
+    title = val && typeof val.title === "string" ? val.title : "";
+  } else {
+    const info = await tabInfo(tabId).catch(() => null);
+    url = info && typeof info.url === "string" ? info.url : "";
+    title = info && typeof info.title === "string" ? info.title : "";
+  }
+  const diag = {};
+  if (url) {
+    diag.url = url.length > 512 ? url.slice(0, 512) + "\u2026" : url;
+  }
+  if (title) {
+    diag.title = title.length > 160 ? title.slice(0, 160) + "\u2026" : title;
+  }
+  if (isAny) {
+    diag.conditions = conditions.map((cond, index) => ({
+      index,
+      matched: false,
+      ...describeWaitCondition(cond),
+    }));
+  }
+  if (conditions.some((c) => c.netIdle)) {
+    diag.inflight_requests = tab.inflightRequests.size;
+  }
+  return diag;
 }
 
 async function evaluateWaitCondition(tab, tabId, cond, sinceMs) {
@@ -9711,7 +10653,12 @@ async function evaluateWaitCondition(tab, tabId, cond, sinceMs) {
   let hit;
   try {
     if (cond.text) {
-      hit = await bodyContainsText(tabId, cond.text);
+      hit = await bodyContainsText(tabId, cond.text, {
+        caseSensitive: cond.caseSensitive,
+        excludeEditable: cond.excludeEditable,
+        selector: cond.selector,
+        visible: cond.visible,
+      });
     } else if (cond.urlSub || cond.urlRegex) {
       let currentUrl;
       if (tab.activeCdpSessionId) {
@@ -9817,11 +10764,20 @@ async function handleWaitFor(session, tabId, args) {
     }
     const elapsed = Date.now() - started;
     if (elapsed >= timeout) {
+      const diag = await waitTimeoutDiagnostics(
+        tab,
+        tabId,
+        frameTarget,
+        conditions,
+        isAny,
+      );
       return await attachSnap({
         ok: true,
+        result: "timeout",
         satisfied: false,
         timed_out: true,
         waited_ms: elapsed,
+        ...diag,
       });
     }
     const step =
@@ -9882,7 +10838,11 @@ async function handleGetValue(session, tabId, args) {
       out.selected_capped = picked.length > 200;
     }
     if (el.isContentEditable) {
-      const t = String(el.textContent || "");
+      // innerText preserves paragraph/block breaks (e.g. Lexical, ProseMirror, Threads)
+      // whereas textContent collapses adjacent <p>/<div> blocks together with no newline.
+      const t = String(
+        el.innerText !== undefined ? el.innerText : el.textContent || "",
+      );
       out.text = cap(t, 5000);
       if (t.length > 5000) {
         out.text_truncated = true;
@@ -10856,8 +11816,10 @@ async function answerFilePicker(tabId, payload, stages = []) {
 // occluded by an overlay, zero-box but present, or a control that ignores synthetic pointer
 // events). GATED like browser_click. Constant function body.
 async function handleJsClick(session, tabId, args) {
+  const tab = tabStateOf(session, tabId);
   await ensureAttached(session, tabId);
   requireSnapshotTab(session, tabId);
+  const startEpoch = tab.domEpoch;
   const objectId = await resolveNodeObjectId(tabId, args.backendNodeId);
   const target = await resolveActionTarget(
     tabId,
@@ -10894,6 +11856,11 @@ async function handleJsClick(session, tabId, args) {
   ]);
   if (!r || !r.ok) {
     throw new Error((r && r.error) || "browser_js_click failed");
+  }
+  // Give async framework click handlers (React MessageChannel / rAF dialog renders) a brief
+  // tick to commit DOM updates before withChanges reads the mutation counter.
+  if (tab.domEpoch === startEpoch) {
+    await pageDelay(tabId, 45).catch(() => {});
   }
   return { ok: true, tag: r.tag || "" };
 }
@@ -11218,23 +12185,67 @@ async function handleScroll(session, tabId, args) {
     point.y,
   );
   if (toEdge) {
+    const tab = tabStateOf(session, tabId);
+    const hasTargetRef = typeof args.backendNodeId === "number";
     await moveAgentCursor(tabId, point.x, point.y);
     const jumped = await sendCdp(tabId, "Runtime.evaluate", {
       expression: `(${scrollToEdgeFn.toString()})(${Number(point.x)}, ${Number(point.y)}, ${JSON.stringify(toEdge)})`,
       returnByValue: true,
     });
     const jumpVal = jumped && jumped.result && jumped.result.value;
-    const after = await scrollOffsets(tabId, point.x, point.y);
-    return {
+    let after = await scrollOffsets(tabId, point.x, point.y);
+    const scrolled = scrollDistance(before, after);
+    let atEdge = Boolean(jumpVal && jumpVal.at_edge);
+    let remainingRoom =
+      jumpVal && typeof jumpVal.room === "number" ? jumpVal.room : 0;
+    let moreLoaded = false;
+    let loading = false;
+    // Infinite/virtualized feeds (X, Threads, Facebook) append or swap rows asynchronously after
+    // reaching the bottom; wait briefly so IntersectionObserver/scroll listeners can run and
+    // never report at_edge:true while a fetch is still pending.
+    if (toEdge === "bottom" && (scrolled.y > 0 || atEdge)) {
+      await pageDelay(tabId, 120).catch(() => {});
+      if (tab.inflightRequests && tab.inflightRequests.size > 0) {
+        await pageDelay(tabId, 180).catch(() => {});
+      }
+      const post = await scrollOffsetsAndContext(tabId, point.x, point.y).catch(
+        () => null,
+      );
+      if (post && post.context) {
+        const postRoom = scrollRoom(post.context, 1, 0);
+        if (postRoom > remainingRoom) {
+          remainingRoom = postRoom;
+          atEdge = false;
+          moreLoaded = true;
+        }
+        if (Array.isArray(post.before)) {
+          after = post.before;
+        }
+      }
+      if (atEdge && tab.inflightRequests && tab.inflightRequests.size > 0) {
+        atEdge = false;
+        loading = true;
+      }
+    }
+    const edgeReply = {
       ok: true,
       to: toEdge,
       scrolled: scrollDistance(before, after),
-      at_edge: Boolean(jumpVal && jumpVal.at_edge),
-      settled: true,
+      at_edge: atEdge,
+      settled: !loading,
       point: { x: Math.round(point.x), y: Math.round(point.y) },
-      hit: context.hit,
-      room: jumpVal && typeof jumpVal.room === "number" ? jumpVal.room : 0,
+      room: remainingRoom,
     };
+    if (hasTargetRef && context.hit) {
+      edgeReply.hit = context.hit;
+    }
+    if (moreLoaded) {
+      edgeReply.more_content_loaded = true;
+    }
+    if (loading) {
+      edgeReply.loading = true;
+    }
+    return edgeReply;
   }
   const room = scrollRoom(context, deltaY, deltaX);
   const waitTimeoutMs =
@@ -11358,7 +12369,18 @@ async function handleConsole(session, tabId, args) {
     args && typeof args.text === "string" && args.text.length > 0
       ? args.text.toLowerCase()
       : "";
+  const allHistory = Boolean(args && args.all_history === true);
+  let priorPagesOmitted = 0;
   const matching = tab.consoleEntries.filter((entry) => {
+    if (
+      !allHistory &&
+      entry &&
+      typeof entry.epoch === "number" &&
+      entry.epoch !== tab.domEpoch
+    ) {
+      priorPagesOmitted += 1;
+      return false;
+    }
     if (levels && entry.level !== levels) {
       return false;
     }
@@ -11382,7 +12404,13 @@ async function handleConsole(session, tabId, args) {
     }
     return true;
   });
-  const shown = boundedTail(matching, limit);
+  const shown = boundedTail(matching, limit).map((entry) => {
+    if (!entry || entry.epoch === undefined) {
+      return entry;
+    }
+    const { epoch: _epoch, ...rest } = entry;
+    return rest;
+  });
   const reply = {
     ok: true,
     entries: shown,
@@ -11392,6 +12420,9 @@ async function handleConsole(session, tabId, args) {
     total: matching.length,
     omitted: Math.max(0, matching.length - shown.length),
     dropped: tab.consoleDropped,
+    ...(priorPagesOmitted > 0
+      ? { prior_pages_omitted: priorPagesOmitted }
+      : {}),
   };
   if (args && args.clear === true) {
     tab.consoleEntries = [];
@@ -11818,6 +12849,8 @@ async function handleListTabs(session, args) {
   // Groups a just-held tab is still being put in would list it ungrouped or under no name.
   await groupsSettled();
   const allWindows = Boolean(args && args.all_windows === true);
+  const filterAgent =
+    args && typeof args.agent === "string" ? args.agent.trim() : "";
   const windowId = allWindows ? null : await sessionWindow(session);
   const groupTitles = new Map();
   const [visible, windowGroups] = await Promise.all([
@@ -11843,6 +12876,33 @@ async function handleListTabs(session, args) {
   for (const t of visible) {
     visibleById.set(t.id, t);
   }
+  const namedAgents = new Set();
+  for (const st of session.tabs.values()) {
+    if (st.agent) {
+      namedAgents.add(st.agent);
+    }
+  }
+  const scopedCurrentTabId = (() => {
+    if (!filterAgent) {
+      return session.currentTabId;
+    }
+    const cur = session.currentTabId
+      ? session.tabs.get(session.currentTabId)
+      : null;
+    if (cur && (cur.agent || "") === filterAgent) {
+      return cur.id;
+    }
+    let best = null;
+    for (const st of session.tabs.values()) {
+      if (
+        (st.agent || "") === filterAgent &&
+        (!best || (st.lastUsedAt || 0) > (best.lastUsedAt || 0))
+      ) {
+        best = st;
+      }
+    }
+    return best ? best.id : null;
+  })();
   const list = [];
   for (const [shown, t] of visible.slice(0, MAX_LIST_TABS).entries()) {
     const entry = {
@@ -11854,18 +12914,22 @@ async function handleListTabs(session, args) {
     if (allWindows) {
       entry.window_id = t.windowId;
     }
-    // Say which tabs are this session's, and which another session is driving rather than hiding
-    // them. The operator can see the whole window either way; what changes is that acting on one
-    // held elsewhere is refused, and a listing that showed no reason for that would read as a bug.
+    // Say which tabs are this session's (or this agent's when `agent` is passed), and which
+    // another session or sibling agent is driving so callers sharing one MCP server never mistake
+    // a sibling agent's tab for their own.
     const own = session.tabs.get(t.id);
     if (own) {
-      entry.held = true;
-      entry.opened_by_session = own.origin === "opened";
-      if (own.agent) {
-        entry.agent = own.agent;
-      }
-      if (t.id === session.currentTabId) {
-        entry.current = true;
+      if (filterAgent && (own.agent || "") !== filterAgent) {
+        entry.held_by_other_agent = own.agent || "(unnamed)";
+      } else {
+        entry.held = true;
+        entry.opened_by_session = own.origin === "opened";
+        if (own.agent) {
+          entry.agent = own.agent;
+        }
+        if (t.id === scopedCurrentTabId) {
+          entry.current = true;
+        }
       }
     } else if (leaseHolder(t.id, session)) {
       entry.controlled_by_other_session = true;
@@ -11896,8 +12960,8 @@ async function handleListTabs(session, args) {
     };
   }
   // Every tab the session holds, wherever it is: an agent working in two windows still sees its
-  // own tabs from either one, by the tab_id it acts on them with. Reuse tabs already fetched in
-  // `visible` and resolve any cross-window held tabs concurrently.
+  // own tabs from either one, by the tab_id it acts on them with. When `agent` is supplied,
+  // separate sibling agents' tabs into `other_agent_tabs` so `your_tabs` stays strictly scoped.
   const heldStates = Array.from(session.tabs.values());
   const resolvedHeld = await Promise.all(
     heldStates.map((state) =>
@@ -11907,6 +12971,7 @@ async function handleListTabs(session, args) {
     ),
   );
   const yours = [];
+  const otherAgentTabs = [];
   for (let i = 0; i < heldStates.length; i += 1) {
     const state = heldStates[i];
     const tab = resolvedHeld[i];
@@ -11917,12 +12982,16 @@ async function handleListTabs(session, args) {
     if (state.agent) {
       entry.agent = state.agent;
     }
-    if (tab.id === session.currentTabId) {
-      entry.current = true;
-    }
     capField(entry, "title", tab.title, MAX_TAB_TITLE_CHARS);
     capField(entry, "url", tab.url || tab.pendingUrl, MAX_TAB_URL_CHARS);
-    yours.push(entry);
+    if (filterAgent && (state.agent || "") !== filterAgent) {
+      otherAgentTabs.push(entry);
+    } else {
+      if (tab.id === scopedCurrentTabId) {
+        entry.current = true;
+      }
+      yours.push(entry);
+    }
   }
   // Counted from the tabs this session may see: the window's whole count, less the listed ones,
   // would number the other host's tabs.
@@ -11931,6 +13000,10 @@ async function handleListTabs(session, args) {
     count: visible.length,
     capped: visible.length > MAX_LIST_TABS,
     your_tabs: yours,
+    ...(otherAgentTabs.length > 0 ? { other_agent_tabs: otherAgentTabs } : {}),
+    ...(!filterAgent && namedAgents.size > 0
+      ? { shared_session_agents: [...namedAgents].sort() }
+      : {}),
     // Which Chrome profile this listing is from: the server merges every profile's.
     profile: profileName(session.hub),
   };

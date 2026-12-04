@@ -293,12 +293,15 @@ QString formatSnapshot(const SnapshotView &view, qint64 tab_id) {
   const QString body = view.outline.isEmpty()
                            ? QStringLiteral("(no interactable elements found)")
                            : view.outline;
+  const QString title_line =
+      view.title.isEmpty() ? QString()
+                           : QStringLiteral("title: %1\n").arg(view.title);
   const QString frame_line =
       view.frame_id.isEmpty()
           ? QString()
           : QStringLiteral("frame_id: %1\n").arg(view.frame_id);
-  return QStringLiteral("url: %1\ntitle: %2\ntab_id: %3\n%4elements: %5\n%6")
-      .arg(view.url, view.title, QString::number(tab_id), frame_line,
+  return QStringLiteral("url: %1\n%2tab_id: %3\n%4elements: %5\n%6")
+      .arg(view.url, title_line, QString::number(tab_id), frame_line,
            QString::number(view.element_count), body);
 }
 
@@ -306,12 +309,15 @@ QString formatSnapshot(const SnapshotView &view, qint64 tab_id) {
 // the page-controlled url and title are substituted in a single pass.
 QString formatFind(const SnapshotView &view, qint64 tab_id,
                    const QString &found) {
+  const QString title_line =
+      view.title.isEmpty() ? QString()
+                           : QStringLiteral("title: %1\n").arg(view.title);
   const QString frame_line =
       view.frame_id.isEmpty()
           ? QString()
           : QStringLiteral("frame_id: %1\n").arg(view.frame_id);
-  return QStringLiteral("url: %1\ntitle: %2\ntab_id: %3\n%4%5")
-      .arg(view.url, view.title, QString::number(tab_id), frame_line, found);
+  return QStringLiteral("url: %1\n%2tab_id: %3\n%4%5")
+      .arg(view.url, title_line, QString::number(tab_id), frame_line, found);
 }
 
 // A snapshot shown under options: the same head, and how many of the page's
@@ -323,15 +329,20 @@ QString formatOutline(const SnapshotView &view, qint64 tab_id,
           ? QStringLiteral("(nothing on the page matches these options)\n") +
                 outline.text
           : outline.text;
+  const QString title_line =
+      view.title.isEmpty() ? QString()
+                           : QStringLiteral("title: %1\n").arg(view.title);
   const QString frame_line =
       view.frame_id.isEmpty()
           ? QString()
           : QStringLiteral("frame_id: %1\n").arg(view.frame_id);
+  const int shown_elements =
+      outline.scoped_ref ? outline.elements : view.element_count;
   return QStringLiteral(
-             "url: %1\ntitle: %2\ntab_id: %3\n%4elements: %5\nshown: %6 of %7 "
+             "url: %1\n%2tab_id: %3\n%4elements: %5\nshown: %6 of %7 "
              "lines\n%8")
-      .arg(view.url, view.title, QString::number(tab_id), frame_line,
-           QString::number(view.element_count), QString::number(outline.shown),
+      .arg(view.url, title_line, QString::number(tab_id), frame_line,
+           QString::number(shown_elements), QString::number(outline.shown),
            QString::number(outline.total), body);
 }
 
@@ -587,7 +598,7 @@ BrowserBridgeSession::staleRefError(const QJsonObject &arguments) const {
   // the ref's OWN tab matters -- another agent's tab navigating says nothing
   // about this one's nodes.
   QStringList refs;
-  for (const char *key : {"ref", "to_ref"}) {
+  for (const char *key : {"ref", "to_ref", "submit_ref"}) {
     const QJsonValue value = arguments.value(QLatin1String(key));
     if (value.isString()) {
       refs.append(value.toString());
@@ -604,9 +615,9 @@ BrowserBridgeSession::staleRefError(const QJsonObject &arguments) const {
     const qint64 tab = refTabId(ref_map_, ref);
     if (tab != 0 && tabStale(tab)) {
       return QStringLiteral(
-                 "The page changed in tab %1 since its last snapshot; call "
-                 "browser_snapshot again (with tab_id %1) before acting on an "
-                 "element.")
+                 "The page changed in tab %1 since its last capture; call "
+                 "browser_find or browser_snapshot (with tab_id %1) before "
+                 "acting on an element.")
           .arg(tab);
     }
   }
@@ -621,24 +632,26 @@ BrowserBridgeSession::refuse(const QString &reason) {
 QString
 BrowserBridgeSession::argumentsError(const QString &tool,
                                      const QJsonObject &arguments) const {
-  QString stale = staleRefError(arguments);
-  if (!stale.isEmpty()) {
-    return stale;
-  }
+  // Validate ref->tab_id bindings BEFORE staleness so a caller passing a ref
+  // from another agent's tab with its own tab_id is refused for the tab
+  // mismatch rather than told to re-snapshot the other agent's tab.
   const ExtensionCommand command =
       buildExtensionCommandWithRefs(tool, arguments, ref_map_);
-  return command.ok ? QString() : command.error;
+  if (!command.ok) {
+    return command.error;
+  }
+  return staleRefError(arguments);
 }
 
 QJsonObject
 BrowserBridgeSession::previewCommand(const QString &tool,
                                      const QJsonObject &arguments) const {
-  if (!staleRefError(arguments).isEmpty()) {
-    return {};
-  }
   const ExtensionCommand command =
       buildExtensionCommandWithRefs(tool, arguments, ref_map_);
-  return command.ok ? command.command : QJsonObject{};
+  if (!command.ok || !staleRefError(arguments).isEmpty()) {
+    return {};
+  }
+  return command.command;
 }
 
 BrowserBridgeSession::Outgoing
@@ -652,14 +665,14 @@ BrowserBridgeSession::beginCommand(const QString &tool,
   if (!outstanding_id_.isEmpty()) {
     return refuse(QStringLiteral("A browser action is already in progress."));
   }
-  const QString stale = staleRefError(arguments);
-  if (!stale.isEmpty()) {
-    return refuse(stale);
-  }
   const ExtensionCommand command =
       buildExtensionCommandWithRefs(tool, arguments, ref_map_);
   if (!command.ok) {
     return refuse(command.error);
+  }
+  const QString stale = staleRefError(arguments);
+  if (!stale.isEmpty()) {
+    return refuse(stale);
   }
   const QString id = QStringLiteral("b-%1").arg(++counter_);
   Outgoing out;
@@ -1038,10 +1051,17 @@ qint64 BrowserBridgeSession::fillSnapshotResult(quint64 sent_epoch,
   const bool if_changed =
       sent_args.value(QStringLiteral("if_changed")).toBool();
   if (if_changed && had_baseline && repeats > 0) {
+    const QString title_line =
+        view.title.isEmpty() ? QString()
+                             : QStringLiteral("title: %1\n").arg(view.title);
+    const QString frame_line =
+        view.frame_id.isEmpty()
+            ? QString()
+            : QStringLiteral("frame_id: %1\n").arg(view.frame_id);
     incoming.text =
-        QStringLiteral("url: %1\ntitle: %2\ntab_id: %3\nunchanged since "
-                       "snapshot %4 (%5 elements); its refs still work\n")
-            .arg(view.url, view.title, QString::number(tab),
+        QStringLiteral("url: %1\n%2tab_id: %3\n%4unchanged since "
+                       "snapshot %5 (%6 elements); its refs still work\n")
+            .arg(view.url, title_line, QString::number(tab), frame_line,
                  QString::number(repeats), QString::number(view.element_count));
     return tab;
   }
@@ -1109,13 +1129,21 @@ void BrowserBridgeSession::applyCommandEffect(const QString &sent_cmd,
     return;
   }
   // A released tab is no longer this session's to act on, whether it was
-  // closed or handed back to the user. Releasing without a tab_id lets go of
-  // every tab, so every ref goes.
+  // closed or handed back to the user. Releasing without a tab_id clears all
+  // refs only when the whole session stood down (not when scoped to one agent
+  // while sibling agents still hold tabs -- those dropped tabs were already
+  // evicted by reconcileTabRefs via goneTabIds).
   if (sent_cmd == QLatin1String("release")) {
     if (sent_tab != 0) {
       dropTab(sent_tab);
     } else {
-      clearRefs();
+      const QJsonObject payload =
+          frame.value(QStringLiteral("payload")).toObject();
+      if (payload.value(QStringLiteral("tabs_still_held")).toInt(0) <= 0 &&
+          payload.value(QStringLiteral("other_agents_tabs_held")).toInt(0) <=
+              0) {
+        clearRefs();
+      }
     }
   }
 }
@@ -1307,6 +1335,28 @@ void BrowserBridgeSession::fillScreenshotResult(const QJsonObject &payload,
             .arg(zoom.value(QStringLiteral("height")).toInt())
             .arg(zoom.value(QStringLiteral("pixels_per_screenshot_pixel"))
                      .toDouble());
+    if (zoom.value(QStringLiteral("clipped")).toBool()) {
+      QStringList edges;
+      for (const QJsonValue edge :
+           zoom.value(QStringLiteral("clipped_edges")).toArray()) {
+        const QString e = edge.toString();
+        if (e == QLatin1String("top") || e == QLatin1String("bottom") ||
+            e == QLatin1String("left") || e == QLatin1String("right")) {
+          edges.append(e);
+        }
+      }
+      incoming.text +=
+          edges.isEmpty()
+              ? QStringLiteral(
+                    " Note: the element was clipped by the viewport; call "
+                    "browser_reveal or browser_scroll first for the full "
+                    "element.")
+              : QStringLiteral(
+                    " Note: the element extends past the viewport (%1); call "
+                    "browser_reveal or browser_scroll first for the full "
+                    "element.")
+                    .arg(edges.join(QLatin1Char('/')));
+    }
   }
   incoming.text += clippedNote(payload);
 }
