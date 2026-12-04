@@ -8,7 +8,7 @@ entry's heading opens its GitHub release page and downloads. To hear about new r
 
 | Version                      | Released   | What it is                                                              |
 | ---------------------------- | ---------- | ----------------------------------------------------------------------- |
-| [1.18.0](#1180---2026-12-03) | 2026-12-03 | MCP 2025, cross-origin iframes, enterprise policy, and multi-browser    |
+| [1.18.0](#1180---2026-12-04) | 2026-12-04 | MCP 2025, cross-origin iframes, enterprise policy, and multi-browser    |
 | [1.17.0](#1170---2026-12-03) | 2026-12-03 | Leaner prompts, faster browser loops, and hardened builds               |
 | [1.16.0](#1160---2026-11-18) | 2026-11-18 | One extension for Chrome Control MCP and S.A.K. Utility                 |
 | [1.15.0](#1150---2026-11-08) | 2026-11-08 | Actions say what they changed, and forms fill in one call               |
@@ -43,7 +43,7 @@ entry's heading opens its GitHub release page and downloads. To hear about new r
 | [1.0.1](#101---2026-09-16)   | 2026-09-16 | The bridge recovers when another server takes or removes its record     |
 | [1.0.0](#100---2026-08-20)   | 2026-08-20 | First public release                                                    |
 
-## [1.18.0] - 2026-12-03
+## [1.18.0] - 2026-12-04
 
 MCP `2025-06-18` with full tool annotations, progress, and cancellation; cross-origin OOPIF iframe
 support and `browser_frames`; enterprise origin/tool policies and JSONL audit logging; Edge, Brave,

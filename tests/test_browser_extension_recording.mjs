@@ -340,7 +340,7 @@ test("the timeline cannot grow without bound", async () => {
   assert.ok(session.recording.timeline.length < 6000, "the timeline is capped");
 });
 
-test("stopping after zero screencast frames captures a fallback still frame before stop", async () => {
+test("stopping after zero screencast frames captures fallback still frames before stop", async () => {
   const { worker, toRecorder, cdp } = bootWorker({
     screenshotData: "ZmFrZS1qcGVn",
   });
@@ -349,8 +349,9 @@ test("stopping after zero screencast frames captures a fallback still frame befo
   const stopped = await worker.handleRecordStop(session);
   assert.equal(stopped.ok, true);
   const frames = sentTo(toRecorder, "record.frame");
-  assert.equal(frames.length, 1);
+  assert.equal(frames.length, 2);
   assert.equal(frames[0].data, "ZmFrZS1qcGVn");
+  assert.equal(frames[1].data, "ZmFrZS1qcGVn");
   assert.ok(
     cdp.indexOf("Page.captureScreenshot") < cdp.indexOf("Page.stopScreencast"),
     "fallback frame is captured while screencast is still keeping the tab compositing",
@@ -358,6 +359,6 @@ test("stopping after zero screencast frames captures a fallback still frame befo
   assert.ok(
     toRecorder.findIndex((m) => m.type === "record.frame") <
       toRecorder.findIndex((m) => m.type === "record.stop"),
-    "fallback frame is sent to the encoder before stopping it",
+    "fallback frames are sent to the encoder before stopping it",
   );
 });
