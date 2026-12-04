@@ -155,7 +155,7 @@ function startRecording(message) {
     );
   };
   try {
-    recorder.start(1000);
+    recorder.start(250);
   } catch (e) {
     recorder.ondataavailable = null;
     recorder.onerror = null;
@@ -207,6 +207,17 @@ async function drawFrame(message) {
       drawnWidth,
       drawnHeight,
     );
+    const videoTrack =
+      entry.stream && typeof entry.stream.getVideoTracks === "function"
+        ? entry.stream.getVideoTracks()[0]
+        : null;
+    if (videoTrack && typeof videoTrack.requestFrame === "function") {
+      try {
+        videoTrack.requestFrame();
+      } catch (_e) {
+        // Some mock or platform tracks do not expose requestFrame().
+      }
+    }
     entry.frames += 1;
     return { ok: true, frames: entry.frames };
   } finally {
@@ -243,12 +254,42 @@ function stopRecording(message) {
       complete();
       return;
     }
-    try {
-      entry.recorder.stop();
-    } catch (e) {
-      entry.error = entry.error || String((e && e.message) || e);
-      complete();
+    const stopNow = () => {
+      try {
+        if (entry.recorder.state === "inactive") {
+          complete();
+          return;
+        }
+        entry.recorder.stop();
+      } catch (e) {
+        entry.error = entry.error || String((e && e.message) || e);
+        complete();
+      }
+    };
+    if (
+      entry.frames > 0 &&
+      entry.chunks.length === 0 &&
+      entry.recorder.state === "recording"
+    ) {
+      // Headless software encoders (e.g. VP9 on macOS without a display link) can buffer a single
+      // frame until a second frame timestamp arrives. Re-stamp the last canvas image once so the
+      // encoder flushes a complete WebM cluster on stop.
+      try {
+        entry.context.drawImage(entry.canvas, 0, 0);
+        const videoTrack =
+          entry.stream && typeof entry.stream.getVideoTracks === "function"
+            ? entry.stream.getVideoTracks()[0]
+            : null;
+        if (videoTrack && typeof videoTrack.requestFrame === "function") {
+          videoTrack.requestFrame();
+        }
+      } catch (_e) {
+        // Fall through to stopNow.
+      }
+      setTimeout(stopNow, 120);
+      return;
     }
+    stopNow();
   });
 }
 

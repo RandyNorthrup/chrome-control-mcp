@@ -2056,10 +2056,11 @@ async function handleRecordStop(session) {
   session.recording = null;
   // Let any screencast frame currently being decoded/drawn in the offscreen encoder finish first.
   await (recording.inFlight || Promise.resolve()).catch(() => undefined);
-  // If a static page or slow headless compositor emitted zero screencast frames before stop,
-  // capture one still frame while the recording's screencast is still keeping the tab compositing
-  // so MediaRecorder encodes a valid non-empty clip instead of failing with zero bytes.
-  if (!recording.frames) {
+  // Headless VP9 encoders need at least two frame timestamps to emit a non-empty WebM cluster.
+  // If a static page or slow headless compositor produced fewer than 2 screencast frames before
+  // stop, capture a closing still frame while the recording's screencast is still keeping the tab
+  // compositing so MediaRecorder flushes a valid clip instead of zero bytes.
+  if ((recording.frames || 0) < 2) {
     const still = await raceDeadline(
       sendCdp(
         recording.tabId,
@@ -2071,12 +2072,16 @@ async function handleRecordStop(session) {
     );
     const data = !still.timedOut && still.value && still.value.data;
     if (typeof data === "string" && data.length > 0) {
-      const drawn = await toOffscreen({
-        type: "record.frame",
-        session: recording.id,
-        data,
-      }).catch(() => null);
-      if (drawn && drawn.ok) {
+      const drawsNeeded = (recording.frames || 0) === 0 ? 2 : 1;
+      for (let i = 0; i < drawsNeeded; i += 1) {
+        const drawn = await toOffscreen({
+          type: "record.frame",
+          session: recording.id,
+          data,
+        }).catch(() => null);
+        if (!drawn || !drawn.ok) {
+          break;
+        }
         recording.frames = (recording.frames || 0) + 1;
         await new Promise((resolve) => {
           setTimeout(resolve, 150);
@@ -7912,11 +7917,11 @@ async function handleScreenshot(session, tabId, args) {
 // text/keys from the model). Actions are dispatched over CDP Input, so they land in the
 // page at the browser level and the user's real mouse/keyboard are untouched.
 
-async function resolveActionPoint(tabId, backendNodeId) {
-  return (await resolveActionTarget(tabId, backendNodeId)).point;
+async function resolveActionPoint(tabId, backendNodeId, opts = {}) {
+  return (await resolveActionTarget(tabId, backendNodeId, null, opts)).point;
 }
 
-async function settleScroll(tabId) {
+async function settleScroll(tabId, flushFrameMs = 250) {
   const compositing = framesForced.has(tabId) || tabIsRecorded(tabId);
   let previous = null;
   let flushedFrame = false;
@@ -7937,12 +7942,12 @@ async function settleScroll(tabId) {
       return;
     }
     previous = now;
-    if (compositing && !flushedFrame) {
+    if (compositing && !flushedFrame && flushFrameMs > 0) {
       // Wait for one animation frame on the first settle step while withFrames keeps the tab
       // compositing: Blink dispatches pending window/visualViewport scroll events before
       // requestAnimationFrame callbacks, so agreeing across that frame proves both that an
-      // instant scroll stopped and that scroll-driven DOM updates ran. Capped once at 200 ms so
-      // a multi-poll animated scroll never multiplies frame-wait timeouts.
+      // instant scroll stopped and that scroll-driven DOM updates ran. Capped once by flushFrameMs
+      // so pointer/scroll actions stay responsive while clicks wait for scroll-driven DOM updates.
       flushedFrame = true;
       await raceDeadline(
         sendCdp(tabId, "Runtime.evaluate", {
@@ -7950,9 +7955,9 @@ async function settleScroll(tabId) {
             "new Promise(function(resolve){requestAnimationFrame(function(){resolve(true);});})",
           awaitPromise: true,
           returnByValue: true,
-          timeout: 250,
+          timeout: flushFrameMs + 50,
         }).catch(() => null),
-        200,
+        flushFrameMs,
       );
     } else {
       await pageDelay(tabId, SCROLL_SETTLE_STEP_MS).catch(() => {});
@@ -8015,6 +8020,7 @@ async function resolveActionTarget(
   tabId,
   backendNodeId,
   existingObjectId = null,
+  opts = {},
 ) {
   if (typeof backendNodeId !== "number") {
     throw new Error(
@@ -8030,7 +8036,10 @@ async function resolveActionTarget(
     await sendCdp(tabId, "DOM.scrollIntoViewIfNeeded", { backendNodeId }).catch(
       () => {},
     );
-    await settleScroll(tabId);
+    await settleScroll(
+      tabId,
+      typeof opts.flushFrameMs === "number" ? opts.flushFrameMs : 250,
+    );
   }
   // Overlap DOM.getBoxModel with viewportState whenever whollyInView did not already return view.
   const viewPromise = view ? Promise.resolve(view) : viewportState(tabId);
@@ -8659,7 +8668,9 @@ async function handleHover(session, tabId, args) {
     );
   } else {
     requireSnapshotTab(session, tabId);
-    point = await resolveActionPoint(tabId, args.backendNodeId);
+    point = await resolveActionPoint(tabId, args.backendNodeId, {
+      flushFrameMs: 35,
+    });
   }
   // Move the on-page cursor before dispatching mouseMoved so the cursor overlay queues a
   // compositor frame before the pointer event hits the browser InputRouter (avoids software-GPU
@@ -11141,7 +11152,9 @@ async function handleScroll(session, tabId, args) {
   let point;
   if (typeof args.backendNodeId === "number") {
     requireSnapshotTab(session, tabId);
-    let target = await resolveActionTarget(tabId, args.backendNodeId);
+    let target = await resolveActionTarget(tabId, args.backendNodeId, null, {
+      flushFrameMs: 35,
+    });
     point = target.point;
     // The box is read after the page has settled, but a page can move for reasons of its own
     // between that read and this wheel. Ask the element, and take the box once more if it says
@@ -11158,6 +11171,7 @@ async function handleScroll(session, tabId, args) {
         tabId,
         args.backendNodeId,
         target.objectId,
+        { flushFrameMs: 35 },
       );
       point = target.point;
       landing = await pointLandsOn(
@@ -11225,18 +11239,19 @@ async function handleScroll(session, tabId, args) {
   const room = scrollRoom(context, deltaY, deltaX);
   const waitTimeoutMs =
     room > 0 ? SCROLL_END_TIMEOUT_MS : SCROLL_EDGE_TIMEOUT_MS;
-  // Move the on-page cursor first so the overlay queues a compositor frame before the wheel
-  // hits the browser InputRouter (matching handleHover / clickAt).
-  await moveAgentCursor(tabId, point.x, point.y);
-  // Armed before the wheel with the full leak-cleanup timeout (SCROLL_END_PAGE_TIMEOUT_MS) so
-  // the listener is in place when the scroll starts and never expires prematurely while a large
-  // wheel (e.g. macOS elastic overscroll) is still being acknowledged.
+  // Ordered on the CDP channel: move cursor, arm in-page scrollend listener (with the full
+  // leak-cleanup timeout SCROLL_END_PAGE_TIMEOUT_MS so it never expires while a large wheel is
+  // still being acknowledged), then dispatch the wheel event. Overlapping avoids stalling the
+  // wheel behind a cold cursor-overlay commit while preserving the full post-wheel timeout.
+  const cursorMove = moveAgentCursor(tabId, point.x, point.y);
+  cursorMove.catch(() => {});
   const ended = armScrollEnd(tabId, point.x, point.y, before);
   ended.catch(() => {});
   await dispatchMouse(tabId, "mouseWheel", point.x, point.y, {
     deltaX,
     deltaY,
   });
+  await cursorMove;
   const started = Date.now();
   const outcome = await Promise.race([
     ended,
