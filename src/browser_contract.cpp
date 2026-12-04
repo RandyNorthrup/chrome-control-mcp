@@ -3876,7 +3876,7 @@ constexpr int kMaxOmittedFramesListed = 20;
 // Trim long query/fragment strings (>80 chars) in omitted-frame URLs printed
 // at the foot of snapshots so base64 runner states do not bloat every outline.
 QString shortenOmittedFrameUrl(const QString &raw) {
-  const QString clean = oneLine(raw, kMaxUrlChars);
+  QString clean = oneLine(raw, kMaxUrlChars);
   if (clean.isEmpty()) {
     return clean;
   }
@@ -4733,26 +4733,15 @@ bool isUsefulClosestName(const QString &raw) {
     return false;
   }
   if (trimmed.startsWith(QLatin1Char('&')) &&
-      trimmed.endsWith(QLatin1Char(';')) && trimmed.size() <= 16) {
-    bool entity_body = trimmed.size() > 2;
-    for (qsizetype i = 1; i + 1 < trimmed.size(); ++i) {
-      const QChar ch = trimmed.at(i);
-      if (!ch.isLetterOrNumber() && ch != QLatin1Char('#')) {
-        entity_body = false;
-        break;
-      }
-    }
-    if (entity_body) {
-      return false;
-    }
+      trimmed.endsWith(QLatin1Char(';')) && trimmed.size() > 2 &&
+      trimmed.size() <= 16 &&
+      std::all_of(trimmed.cbegin() + 1, trimmed.cend() - 1, [](QChar ch) {
+        return ch.isLetterOrNumber() || ch == QLatin1Char('#');
+      })) {
+    return false;
   }
-  int alnum = 0;
-  for (const QChar ch : trimmed) {
-    if (ch.isLetterOrNumber() && ++alnum >= 2) {
-      return true;
-    }
-  }
-  return false;
+  return std::count_if(trimmed.cbegin(), trimmed.cend(),
+                       [](QChar ch) { return ch.isLetterOrNumber(); }) >= 2;
 }
 
 // The names on the page nearest to what a find looked for, as a sentence;
@@ -5287,7 +5276,8 @@ QString findQueryFrom(const QJsonObject &arguments, FindQuery *out) {
     if (!inc.isArray()) {
       return QStringLiteral("include must be an array (e.g. [\"href\"]).");
     }
-    for (const QJsonValue entry : inc.toArray()) {
+    const QJsonArray inc_arr = inc.toArray();
+    for (const QJsonValue &entry : inc_arr) {
       if (!entry.isString() || entry.toString() != QLatin1String("href")) {
         return QStringLiteral("include supports only \"href\".");
       }
