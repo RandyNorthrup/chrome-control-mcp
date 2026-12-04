@@ -3,8 +3,10 @@
 
 #pragma once
 
+#include <QHash>
 #include <QJsonArray>
 #include <QJsonObject>
+#include <QPair>
 #include <QString>
 #include <QVector>
 
@@ -45,24 +47,48 @@ struct SnapshotLine {
   bool offscreen{false};
 };
 
+/// One live element ref in the session's O(1) index, replacing repeated
+/// QJsonObject sorted-array insertions and lookups across snapshots and tools.
+struct RefEntry {
+  qint64 backend_node_id{0};
+  QString role;
+  QString name;
+  qint64 tab_id{0};
+  bool has_tab_id{false};
+  bool tab_id_valid{true};
+};
+
+using RefIndexMap = QHash<QString, RefEntry>;
+
+/// Controls optional outputs of renderSnapshot() so callers like browser_find
+/// or BrowserBridgeSession can skip building unused outline strings or
+/// QJsonObject ref_index maps on the hot path.
+struct SnapshotRenderOptions {
+  bool build_outline{true};
+  bool build_json_ref_index{true};
+};
+
 /// The rendered view of one DOM capture, ready for the model.
 ///
 /// `outline` is the human/model-facing text (a Playwright-aria-style indented
 /// tree). `ref_index` maps each assigned element ref (e.g. "e5") to a small
 /// object carrying the CDP `backendNodeId` plus role/name, so a later
-/// click/type by ref resolves back to the exact node. `element_count` is how
-/// many interactable refs were assigned. `highest_ref` is the largest ref
-/// number in `ref_index` (carried or new), 0 when it is empty: a caller that
-/// must never hand out the same name twice keeps the maximum of it across
-/// snapshots and passes one more as the next snapshot's first_new_ref.
-/// `lines` are the outline's lines as data, `notes` the truncation and
-/// omitted-frame lines that close it, and `positions` whether the capture said
-/// where the viewport is (an extension older than 1.12.0 does not).
+/// click/type by ref resolves back to the exact node. `ref_entries` holds the
+/// same assignments in emission order without QJsonObject sorting overhead.
+/// `element_count` is how many interactable refs were assigned. `highest_ref`
+/// is the largest ref number in `ref_index` (carried or new), 0 when it is
+/// empty: a caller that must never hand out the same name twice keeps the
+/// maximum of it across snapshots and passes one more as the next snapshot's
+/// first_new_ref. `lines` are the outline's lines as data, `notes` the
+/// truncation and omitted-frame lines that close it, and `positions` whether
+/// the capture said where the viewport is (an extension older than 1.12.0 does
+/// not).
 struct SnapshotView {
   QString url;
   QString title;
   QString outline;
   QJsonObject ref_index;
+  QVector<QPair<QString, RefEntry>> ref_entries;
   int element_count{0};
   qint64 highest_ref{0};
   QVector<SnapshotLine> lines;
@@ -168,6 +194,19 @@ struct ExtensionCommand {
                                           const QJsonObject &carried_index,
                                           qint64 first_new_ref);
 
+/// High-throughput overload accepting an already-indexed backendNodeId->ref map
+/// and selective outline/JSON ref_index materialization.
+[[nodiscard]] SnapshotView
+renderSnapshot(const QJsonObject &capture,
+               const QHash<qint64, QString> &carried_by_backend,
+               qint64 first_new_ref, const SnapshotRenderOptions &options);
+
+/// Estimate the character length of @p view's full outline without allocating.
+[[nodiscard]] qsizetype estimateSnapshotOutlineSize(const SnapshotView &view);
+
+/// Materialize @p view's full indented outline string on demand.
+[[nodiscard]] QString buildSnapshotOutline(const SnapshotView &view);
+
 /// True iff the extension command @p cmd acts on one tab, and so takes the
 /// optional `tab_id` argument that names it. Exposed so the session can tell a
 /// tab-scoped reply that failed to say which tab it touched (fail closed) from
@@ -204,6 +243,11 @@ struct ExtensionCommand {
 [[nodiscard]] ExtensionCommand
 buildExtensionCommand(const QString &tool, const QJsonObject &arguments,
                       const QJsonObject &ref_index);
+
+/// O(1) RefIndexMap overload used by BrowserBridgeSession on the hot path.
+[[nodiscard]] ExtensionCommand
+buildExtensionCommandWithRefs(const QString &tool, const QJsonObject &arguments,
+                              const RefIndexMap &ref_index);
 
 /// Read browser_snapshot's options out of a tool call's arguments into @p out.
 /// Empty on success, else why they cannot be honoured.

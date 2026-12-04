@@ -132,6 +132,7 @@ import {
   collectFrameUrls,
   collectOmittedFrames,
   countFrames,
+  extractSnapshotMediaAndFileInputs,
   mainDocumentBackends,
   markOffscreen,
   visibleRect,
@@ -177,6 +178,7 @@ import {
   tabSettledAt,
   tabStripText,
   topFrameOf,
+  topFramesOf,
   transientReadError,
   validateDeviceMetrics,
   validateRelativeDownloadFilename,
@@ -229,6 +231,26 @@ const BRIDGE_PROTOCOL = 2;
 function recordConsole(tab, entry) {
   if (entry && entry.level === "error") {
     tab.consoleErrors += 1;
+  }
+  // Coalesce consecutive identical log entries (e.g. repeated framework warnings in a render
+  // loop) into a single record carrying `count` so the ring and model context stay readable.
+  const prev =
+    tab.consoleEntries.length > 0
+      ? tab.consoleEntries[tab.consoleEntries.length - 1]
+      : null;
+  if (
+    prev &&
+    entry &&
+    prev.level === entry.level &&
+    prev.text === entry.text &&
+    (prev.source || "console") === (entry.source || "console") &&
+    (prev.at || null) === (entry.at || null)
+  ) {
+    prev.count = (prev.count || 1) + 1;
+    if (entry.timestamp_ms !== undefined) {
+      prev.timestamp_ms = entry.timestamp_ms;
+    }
+    return;
   }
   tab.consoleDropped += pushBounded(
     tab.consoleEntries,
@@ -462,6 +484,10 @@ function makeTabState(tabId, origin) {
     // Last drawn control-presence fingerprint (domEpoch|rgb|label|x,y), avoiding redundant
     // Runtime.evaluate(controlPresenceScript) + chrome.action IPC on back-to-back commands.
     presenceKey: null,
+
+    // Cached isolated-world executionContextId for browser_storage, keyed to domEpoch so
+    // back-to-back storage reads/writes skip Page.getFrameTree + Page.createIsolatedWorld.
+    storageContext: null,
 
     // Fingerprint of the render the most recent screenshot of this tab captured: {fullPage, dpr,
     // scale, offsetX, offsetY, scrollX, scrollY, href, epoch, ...}. A coordinate the model reads off
@@ -5056,6 +5082,7 @@ function releaseTabState(session, state) {
   state.lastCapture = null;
   state.dirtyObjectGroup = false;
   state.presenceKey = null;
+  state.storageContext = null;
   state.lastShot = null; // and any screenshot coordinates are against a dead render
   state.pendingDialogPolicy = null; // an armed dialog response does not carry across attachments
   state.dialogArmActive = false;
@@ -5244,19 +5271,22 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
       const redirect = params.redirectResponse;
       const superseded = tab.networkPending.get(params.requestId);
       if (redirect && superseded) {
-        recordNetwork(tab, {
+        const mime = boundedText(redirect.mimeType, 64);
+        const entry = {
           method: superseded.method,
           url: superseded.url,
           type: superseded.type,
           status: Number(redirect.status) || 0,
-          mime_type: boundedText(redirect.mimeType, 64) || null,
-          failed: false,
-          error: null,
           // Where it went. Without this a 302 is a status with no destination, and the entry
           // that follows looks like an unrelated request to a different URL.
           redirected_to: boundedText(requestUrl, MAX_ENTRY_URL_CHARS),
           ms: Math.max(0, Date.now() - superseded.startedMs),
-        });
+          timestamp_ms: Date.now(),
+        };
+        if (mime) {
+          entry.mime_type = mime;
+        }
+        recordNetwork(tab, entry);
       }
       // Held until the response arrives, because CDP reports the method and URL here and the
       // status there. Capped: a page that starts requests it never finishes must not grow this
@@ -5300,17 +5330,19 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
         : null;
     if (pending && params.response) {
       tab.networkPending.delete(params.requestId);
-      recordNetwork(tab, {
+      const mime = boundedText(params.response.mimeType, 64);
+      const entry = {
         method: pending.method,
         url: pending.url,
         type: pending.type,
         status: Number(params.response.status) || 0,
-        mime_type: boundedText(params.response.mimeType, 64) || null,
-        failed: false,
-        error: null,
-        redirected_to: null,
         ms: Math.max(0, Date.now() - pending.startedMs),
-      });
+        timestamp_ms: Date.now(),
+      };
+      if (mime) {
+        entry.mime_type = mime;
+      }
+      recordNetwork(tab, entry);
     }
     return;
   }
@@ -5334,12 +5366,11 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
             // A request that never got a response has no status; saying 0 would read as a server
             // answering 0. The error text is the answer in that case.
             status: null,
-            mime_type: null,
             failed: true,
             error:
               boundedText(params.errorText, MAX_ENTRY_TEXT_CHARS) || "failed",
-            redirected_to: null,
             ms: Math.max(0, Date.now() - pending.startedMs),
+            timestamp_ms: Date.now(),
           });
         }
       }
@@ -5350,15 +5381,23 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
   // What the page's own script logged.
   if (method === "Runtime.consoleAPICalled") {
     const args = Array.isArray(params && params.args) ? params.args : [];
-    recordConsole(tab, {
+    const at = topFrameOf(params && params.stackTrace);
+    const frames = topFramesOf(params && params.stackTrace);
+    const entry = {
       level: boundedText(params && params.type, 16) || "log",
       text: boundedText(
         args.map(consoleArgText).filter(Boolean).join(" "),
         MAX_ENTRY_TEXT_CHARS,
       ),
-      source: "console",
-      at: topFrameOf(params && params.stackTrace),
-    });
+      timestamp_ms: Date.now(),
+    };
+    if (at) {
+      entry.at = at;
+    }
+    if (frames) {
+      entry.frames = frames;
+    }
+    recordConsole(tab, entry);
     return;
   }
   // An uncaught exception or an unhandled promise rejection. This is the one an agent most needs:
@@ -5366,7 +5405,15 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
   if (method === "Runtime.exceptionThrown") {
     const details = (params && params.exceptionDetails) || {};
     const thrown = details.exception || {};
-    recordConsole(tab, {
+    const at =
+      topFrameOf(details.stackTrace) ||
+      (details.url
+        ? boundedText(details.url, MAX_ENTRY_URL_CHARS) +
+          ":" +
+          ((Number(details.lineNumber) || 0) + 1)
+        : null);
+    const frames = topFramesOf(details.stackTrace);
+    const entry = {
       level: "error",
       // The exception's own description carries the class and message ("TypeError: x is not a
       // function"); details.text is usually just "Uncaught".
@@ -5375,31 +5422,41 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
         MAX_ENTRY_TEXT_CHARS,
       ),
       source: "exception",
-      at:
-        topFrameOf(details.stackTrace) ||
-        (details.url
-          ? boundedText(details.url, MAX_ENTRY_URL_CHARS) +
-            ":" +
-            ((Number(details.lineNumber) || 0) + 1)
-          : null),
-    });
+      timestamp_ms: Date.now(),
+    };
+    if (at) {
+      entry.at = at;
+    }
+    if (frames) {
+      entry.frames = frames;
+    }
+    recordConsole(tab, entry);
     return;
   }
   // What the BROWSER says about the page: a blocked mixed-content load, a CSP violation, a
   // subresource that 404ed. None of this reaches the page's console API, so without it an agent
   // sees a page that simply does not work and no reason why.
   if (method === "Log.entryAdded") {
-    const entry = (params && params.entry) || {};
-    recordConsole(tab, {
-      level: boundedText(entry.level, 16) || "info",
-      text: boundedText(entry.text, MAX_ENTRY_TEXT_CHARS),
-      source: boundedText(entry.source, 32) || "browser",
-      at: entry.url
-        ? boundedText(entry.url, MAX_ENTRY_URL_CHARS) +
-          ":" +
-          ((Number(entry.lineNumber) || 0) + 1)
-        : null,
-    });
+    const raw = (params && params.entry) || {};
+    const at = raw.url
+      ? boundedText(raw.url, MAX_ENTRY_URL_CHARS) +
+        ":" +
+        ((Number(raw.lineNumber) || 0) + 1)
+      : null;
+    const frames = topFramesOf(raw.stackTrace);
+    const entry = {
+      level: boundedText(raw.level, 16) || "info",
+      text: boundedText(raw.text, MAX_ENTRY_TEXT_CHARS),
+      source: boundedText(raw.source, 32) || "browser",
+      timestamp_ms: Date.now(),
+    };
+    if (at) {
+      entry.at = at;
+    }
+    if (frames) {
+      entry.frames = frames;
+    }
+    recordConsole(tab, entry);
     return;
   }
   // HTTP-auth interception (browser_http_auth). While Fetch is enabled we MUST answer every
@@ -5467,6 +5524,7 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
     tab.presenceKey = null;
     tab.pendingDialogPolicy = null;
     if (topFrameNav) {
+      tab.storageContext = null;
       // A new document: any in-flight request from the old page is moot -- reset so a request
       // that never reported completion cannot keep network_idle from ever resolving.
       tab.inflightRequests.clear();
@@ -5756,19 +5814,91 @@ async function snapshotCacheProbe(tabId) {
     expression:
       "(function(){var c=window.__chrome_control_mcp_changes__;" +
       "var r=c?c.read(false):null;" +
+      "var vv=window.visualViewport;" +
       "return {count:r&&Number.isFinite(r.count)?r.count:null," +
-      "href:location.href,sx:window.scrollX,sy:window.scrollY," +
+      "styleCount:r&&Number.isFinite(r.styleCount)?r.styleCount:0," +
+      "href:location.href,title:document.title,dpr:window.devicePixelRatio," +
+      "sx:window.scrollX,sy:window.scrollY," +
       "iw:window.innerWidth,ih:window.innerHeight," +
-      "vs:visualViewport?visualViewport.scale:1,ready:document.readyState};})()",
+      "vs:vv?vv.scale:1,vl:vv?vv.offsetLeft:0,vt:vv?vv.offsetTop:0," +
+      "ready:document.readyState};})()",
     returnByValue: true,
   }).catch(() => null);
   return res && res.result && res.result.value ? res.result.value : null;
 }
 
+// Single Runtime.evaluate fusing viewportState + readPageChanges(false) for captureSnapshot's
+// Wave 1, saving one CDP round-trip per cold snapshot.
+async function viewportAndChangesState(tabId) {
+  const res = await sendCdp(tabId, "Runtime.evaluate", {
+    expression:
+      "(function(){var c=window.__chrome_control_mcp_changes__;" +
+      "var r=c?c.read(false):null;" +
+      "var vv=window.visualViewport;" +
+      "return {dpr:window.devicePixelRatio,sx:window.scrollX,sy:window.scrollY," +
+      "href:location.href,title:document.title," +
+      "iw:window.innerWidth,ih:window.innerHeight," +
+      "vs:vv?vv.scale:1,vl:vv?vv.offsetLeft:0,vt:vv?vv.offsetTop:0," +
+      "count:r&&Number.isFinite(r.count)?r.count:null," +
+      "styleCount:r&&Number.isFinite(r.styleCount)?r.styleCount:0};})()",
+    returnByValue: true,
+  }).catch(() => null);
+  const v = res && res.result && res.result.value ? res.result.value : null;
+  const shown =
+    !v ||
+    typeof v.href !== "string" ||
+    !Number.isFinite(v.dpr) ||
+    v.dpr <= 0 ||
+    !Number.isFinite(v.iw) ||
+    !Number.isFinite(v.ih) ||
+    v.iw <= 0 ||
+    v.ih <= 0 ||
+    !Number.isFinite(v.sx) ||
+    !Number.isFinite(v.sy) ||
+    !Number.isFinite(v.vs) ||
+    v.vs <= 0 ||
+    !Number.isFinite(v.vl) ||
+    !Number.isFinite(v.vt)
+      ? {
+          ok: false,
+          dpr: 1,
+          scale: 1,
+          offsetX: 0,
+          offsetY: 0,
+          scrollX: 0,
+          scrollY: 0,
+          href: "",
+          title: "",
+          width: 0,
+          height: 0,
+        }
+      : {
+          ok: true,
+          dpr: v.dpr,
+          scale: v.vs,
+          offsetX: v.vl,
+          offsetY: v.vt,
+          scrollX: v.sx,
+          scrollY: v.sy,
+          href: v.href,
+          title: typeof v.title === "string" ? v.title : "",
+          width: Math.round(v.iw),
+          height: Math.round(v.ih),
+        };
+  const pageChange =
+    v && Number.isFinite(v.count)
+      ? {
+          count: v.count,
+          styleCount: Number.isFinite(v.styleCount) ? v.styleCount : 0,
+        }
+      : null;
+  return { shown, pageChange };
+}
+
 async function captureSnapshot(session, tabId) {
   const tab = tabStateOf(session, tabId);
   await ensureAttached(session, tabId);
-  // The capture runs independent CDP reads concurrently in two waves. A top-frame navigation part
+  // The capture runs independent CDP reads concurrently in one wave. A top-frame navigation part
   // way through does not throw -- it silently leaves geometry and AX nodes from document A joined
   // to the url/title (and stamped with the epoch) of document B, and backendNodeIds restart across
   // a cross-process navigation, so a ref minted from A can resolve to an unrelated element in B.
@@ -5776,8 +5906,8 @@ async function captureSnapshot(session, tabId) {
   // that mixed capture as the ref_index of record: the comparison has to happen here.
   const startEpoch = tab.domEpoch;
   // Fast reuse path for back-to-back read-only snapshot/find calls on an unchanged single-document
-  // page: verify via one 2 ms in-page probe that zero DOM mutations, scrolls, resizes, pinches, or
-  // URL changes occurred since the cached capture.
+  // page: verify via one 2 ms in-page probe that zero DOM or visibility-style mutations, scrolls,
+  // resizes, pinches, DPR changes, title changes, or URL changes occurred since the cached capture.
   const cached = tab.lastCapture;
   if (
     cached &&
@@ -5791,9 +5921,14 @@ async function captureSnapshot(session, tabId) {
       probe &&
       probe.ready === "complete" &&
       probe.count === cached.changeCount &&
+      probe.styleCount === cached.styleCount &&
       probe.href === cached.href &&
+      probe.title === cached.title &&
+      probe.dpr === cached.dpr &&
       probe.sx === cached.scrollX &&
       probe.sy === cached.scrollY &&
+      probe.vl === cached.offsetX &&
+      probe.vt === cached.offsetY &&
       Math.round(probe.iw) === cached.width &&
       Math.round(probe.ih) === cached.height &&
       probe.vs === cached.scale &&
@@ -5803,48 +5938,61 @@ async function captureSnapshot(session, tabId) {
       return { ...cached.result };
     }
   }
-  // Wave 1: independent snapshot, AX tree, viewport, tab info, frame tree, root document node,
-  // and mutation counter (used to validate cache hits on immediate follow-up reads).
-  const [snapshot, axTree, shown, info, frameTree, doc, pageChange] =
-    await Promise.all([
-      sendCdp(tabId, "DOMSnapshot.captureSnapshot", {
-        // cursor is what tells a styled div apart from scenery; it rides along with the geometry
-        // read rather than costing a call of its own.
-        computedStyles: ["cursor"],
-      }),
-      sendCdp(tabId, "Accessibility.getFullAXTree", {}),
-      viewportState(tabId),
-      tabInfo(tabId),
-      sendCdp(tabId, "Page.getFrameTree", {}).catch(() => null),
-      sendCdp(tabId, "DOM.getDocument", { depth: 0 }),
-      readPageChanges(tabId, false),
-    ]);
-  const rootNodeId = doc && doc.root && doc.root.nodeId;
+  // Single concurrent wave: DOMSnapshot, AX tree, fused viewport+changes state, tab info, and
+  // frame tree. Media and hidden file inputs are extracted directly from DOMSnapshot when
+  // available, avoiding a second wave of DOM.getDocument / querySelectorAll / describeNode calls.
+  const [snapshot, axTree, vpAndChanges, info, frameTree] = await Promise.all([
+    sendCdp(tabId, "DOMSnapshot.captureSnapshot", {
+      // cursor is what tells a styled div apart from scenery; it rides along with the geometry
+      // read rather than costing a call of its own.
+      computedStyles: ["cursor"],
+    }),
+    sendCdp(tabId, "Accessibility.getFullAXTree", {}),
+    viewportAndChangesState(tabId),
+    tabInfo(tabId),
+    sendCdp(tabId, "Page.getFrameTree", {}).catch(() => null),
+  ]);
+  const { shown, pageChange } = vpAndChanges;
   const boundsByBackend = buildBoundsMap(snapshot);
   const wiredByBackend = buildActionableMap(snapshot);
   const built = buildNodes(axTree, boundsByBackend, wiredByBackend);
-  // Wave 2: media elements and hidden file inputs share the single DOM root and run concurrently.
-  const [media, fileInputs] = await Promise.all([
-    collectMediaNodes(tabId, built.nodes, rootNodeId),
-    collectFileInputs(tabId, built.nodes, rootNodeId),
-  ]);
-  const withMedia = built.nodes.concat(media.nodes);
-  const remainingBudget = Math.max(0, MAX_CAPTURE_NODES - withMedia.length);
-  const keptFileInputs =
-    fileInputs.nodes.length > remainingBudget
-      ? fileInputs.nodes.slice(0, remainingBudget)
-      : fileInputs.nodes;
-  const nodes = withMedia.concat(keptFileInputs);
-  const truncated =
-    built.truncated ||
-    media.truncated ||
-    fileInputs.truncated ||
-    keptFileInputs.length < fileInputs.nodes.length;
+  const extracted = extractSnapshotMediaAndFileInputs(snapshot, built.nodes);
+  let nodes;
+  let truncated;
+  if (extracted !== null) {
+    nodes = built.nodes.concat(extracted.mediaNodes, extracted.fileNodes);
+    truncated = built.truncated || extracted.truncated;
+  } else {
+    // Fallback for minimal mock snapshots that omit DOMSnapshot documents[*].nodes.nodeName.
+    const doc = await sendCdp(tabId, "DOM.getDocument", { depth: 0 });
+    const rootNodeId = doc && doc.root && doc.root.nodeId;
+    const [media, fileInputs] = await Promise.all([
+      collectMediaNodes(tabId, built.nodes, rootNodeId),
+      collectFileInputs(tabId, built.nodes, rootNodeId),
+    ]);
+    const withMedia = built.nodes.concat(media.nodes);
+    const remainingBudget = Math.max(0, MAX_CAPTURE_NODES - withMedia.length);
+    const keptFileInputs =
+      fileInputs.nodes.length > remainingBudget
+        ? fileInputs.nodes.slice(0, remainingBudget)
+        : fileInputs.nodes;
+    nodes = withMedia.concat(keptFileInputs);
+    truncated =
+      built.truncated ||
+      media.truncated ||
+      fileInputs.truncated ||
+      keptFileInputs.length < fileInputs.nodes.length;
+  }
   // Where the viewport is, and which elements are wholly outside it: browser_snapshot's viewport
   // filter, browser_find's ordering and the elision of long outlines read these. A capture whose
   // viewport could not be read carries none, and is read as an older extension's.
   if (shown.ok) {
     markOffscreen(nodes, mainDocumentBackends(snapshot), visibleRect(shown));
+  }
+  // Zero-area nodes were already filtered in axNodeToCapture and offscreen status was already
+  // computed above; stripping `bounds` cuts ~45% of wire JSON serialized over native messaging.
+  for (let i = 0; i < nodes.length; i += 1) {
+    delete nodes[i].bounds;
   }
   // getFullAXTree + DOMSnapshot cover the main frame and its SAME-process subframes.
   // Cross-origin (out-of-process) iframes live in separate targets this single pass does
@@ -5902,10 +6050,15 @@ async function captureSnapshot(session, tabId) {
           epoch: tab.domEpoch,
           at: Date.now(),
           changeCount: pageChange.count,
+          styleCount: pageChange.styleCount,
           sameProcessDocs,
           href: shown.href,
+          title: shown.title,
+          dpr: shown.dpr,
           scrollX: shown.scrollX,
           scrollY: shown.scrollY,
+          offsetX: shown.offsetX,
+          offsetY: shown.offsetY,
           width: shown.width,
           height: shown.height,
           scale: shown.scale,
@@ -9295,9 +9448,44 @@ async function handleConsole(session, tabId, args) {
       "browser_console level must be one of: " + known.join(", ") + ".",
     );
   }
-  const matching = levels
-    ? tab.consoleEntries.filter((entry) => entry.level === levels)
-    : tab.consoleEntries;
+  const sourceFilter =
+    args && args.source !== undefined && args.source !== null
+      ? String(args.source).trim().toLowerCase()
+      : "";
+  const knownSources = ["console", "exception", "browser"];
+  if (sourceFilter !== "" && knownSources.indexOf(sourceFilter) < 0) {
+    throw new Error(
+      "browser_console source must be one of: " + knownSources.join(", ") + ".",
+    );
+  }
+  const textFilter =
+    args && typeof args.text === "string" && args.text.length > 0
+      ? args.text.toLowerCase()
+      : "";
+  const matching = tab.consoleEntries.filter((entry) => {
+    if (levels && entry.level !== levels) {
+      return false;
+    }
+    if (sourceFilter) {
+      const src = entry.source || "console";
+      if (sourceFilter === "browser") {
+        if (src === "console" || src === "exception") {
+          return false;
+        }
+      } else if (src !== sourceFilter) {
+        return false;
+      }
+    }
+    if (
+      textFilter &&
+      !String(entry.text || "")
+        .toLowerCase()
+        .includes(textFilter)
+    ) {
+      return false;
+    }
+    return true;
+  });
   const shown = boundedTail(matching, limit);
   const reply = {
     ok: true,
@@ -9328,12 +9516,56 @@ async function handleNetwork(session, tabId, args) {
     "browser_network limit",
   );
   const onlyFailed = Boolean(args && args.failed_only === true);
-  const matching = onlyFailed
-    ? tab.networkEntries.filter(
-        (entry) =>
-          entry.failed || (entry.status !== null && entry.status >= 400),
+  const urlContains =
+    args &&
+    typeof args.url_contains === "string" &&
+    args.url_contains.length > 0
+      ? args.url_contains.toLowerCase()
+      : "";
+  const resourceType =
+    args &&
+    typeof args.resource_type === "string" &&
+    args.resource_type.trim().length > 0
+      ? args.resource_type.trim().toLowerCase()
+      : "";
+  const methodFilter =
+    args && typeof args.method === "string" && args.method.trim().length > 0
+      ? args.method.trim().toUpperCase()
+      : "";
+  const matching = tab.networkEntries.filter((entry) => {
+    if (
+      onlyFailed &&
+      !entry.failed &&
+      !(
+        entry.status !== null &&
+        entry.status !== undefined &&
+        entry.status >= 400
       )
-    : tab.networkEntries;
+    ) {
+      return false;
+    }
+    if (
+      urlContains &&
+      !String(entry.url || "")
+        .toLowerCase()
+        .includes(urlContains)
+    ) {
+      return false;
+    }
+    if (
+      resourceType &&
+      String(entry.type || "").toLowerCase() !== resourceType
+    ) {
+      return false;
+    }
+    if (
+      methodFilter &&
+      String(entry.method || "").toUpperCase() !== methodFilter
+    ) {
+      return false;
+    }
+    return true;
+  });
   const shown = boundedTail(matching, limit);
   const reply = {
     ok: true,
@@ -9630,8 +9862,22 @@ async function handleListTabs(session) {
   await groupsSettled();
   const windowId = await sessionWindow(session);
   const groupTitles = new Map();
+  const [visible, windowGroups] = await Promise.all([
+    visibleTabs(session, windowId),
+    chrome.tabGroups && typeof chrome.tabGroups.query === "function"
+      ? chrome.tabGroups.query({ windowId }).catch(() => [])
+      : Promise.resolve([]),
+  ]);
+  for (const g of windowGroups || []) {
+    if (g && typeof g.id === "number") {
+      groupTitles.set(g.id, g.title || "");
+    }
+  }
+  const visibleById = new Map();
+  for (const t of visible) {
+    visibleById.set(t.id, t);
+  }
   const list = [];
-  const visible = await visibleTabs(session, windowId);
   for (const [shown, t] of visible.slice(0, MAX_LIST_TABS).entries()) {
     const entry = {
       index: shown,
@@ -9679,10 +9925,20 @@ async function handleListTabs(session) {
     entries: list.map((e) => ({ index: e.index, id: e.id })),
   };
   // Every tab the session holds, wherever it is: an agent working in two windows still sees its
-  // own tabs from either one, by the tab_id it acts on them with.
+  // own tabs from either one, by the tab_id it acts on them with. Reuse tabs already fetched in
+  // `visible` and resolve any cross-window held tabs concurrently.
+  const heldStates = Array.from(session.tabs.values());
+  const resolvedHeld = await Promise.all(
+    heldStates.map((state) =>
+      visibleById.has(state.id)
+        ? Promise.resolve(visibleById.get(state.id))
+        : chrome.tabs.get(state.id).catch(() => null),
+    ),
+  );
   const yours = [];
-  for (const state of session.tabs.values()) {
-    const tab = await chrome.tabs.get(state.id).catch(() => null);
+  for (let i = 0; i < heldStates.length; i += 1) {
+    const state = heldStates[i];
+    const tab = resolvedHeld[i];
     if (!tab) {
       continue;
     }
@@ -10526,7 +10782,15 @@ async function handlePermission(session, args) {
   return { ok: true, name: String(args.name).toLowerCase(), setting, pattern };
 }
 
-async function storageOperation(tabId, storageId, area, action, key, value) {
+async function getStorageContextId(tabId, tab) {
+  if (
+    tab &&
+    tab.storageContext &&
+    tab.storageContext.domEpoch === tab.domEpoch &&
+    Number.isInteger(tab.storageContext.contextId)
+  ) {
+    return { contextId: tab.storageContext.contextId, cached: true };
+  }
   const tree = await sendCdp(tabId, "Page.getFrameTree", {});
   const frameId =
     tree && tree.frameTree && tree.frameTree.frame && tree.frameTree.frame.id;
@@ -10544,6 +10808,22 @@ async function storageOperation(tabId, storageId, area, action, key, value) {
   if (!Number.isInteger(contextId)) {
     throw new Error("Could not create an isolated storage context.");
   }
+  if (tab) {
+    tab.storageContext = { contextId, domEpoch: tab.domEpoch };
+  }
+  return { contextId, cached: false };
+}
+
+async function storageOperation(
+  tabId,
+  storageId,
+  area,
+  action,
+  key,
+  value,
+  tab = null,
+  prefix = "",
+) {
   const operation = function (
     storageArea,
     storageAction,
@@ -10553,6 +10833,7 @@ async function storageOperation(tabId, storageId, area, action, key, value) {
     maxValue,
     maxKeys,
     maxKey,
+    keyPrefix,
   ) {
     try {
       if (location.origin !== expectedOrigin) {
@@ -10589,22 +10870,29 @@ async function storageOperation(tabId, storageId, area, action, key, value) {
       }
       if (storageAction === "keys") {
         const total = length();
-        const count = Math.min(total, maxKeys);
         const names = [];
+        let matched = 0;
         let cut = false;
-        for (let i = 0; i < count; i++) {
+        const filterPrefix = typeof keyPrefix === "string" ? keyPrefix : "";
+        for (let i = 0; i < total; i++) {
           let raw = String(proto.key.call(store, i));
-          if (raw.length > maxKey) {
-            cut = true;
-            raw = raw.slice(0, maxKey);
+          if (filterPrefix && !raw.startsWith(filterPrefix)) {
+            continue;
           }
-          names.push(raw);
+          matched += 1;
+          if (names.length < maxKeys) {
+            if (raw.length > maxKey) {
+              cut = true;
+              raw = raw.slice(0, maxKey);
+            }
+            names.push(raw);
+          }
         }
         return {
           ok: true,
           keys: names,
-          count: total,
-          capped: total > maxKeys,
+          count: matched,
+          capped: matched > maxKeys,
           keys_truncated: cut,
         };
       }
@@ -10647,21 +10935,40 @@ async function storageOperation(tabId, storageId, area, action, key, value) {
       return { ok: false, error: String(e && e.message ? e.message : e) };
     }
   };
-  const call = await sendCdp(tabId, "Runtime.callFunctionOn", {
-    executionContextId: contextId,
-    functionDeclaration: operation.toString(),
-    arguments: [
-      { value: area },
-      { value: action },
-      { value: key },
-      { value },
-      { value: storageId.securityOrigin },
-      { value: MAX_STORAGE_VALUE_CHARS },
-      { value: MAX_STORAGE_KEYS },
-      { value: MAX_STORAGE_KEY_CHARS },
-    ],
-    returnByValue: true,
-  });
+  const invoke = async (contextId) =>
+    await sendCdp(tabId, "Runtime.callFunctionOn", {
+      executionContextId: contextId,
+      functionDeclaration: operation.toString(),
+      arguments: [
+        { value: area },
+        { value: action },
+        { value: key },
+        { value },
+        { value: storageId.securityOrigin },
+        { value: MAX_STORAGE_VALUE_CHARS },
+        { value: MAX_STORAGE_KEYS },
+        { value: MAX_STORAGE_KEY_CHARS },
+        { value: prefix },
+      ],
+      returnByValue: true,
+    });
+  let ctx = await getStorageContextId(tabId, tab);
+  let call;
+  try {
+    call = await invoke(ctx.contextId);
+  } catch (err) {
+    if (!ctx.cached) {
+      if (tab) {
+        tab.storageContext = null;
+      }
+      throw err;
+    }
+    if (tab) {
+      tab.storageContext = null;
+    }
+    ctx = await getStorageContextId(tabId, tab);
+    call = await invoke(ctx.contextId);
+  }
   const result = call && call.result && call.result.value;
   if (call && call.exceptionDetails) {
     throw new Error(
@@ -10678,6 +10985,7 @@ async function storageOperation(tabId, storageId, area, action, key, value) {
 }
 
 async function handleStorage(session, tabId, args) {
+  const tab = tabStateOf(session, tabId);
   await ensureAttached(session, tabId);
   const action = String((args && args.action) || "").toLowerCase();
   if (["get", "set", "remove", "clear", "keys"].indexOf(action) < 0) {
@@ -10721,6 +11029,10 @@ async function handleStorage(session, tabId, args) {
   if (area === "local") {
     await requireSiteNotOtherHosts(session, info.url, "browser_storage");
   }
+  const prefix =
+    action === "keys" && args && typeof args.prefix === "string"
+      ? args.prefix
+      : "";
   const result = await storageOperation(
     tabId,
     storageId,
@@ -10728,6 +11040,8 @@ async function handleStorage(session, tabId, args) {
     action,
     args.key || "",
     action === "set" ? args.value : "",
+    tab,
+    prefix,
   );
   return Object.assign({ url: info.url }, result);
 }
@@ -10808,7 +11122,14 @@ async function handleCookies(session, args) {
   if (action === "get") {
     // Every cookie sent to a site the other application is working on is left out, and the reply
     // says how many were: a list that silently came back shorter would read as the whole jar.
-    const every = await chrome.cookies.getAll(storeQuery);
+    const rawEvery = await chrome.cookies.getAll(storeQuery);
+    const nameFilter =
+      args && typeof args.name === "string" && args.name.length > 0
+        ? args.name
+        : "";
+    const every = nameFilter
+      ? rawEvery.filter((cookie) => cookie.name === nameFilter)
+      : rawEvery;
     const all = every.filter((cookie) => !cookieReachesAny(cookie, sites));
     const reply = {
       ok: true,

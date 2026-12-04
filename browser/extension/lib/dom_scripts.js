@@ -41,13 +41,34 @@ export function domChangesFn() {
     }
     return false;
   };
-  const state = { count: 0, last: performance.now() };
+  const state = { count: 0, styleCount: 0, last: performance.now() };
+  const lastStyleVis = new WeakMap();
   const observer = new MutationObserver((records) => {
     for (const record of records) {
-      if (record.type === "attributes" && record.attributeName === "style") {
+      if (isOurs(record.target)) {
         continue;
       }
-      if (isOurs(record.target)) {
+      if (record.type === "attributes" && record.attributeName === "style") {
+        // Track visibility-related inline style toggles separately from state.count so CSS
+        // transform/position animations never churn changes.dom or quietMs, while a modal/menu
+        // toggled via style.display/visibility/opacity still invalidates the snapshot cache.
+        const s = record.target && record.target.style;
+        if (s) {
+          const vis =
+            s.display +
+            "|" +
+            s.visibility +
+            "|" +
+            s.opacity +
+            "|" +
+            s.pointerEvents +
+            "|" +
+            s.contentVisibility;
+          if (lastStyleVis.get(record.target) !== vis) {
+            lastStyleVis.set(record.target, vis);
+            state.styleCount += 1;
+          }
+        }
         continue;
       }
       let counted = 1;
@@ -167,6 +188,7 @@ export function domChangesFn() {
         }
         return {
           count: state.count,
+          styleCount: state.styleCount,
           quietMs: Math.round(performance.now() - state.last),
           elements: describe ? document.getElementsByTagName("*").length : 0,
           focusId,

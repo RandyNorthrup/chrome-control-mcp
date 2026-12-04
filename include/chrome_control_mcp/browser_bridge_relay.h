@@ -329,6 +329,13 @@ relayPumpOnceRaw(NativeIpcHandle pipe, const BrowserRawReadFn &browser_read,
                  const BrowserRawWriteFn &browser_write,
                  std::chrono::milliseconds cancel_poll = kRelayCancelPoll);
 
+/// Pump raw command/reply exchanges until either side closes, reusing one
+/// persistent browser-reply reader thread and wakeup primitive across the
+/// entire session instead of spawning and joining a thread per command.
+void runRawRelayLoop(NativeIpcHandle pipe, const BrowserRawReadFn &browser_read,
+                     const BrowserRawWriteFn &browser_write,
+                     std::chrono::milliseconds cancel_poll = kRelayCancelPoll);
+
 /// Blocking whole-frame read/write helpers for a synchronous (non-overlapped)
 /// client pipe handle. Exposed for the relay pump and its tests; each
 /// reads/writes the 4-byte little-endian length prefix plus body, guarding an

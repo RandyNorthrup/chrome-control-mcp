@@ -83,8 +83,15 @@ const EXPORTED = [
   "INTERACTABLE_ROLES",
   "consoleArgText",
   "topFrameOf",
+  "topFramesOf",
+  "recordConsole",
+  "cookieView",
+  "handleCookies",
+  "handleStorage",
   "handleConsole",
   "handleNetwork",
+  "extractSnapshotMediaAndFileInputs",
+  "SNAPSHOT_CACHE_TTL_MS",
   "handleDrag",
   "scrollContextFn",
   "boundedMs",
@@ -4021,24 +4028,58 @@ test("waitForNavigation honors domcontentloaded and commit via webNavigation", a
 test("captureSnapshot caches unchanged single-document captures and invalidates on mutation", async () => {
   let fullCaptureCount = 0;
   let domChangeCount = 3;
+  let styleChangeCount = 0;
+  let pageTitle = "Page A";
+  let domGetDocCount = 0;
   const worker = loadWorker({
     "tabs.get": async () => ({
       id: 1,
       url: "https://a.test/",
-      title: "Page A",
+      title: pageTitle,
     }),
     "debugger.sendCommand": async (_target, method, params) => {
       if (method === "DOMSnapshot.captureSnapshot") {
         fullCaptureCount += 1;
-        return { documents: [{}], strings: [] };
+        return {
+          documents: [
+            {
+              nodes: {
+                nodeName: [0, 1],
+                backendNodeId: [101, 102],
+                attributes: [[], [2, 3, 4, 5]],
+              },
+              layout: {
+                nodeIndex: [0],
+                bounds: [[10, 20, 100, 40]],
+                styles: [[]],
+              },
+            },
+          ],
+          strings: ["VIDEO", "INPUT", "type", "file", "aria-label", "Resume"],
+        };
       }
       if (method === "Accessibility.getFullAXTree") {
-        return { nodes: [] };
+        return {
+          nodes: [
+            {
+              nodeId: "n1",
+              role: { value: "button" },
+              name: { value: "Submit" },
+              backendDOMNodeId: 101,
+            },
+            {
+              nodeId: "n2",
+              role: { value: "InlineTextBox" },
+              name: { value: "Submit" },
+            },
+          ],
+        };
       }
       if (method === "Page.getFrameTree") {
         return { frameTree: { frame: { id: "1", url: "https://a.test/" } } };
       }
       if (method === "DOM.getDocument") {
+        domGetDocCount += 1;
         return { root: { nodeId: 1 } };
       }
       if (method === "DOM.querySelectorAll") {
@@ -4051,9 +4092,14 @@ test("captureSnapshot caches unchanged single-document captures and invalidates 
             result: {
               value: {
                 count: domChangeCount,
+                styleCount: styleChangeCount,
                 href: "https://a.test/",
+                title: pageTitle,
+                dpr: 1,
                 sx: 0,
                 sy: 0,
+                vl: 0,
+                vt: 0,
                 iw: 1280,
                 ih: 720,
                 vs: 1,
@@ -4061,9 +4107,6 @@ test("captureSnapshot caches unchanged single-document captures and invalidates 
               },
             },
           };
-        }
-        if (expr.includes("__chrome_control_mcp_changes__")) {
-          return { result: { value: { count: domChangeCount, quietMs: 500 } } };
         }
         if (expr.includes("devicePixelRatio")) {
           return {
@@ -4073,11 +4116,14 @@ test("captureSnapshot caches unchanged single-document captures and invalidates 
                 sx: 0,
                 sy: 0,
                 href: "https://a.test/",
+                title: pageTitle,
                 iw: 1280,
                 ih: 720,
                 vs: 1,
                 vl: 0,
                 vt: 0,
+                count: domChangeCount,
+                styleCount: styleChangeCount,
               },
             },
           };
@@ -4092,15 +4138,269 @@ test("captureSnapshot caches unchanged single-document captures and invalidates 
   tab.attached = true;
   session.tabs.set(1, tab);
 
+  const first = crossRealm(await worker.captureSnapshot(session, 1));
+  assert.equal(fullCaptureCount, 1);
+  // Media and hidden file inputs come straight out of DOMSnapshot with zero DOM.getDocument calls.
+  assert.equal(domGetDocCount, 0);
+  // InlineTextBox dropped, bounds stripped after markOffscreen, hidden file input extracted.
+  assert.equal(
+    first.nodes.some((n) => n.role === "inlinetextbox"),
+    false,
+  );
+  assert.equal(
+    first.nodes.every((n) => !("bounds" in n)),
+    true,
+  );
+  assert.equal(
+    first.nodes.some(
+      (n) => n.role === "filechooser" && n.name === "Resume" && n.hidden_input,
+    ),
+    true,
+  );
+  // Second capture with identical mutation & style counts hits the verified 20 s cache.
   await worker.captureSnapshot(session, 1);
   assert.equal(fullCaptureCount, 1);
-  // Second capture with identical mutation count hits the verified cache.
-  await worker.captureSnapshot(session, 1);
-  assert.equal(fullCaptureCount, 1);
-  // Any DOM mutation invalidates the cache immediately.
-  domChangeCount = 4;
+  // Visibility-style mutation invalidates the cache immediately.
+  styleChangeCount = 1;
   await worker.captureSnapshot(session, 1);
   assert.equal(fullCaptureCount, 2);
+  // Title change invalidates the cache immediately.
+  pageTitle = "Page B";
+  await worker.captureSnapshot(session, 1);
+  assert.equal(fullCaptureCount, 3);
+  // DOM mutation invalidates the cache immediately.
+  domChangeCount = 4;
+  await worker.captureSnapshot(session, 1);
+  assert.equal(fullCaptureCount, 4);
+});
+
+test("axNodeToCapture filters InlineTextBox, hidden, and zero-area layout boxes", () => {
+  const bounds = new Map([
+    [1, { x: 0, y: 0, width: 0, height: 20 }],
+    [2, { x: 0, y: 0, width: 40, height: 20 }],
+  ]);
+  assert.equal(
+    w.axNodeToCapture(
+      axNode("InlineTextBox", "line 1", []),
+      0,
+      bounds,
+      new Map(),
+    ),
+    null,
+  );
+  assert.equal(
+    w.axNodeToCapture(
+      axNode("button", "Hidden", [["hidden", true]]),
+      0,
+      bounds,
+      new Map(),
+    ),
+    null,
+  );
+  assert.equal(
+    w.axNodeToCapture(
+      axNode("button", "Zero", [], { backendDOMNodeId: 1 }),
+      0,
+      bounds,
+      new Map(),
+    ),
+    null,
+  );
+  const ok = w.axNodeToCapture(
+    axNode("button", "Visible", [], { backendDOMNodeId: 2 }),
+    0,
+    bounds,
+    new Map(),
+  );
+  assert.equal(ok.name, "Visible");
+});
+
+test("Batch 1 diagnostics: console coalescing, stack frames, filters, network filters, cookies, and storage cache", async () => {
+  assert.equal(w.SNAPSHOT_CACHE_TTL_MS, 20000);
+  // Stack trace formatting keeps up to 6 frames when >= 2 exist, null on single frame.
+  assert.equal(
+    w.topFramesOf({
+      callFrames: [{ url: "https://a.test/a.js", lineNumber: 0 }],
+    }),
+    null,
+  );
+  const frames = crossRealm(
+    w.topFramesOf({
+      callFrames: [
+        { functionName: "inner", url: "https://a.test/a.js", lineNumber: 4 },
+        { functionName: "outer", url: "https://a.test/b.js", lineNumber: 9 },
+      ],
+    }),
+  );
+  assert.deepEqual(frames, [
+    "inner@https://a.test/a.js:5",
+    "outer@https://a.test/b.js:10",
+  ]);
+
+  // Console coalescing + text/source filtering.
+  const { worker, session } = readerWorker();
+  const tab = session.tabs.get(1);
+  worker.recordConsole(tab, {
+    level: "warning",
+    text: "dup warn",
+    timestamp_ms: 1,
+  });
+  worker.recordConsole(tab, {
+    level: "warning",
+    text: "dup warn",
+    timestamp_ms: 2,
+  });
+  worker.recordConsole(tab, {
+    level: "error",
+    text: "TypeError: boom",
+    source: "exception",
+    at: "https://a.test/app.js:10",
+    timestamp_ms: 3,
+  });
+  worker.recordConsole(tab, {
+    level: "error",
+    text: "Failed to load resource",
+    source: "network",
+    timestamp_ms: 4,
+  });
+  const allConsole = crossRealm(await worker.handleConsole(session, 1, {}));
+  assert.equal(allConsole.entries.length, 3);
+  assert.equal(allConsole.entries[0].count, 2);
+  assert.equal(tab.consoleErrors, 2);
+  const bySource = crossRealm(
+    await worker.handleConsole(session, 1, { source: "browser" }),
+  );
+  assert.equal(bySource.entries.length, 1);
+  assert.equal(bySource.entries[0].source, "network");
+  const byText = crossRealm(
+    await worker.handleConsole(session, 1, { text: "boom" }),
+  );
+  assert.equal(byText.entries.length, 1);
+  assert.equal(byText.entries[0].source, "exception");
+
+  // Network url_contains, resource_type, and method filters.
+  tab.networkEntries.push(
+    {
+      method: "GET",
+      url: "https://a.test/api/users",
+      type: "Fetch",
+      status: 200,
+      ms: 5,
+    },
+    {
+      method: "POST",
+      url: "https://a.test/api/users",
+      type: "Fetch",
+      status: 201,
+      ms: 9,
+    },
+    {
+      method: "GET",
+      url: "https://a.test/logo.png",
+      type: "Image",
+      status: 200,
+      ms: 2,
+    },
+  );
+  const filteredNet = crossRealm(
+    await worker.handleNetwork(session, 1, {
+      url_contains: "/api/",
+      resource_type: "fetch",
+      method: "post",
+    }),
+  );
+  assert.equal(filteredNet.requests.length, 1);
+  assert.equal(filteredNet.requests[0].status, 201);
+
+  // cookieView omits false/null defaults.
+  const slimCookie = crossRealm(
+    w.cookieView({
+      name: "theme",
+      value: "dark",
+      domain: "a.test",
+      path: "/",
+      secure: false,
+      httpOnly: false,
+      session: false,
+    }),
+  );
+  assert.deepEqual(slimCookie, {
+    name: "theme",
+    value: "dark",
+    domain: "a.test",
+    path: "/",
+  });
+  const flagsCookie = crossRealm(
+    w.cookieView({
+      name: "sid",
+      value: "x".repeat(4100),
+      domain: "a.test",
+      path: "/",
+      secure: true,
+      httpOnly: true,
+      sameSite: "lax",
+      session: true,
+      expirationDate: 12345,
+    }),
+  );
+  assert.equal(flagsCookie.value_truncated, true);
+  assert.equal(flagsCookie.secure, true);
+  assert.equal(flagsCookie.http_only, true);
+  assert.equal(flagsCookie.same_site, "lax");
+  assert.equal(flagsCookie.session, true);
+  assert.equal(flagsCookie.expires, 12345);
+
+  // Storage isolated-world context caching & prefix filtering.
+  let worldsCreated = 0;
+  const storageWorker = loadWorker({
+    "tabs.get": async () => ({ id: 1, url: "https://a.test/", title: "A" }),
+    "debugger.sendCommand": async (_target, method, params) => {
+      if (method === "Page.getFrameTree") {
+        return { frameTree: { frame: { id: "f1" } } };
+      }
+      if (method === "Page.createIsolatedWorld") {
+        worldsCreated += 1;
+        return { executionContextId: 77 };
+      }
+      if (method === "Runtime.callFunctionOn") {
+        const prefix = params.arguments[8]?.value || "";
+        const keys = ["app_a", "app_b", "other"].filter((k) =>
+          k.startsWith(prefix),
+        );
+        return {
+          result: {
+            value: {
+              ok: true,
+              keys,
+              count: keys.length,
+              capped: false,
+              keys_truncated: false,
+            },
+          },
+        };
+      }
+      return {};
+    },
+  });
+  const sSess = storageWorker.makeSession();
+  const sTab = storageWorker.makeTabState(1, "opened");
+  sTab.attached = true;
+  sSess.tabs.set(1, sTab);
+  const firstKeys = crossRealm(
+    await storageWorker.handleStorage(sSess, 1, {
+      action: "keys",
+      prefix: "app_",
+    }),
+  );
+  assert.deepEqual(firstKeys.keys, ["app_a", "app_b"]);
+  assert.equal(worldsCreated, 1);
+  // Second call on same domEpoch reuses cached isolated world context.
+  await storageWorker.handleStorage(sSess, 1, { action: "keys" });
+  assert.equal(worldsCreated, 1);
+  // Navigation bumps domEpoch, triggering a fresh isolated world.
+  sTab.domEpoch += 1;
+  await storageWorker.handleStorage(sSess, 1, { action: "keys" });
+  assert.equal(worldsCreated, 2);
 });
 
 test("releaseCdpObjects skips CDP round-trip when no RemoteObjects were created", async () => {

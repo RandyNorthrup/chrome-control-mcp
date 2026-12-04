@@ -464,10 +464,14 @@ quint64 BrowserControl::routeOne(const QString &name,
       if (ref.isEmpty()) {
         return false;
       }
-      return browser::tabIdFromJson(
-          session_.refIndex().value(ref).toObject().value(
-              QStringLiteral("tabId")),
-          out);
+      const qint64 tab = session_.tabForRef(ref);
+      if (tab <= 0) {
+        return false;
+      }
+      if (out != nullptr) {
+        *out = tab;
+      }
+      return true;
     };
     for (const QString &key :
          {QStringLiteral("ref"), QStringLiteral("to_ref")}) {
@@ -1002,6 +1006,7 @@ ToolResult BrowserControl::uploadInPieces(quint64 id, const QString &name,
       address.insert(key, target.value(key));
     }
   }
+  const QString target_ref = arguments.value(QStringLiteral("ref")).toString();
   QJsonArray manifest;
   int index = 0;
   for (const browser::UploadSource &file : plan.files) {
@@ -1012,13 +1017,22 @@ ToolResult BrowserControl::uploadInPieces(quint64 id, const QString &name,
     for (int seq = 0; seq < total; ++seq) {
       // Stop immediately if a navigation/detach invalidated the target ref or
       // tab between chunks rather than streaming the rest of a huge file.
+      // Fast O(1) state check avoids re-running full schema validation on
+      // every 384 KiB piece; only formats the exact refusal on staleness.
       if (seq > 0) {
-        const QString invalid = session_.argumentsError(name, arguments);
-        if (!invalid.isEmpty()) {
-          return {.text = invalid,
-                  .is_error = true,
-                  .image_base64 = {},
-                  .image_mime = {}};
+        const bool maybe_invalid =
+            !session_.connected() ||
+            (!target_ref.isEmpty() && session_.tabForRef(target_ref) == 0) ||
+            (target_tab_id != 0 ? session_.tabStale(target_tab_id)
+                                : session_.refIndexStale());
+        if (maybe_invalid) {
+          const QString invalid = session_.argumentsError(name, arguments);
+          if (!invalid.isEmpty()) {
+            return {.text = invalid,
+                    .is_error = true,
+                    .image_base64 = {},
+                    .image_mime = {}};
+          }
         }
       }
       QString data;

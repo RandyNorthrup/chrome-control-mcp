@@ -3,11 +3,14 @@
 
 #pragma once
 
+#include "chrome_control_mcp/browser_contract.h"
+
 #include <QByteArray>
 #include <QHash>
 #include <QJsonObject>
 #include <QSet>
 #include <QString>
+#include <QVector>
 
 /// @file browser_bridge.h
 /// @brief The browser-control session state machine that lives in the
@@ -36,8 +39,6 @@
 /// navigated, closed, or was re-snapshotted without that node -- answers
 /// "Unknown element ref" instead of naming whatever took its number.
 namespace chrome_control_mcp::browser {
-
-struct SnapshotView; // browser_contract.h
 
 class BrowserBridgeSession {
 public:
@@ -168,7 +169,11 @@ public:
   void retireOutstanding();
 
   /// Every live ref, `eN -> {backendNodeId, role, name, tabId}`, across tabs.
-  [[nodiscard]] const QJsonObject &refIndex() const { return ref_index_; }
+  /// Materialized lazily on read so snapshot installs and ref lookups stay O(1)
+  /// via the internal hash map without paying QJsonObject's sorted-array cost.
+  [[nodiscard]] const QJsonObject &refIndex() const;
+  /// O(1) lookup of the tab id a live ref is bound to, or 0 when unknown.
+  [[nodiscard]] qint64 tabForRef(const QString &ref) const;
   /// True iff any tab's refs are stale.
   [[nodiscard]] bool refIndexStale() const;
   /// True iff @p tab_id has refs that are stale.
@@ -215,7 +220,8 @@ private:
   // had. @p known receives the refs carried, @p had_baseline whether the tab
   // had a snapshot of this same document to compare with.
   SnapshotView installSnapshot(const QJsonObject &capture, qint64 tab,
-                               QSet<QString> *known, bool *had_baseline);
+                               QSet<QString> *known, bool *had_baseline,
+                               bool build_outline = false);
   // Record @p shown as the tab's latest snapshot; returns the number of the
   // snapshot it repeats exactly, or 0.
   int recordSnapshot(qint64 tab, const QString &shown, int element_count);
@@ -288,7 +294,10 @@ private:
   // reply is shaped by what they asked: find, snapshot and read.
   QString outstanding_tool_;
   QJsonObject outstanding_args_;
-  QJsonObject ref_index_;
+  RefIndexMap ref_map_;
+  QHash<qint64, QVector<QString>> tab_refs_;
+  mutable QJsonObject ref_index_cache_;
+  mutable bool ref_index_dirty_{false};
 };
 
 } // namespace chrome_control_mcp::browser

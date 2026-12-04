@@ -204,6 +204,7 @@ private slots:
   void closeAndRelease_dropTheirTabsRefs();
   void clientName_isSanitizedOntoEveryFrame();
   void batch5_actionSnapshotFilterScreenshotFormatAndLeanRead();
+  void batch1_v118SnapshotDefaultCapO1RefsAndScreenshotFastValidation();
 };
 
 void BrowserBridgeTests::beginCommand_refusedWhenNotConnected() {
@@ -1684,6 +1685,105 @@ void BrowserBridgeTests::
   QVERIFY(!read_json.contains(QStringLiteral("iframesOmitted")));
   QVERIFY(!read_json.contains(QStringLiteral("omittedFrames")));
   QVERIFY(!read_json.contains(QStringLiteral("omittedFramesTruncated")));
+}
+
+void BrowserBridgeTests::
+    batch1_v118SnapshotDefaultCapO1RefsAndScreenshotFastValidation() {
+  BrowserBridgeSession session;
+  session.onHostConnected();
+
+  // Build a huge snapshot (> 30,000 chars) with an on-screen heading and many
+  // off-screen list items so the default standalone cap kicks in.
+  QJsonArray nodes;
+  nodes.append(
+      QJsonObject{{QStringLiteral("role"), QStringLiteral("heading")},
+                  {QStringLiteral("name"), QStringLiteral("Top Heading")},
+                  {QStringLiteral("depth"), 0},
+                  {QStringLiteral("interactable"), false},
+                  {QStringLiteral("visible"), true},
+                  {QStringLiteral("offscreen"), false}});
+  nodes.append(QJsonObject{{QStringLiteral("role"), QStringLiteral("region")},
+                           {QStringLiteral("name"), QStringLiteral("Feed")},
+                           {QStringLiteral("depth"), 0},
+                           {QStringLiteral("interactable"), false},
+                           {QStringLiteral("visible"), true},
+                           {QStringLiteral("backendNodeId"), 10},
+                           {QStringLiteral("offscreen"), true}});
+  for (int i = 0; i < 650; ++i) {
+    nodes.append(QJsonObject{
+        {QStringLiteral("role"), QStringLiteral("link")},
+        {QStringLiteral("name"),
+         QStringLiteral("Offscreen item %1 with descriptive label text for cap")
+             .arg(i)},
+        {QStringLiteral("depth"), 1},
+        {QStringLiteral("interactable"), true},
+        {QStringLiteral("visible"), true},
+        {QStringLiteral("backendNodeId"), 100 + i},
+        {QStringLiteral("offscreen"), true}});
+  }
+  const QJsonObject huge_payload{
+      {QStringLiteral("url"), QStringLiteral("https://big.example/")},
+      {QStringLiteral("title"), QStringLiteral("Big")},
+      {QStringLiteral("viewport"), QJsonObject{{QStringLiteral("scrollX"), 0},
+                                               {QStringLiteral("scrollY"), 0},
+                                               {QStringLiteral("width"), 1280},
+                                               {QStringLiteral("height"), 720},
+                                               {QStringLiteral("scale"), 1}}},
+      {QStringLiteral("nodes"), nodes}};
+
+  // Standalone browser_snapshot without max_chars auto-elides at 30,000 chars.
+  const auto snap_default =
+      session.beginCommand(QStringLiteral("browser_snapshot"), QJsonObject{});
+  QVERIFY(snap_default.ok);
+  const auto default_in = session.onReply(tabFrame(frameId(snap_default),
+                                                   QStringLiteral("snapshot"),
+                                                   huge_payload, kTab, 1));
+  QVERIFY(!default_in.is_error);
+  QVERIFY2(default_in.text.contains(
+               QStringLiteral("shortened to fit max_chars 30000")),
+           qPrintable(default_in.text.right(200)));
+  QVERIFY(default_in.text.size() <= 32000);
+
+  // Explicit max_chars overrides the 30,000 default.
+  const auto snap_wide =
+      session.beginCommand(QStringLiteral("browser_snapshot"),
+                           QJsonObject{{QStringLiteral("max_chars"), 100000}});
+  QVERIFY(snap_wide.ok);
+  const auto wide_in = session.onReply(tabFrame(
+      frameId(snap_wide), QStringLiteral("snapshot"), huge_payload, kTab, 1));
+  QVERIFY(!wide_in.is_error);
+  QVERIFY(!wide_in.text.contains(QStringLiteral("shortened to fit max_chars")));
+  QVERIFY(wide_in.text.size() > 35000);
+
+  // O(1) tabForRef agrees with lazy refIndex() before and after tab drop.
+  QCOMPARE(session.tabForRef(QStringLiteral("e1")), kTab);
+  QCOMPARE(session.tabForRef(QStringLiteral("e99999")), qint64{0});
+  QVERIFY(session.refIndex().contains(QStringLiteral("e1")));
+  session.forgetTabs({kTab});
+  QCOMPARE(session.tabForRef(QStringLiteral("e1")), qint64{0});
+  QVERIFY(session.refIndex().isEmpty());
+
+  // Zero-decode screenshot validation rejects invalid padding / mod-4 length /
+  // non-ASCII characters and still reads PNG dimensions from the 32-char
+  // prefix.
+  for (const QString &bad : {QStringLiteral("ABC"), QStringLiteral("A=AA"),
+                             QStringLiteral("AA\u00e9A")}) {
+    const auto shot =
+        session.beginCommand(QStringLiteral("browser_screenshot"), {});
+    QVERIFY(shot.ok);
+    const auto in = session.onReply(resultFrame(
+        frameId(shot), QStringLiteral("screenshot"), screenshotPayload(bad)));
+    QVERIFY2(in.is_error, qPrintable(bad));
+  }
+  const auto png_shot =
+      session.beginCommand(QStringLiteral("browser_screenshot"), {});
+  QVERIFY(png_shot.ok);
+  const auto png_in = session.onReply(
+      resultFrame(frameId(png_shot), QStringLiteral("screenshot"),
+                  screenshotPayload(pngHeaderBase64(1440, 900))));
+  QVERIFY(!png_in.is_error);
+  QVERIFY2(png_in.text.contains(QStringLiteral("1440x900 PNG")),
+           qPrintable(png_in.text));
 }
 
 QTEST_MAIN(BrowserBridgeTests)
