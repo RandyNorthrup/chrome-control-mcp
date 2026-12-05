@@ -1412,7 +1412,7 @@ export const PRESENCE_OVERLAY_CSS =
   "{position:fixed;top:0;left:0;width:24px;height:24px;z-index:2147483647;overflow:visible}" +
   "#" +
   AGENT_CURSOR_ID +
-  " .ccm-cursor{filter:drop-shadow(0 0 2px var(--ccm-hex)) " +
+  " .ccm-arrow{filter:drop-shadow(0 0 2px var(--ccm-hex)) " +
   "drop-shadow(0 0 5px rgba(var(--ccm-rgb),.95)) " +
   "drop-shadow(0 0 10px rgba(var(--ccm-rgb),.65))}" +
   "#" +
