@@ -8,6 +8,7 @@ entry's heading opens its GitHub release page and downloads. To hear about new r
 
 | Version                      | Released   | What it is                                                              |
 | ---------------------------- | ---------- | ----------------------------------------------------------------------- |
+| [1.18.2](#1182---2026-12-04) | 2026-12-04 | Scoped tab release, OAuth popup cleanup, and tab-tracking hardening     |
 | [1.18.1](#1181---2026-12-04) | 2026-12-04 | Multi-agent tab isolation, snapshot nesting, OOPIF, and CSP fixes       |
 | [1.18.0](#1180---2026-12-04) | 2026-12-04 | MCP 2025, cross-origin iframes, enterprise policy, and multi-browser    |
 | [1.17.0](#1170---2026-12-03) | 2026-12-03 | Leaner prompts, faster browser loops, and hardened builds               |
@@ -43,6 +44,28 @@ entry's heading opens its GitHub release page and downloads. To hear about new r
 | [1.1.0](#110---2026-09-21)   | 2026-09-21 | The agent works in a tab of its own                                     |
 | [1.0.1](#101---2026-09-16)   | 2026-09-16 | The bridge recovers when another server takes or removes its record     |
 | [1.0.0](#100---2026-08-20)   | 2026-08-20 | First public release                                                    |
+
+## [1.18.2] - 2026-12-04
+
+Scoped `browser_release { tab_id }` to release only the named tab and its popups without disturbing
+its opener or sibling tabs, fixed session-opened OAuth popup windows being kept open on release, and
+hardened held-tab tracking across tab-group transitions and `tabs.onReplaced` swaps.
+
+### Fixed
+
+- Scoped `browser_release { tab_id }` (`releaseScope`) to that tab and popups transitively opened
+  from it rather than sweeping sibling or opener tabs sharing the same `agent` name (keeping
+  `browser_release { agent }` for full agent-group release); releasing the current popup restores
+  `currentTabId` and `sessionWindowId` back to its still-held opener.
+- Updated `userIsLookingAt` and `releaseTabs` so auto-focused `type: "popup"` windows and
+  click-spawned popups (`openedFrom`) close on `browser_release` unless `keep_open: true` is passed,
+  preserving normal watched-tab and browser last-tab protections.
+- Hardened `onTabGroupChanged`, `syncSessionGroups`, and `chrome.tabs.onReplaced` so pre-grouping or
+  stale `groupId: -1` events cannot evict a newly created tab before it joins the session group, and
+  tabs whose ID is swapped during redirects/prerenders remain tracked and releasable via their
+  original `tab_id` with persisted leases.
+- Learned multi-profile tab ownership from `opened_tabs` in `BrowserControl::learnFromReply` and
+  propagated `other_agents_tabs_held` across multi-profile `browser_release` fan-out.
 
 ## [1.18.1] - 2026-12-04
 
@@ -1585,6 +1608,7 @@ tried were broken.
 - Unused JSON-RPC client payload helpers and obsolete test-only native-host loop.
 - Redundant quality branch; development and delivery now happen directly on `main`.
 
+[1.18.2]: https://github.com/RandyNorthrup/chrome-control-mcp/releases/tag/v1.18.2
 [1.18.1]: https://github.com/RandyNorthrup/chrome-control-mcp/releases/tag/v1.18.1
 [1.18.0]: https://github.com/RandyNorthrup/chrome-control-mcp/releases/tag/v1.18.0
 [1.17.0]: https://github.com/RandyNorthrup/chrome-control-mcp/releases/tag/v1.17.0
