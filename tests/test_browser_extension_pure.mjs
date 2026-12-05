@@ -6705,6 +6705,15 @@ test("v1.18.1 Report #8, #13, #14, #15, #16, #17, #19, #20d: shadow-piercing pag
     tag: "ARTICLE",
     children: [textNode("Visible match 2")],
   });
+  const multilineStatus = makeNode({
+    tag: "P",
+    children: [textNode("rich: text=alpha one\nalpha two|files=dot.png")],
+  });
+  const preBlock = makeNode({
+    tag: "PRE",
+    style: { whiteSpace: "pre" },
+    children: [textNode("pre line 1\npre line 2")],
+  });
   const bodyEl = makeNode({
     tag: "BODY",
     children: [
@@ -6712,6 +6721,8 @@ test("v1.18.1 Report #8, #13, #14, #15, #16, #17, #19, #20d: shadow-piercing pag
       hiddenSpam,
       srOnlySpam,
       shadowHost,
+      multilineStatus,
+      preBlock,
       ...repeatedLines,
       hiddenMatch,
       visibleMatch1,
@@ -6728,6 +6739,7 @@ test("v1.18.1 Report #8, #13, #14, #15, #16, #17, #19, #20d: shadow-piercing pag
     clip: targetEl._style?.clip || "auto",
     clipPath: targetEl._style?.clipPath || "none",
     fontSize: targetEl._style?.fontSize || "14px",
+    whiteSpace: targetEl._style?.whiteSpace || "normal",
   });
   const fakeDocument = {
     nodeType: 9,
@@ -6803,11 +6815,14 @@ test("v1.18.1 Report #8, #13, #14, #15, #16, #17, #19, #20d: shadow-piercing pag
   worker.globalThis.getComputedStyle = fakeGetComputedStyle;
 
   // #8, #13, #16: full read pierces shadowRoot, drops <script>/aria-hidden/sr-only,
-  // strips zero-width chars, and collapses 6 repeated "Facebook" lines into 1.
+  // strips zero-width chars, collapses repeated filler lines, collapses inline newlines under
+  // white-space:normal (matching innerText), and preserves newlines inside <pre>.
   const full = crossRealm(
     worker.pageReadFn("text", "full", "", 0, 8000, [], false),
   );
   assert.match(full.content, /Inside Shadow Post/);
+  assert.match(full.content, /rich: text=alpha one alpha two\|files=dot\.png/);
+  assert.match(full.content, /pre line 1\npre line 2/);
   assert.doesNotMatch(full.content, /__secret_bundle/);
   assert.doesNotMatch(full.content, /Aria Hidden Noise/);
   assert.doesNotMatch(full.content, /\u200B/);
@@ -6891,9 +6906,12 @@ test("v1.18.1 Report #12 & #12b: presence overlay is top-frame-only, CSP-safe vi
     },
   );
 
-  // #12b: Static CSS sheet exists and covers data-ccm-color + data-ccm-hidden.
+  // #12b: Static CSS sheet keeps cursor compact (24x24, never 100vw/100vh) with drop-shadow on
+  // .ccm-cursor so 4K/HiDPI screens never blur a full-viewport layer or inflate scrollbar extent.
   assert.match(worker.PRESENCE_OVERLAY_CSS, /data-ccm-hidden/);
   assert.match(worker.PRESENCE_OVERLAY_CSS, /data-ccm-color=['"]blue['"]/);
+  assert.doesNotMatch(worker.PRESENCE_OVERLAY_CSS, /100vw|100vh/);
+  assert.match(worker.PRESENCE_OVERLAY_CSS, /\.ccm-cursor\{filter:/);
 
   // #12 & #12b: Presence scripts bail out inside iframes and inject ZERO <style> or inline cssText.
   const presenceJs = worker.controlPresenceScript(120, 80, {

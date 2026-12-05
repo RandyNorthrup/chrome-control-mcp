@@ -1016,15 +1016,18 @@ export function pageReadFn(
         return rootEl.innerText || "";
       }
       const parts = [];
-      const walk = (node, isRoot) => {
+      const walk = (node, isRoot, preserveNl) => {
         if (!node) {
           return;
         }
         if (node.nodeType === 3) {
-          const cleaned = String(node.nodeValue || "").replace(
+          let cleaned = String(node.nodeValue || "").replace(
             /[\u200B-\u200D\uFEFF\u2060]/g,
             "",
           );
+          if (!preserveNl) {
+            cleaned = cleaned.replace(/[\r\n\t]+/g, " ");
+          }
           if (cleaned) {
             parts.push(cleaned);
           }
@@ -1032,7 +1035,7 @@ export function pageReadFn(
         }
         if (node.nodeType === 11) {
           for (let c = node.firstChild; c; c = c.nextSibling) {
-            walk(c, false);
+            walk(c, false, preserveNl);
           }
           return;
         }
@@ -1047,11 +1050,11 @@ export function pageReadFn(
           parts.push("\n");
           return;
         }
+        const cs = getComputedStyle(node);
         if (!isRoot) {
           if (node.hidden || node.getAttribute("aria-hidden") === "true") {
             return;
           }
-          const cs = getComputedStyle(node);
           if (
             !cs ||
             cs.display === "none" ||
@@ -1077,12 +1080,20 @@ export function pageReadFn(
             }
           }
         }
+        const ws = cs && cs.whiteSpace ? cs.whiteSpace : "";
+        const nextPre =
+          tag === "PRE" ||
+          tag === "TEXTAREA" ||
+          ws === "pre" ||
+          ws === "pre-wrap" ||
+          ws === "pre-line" ||
+          ws === "break-spaces";
         const isBlock = Boolean(BLOCK_TAGS[tag]);
         if (isBlock) {
           parts.push("\n");
         }
         if (node.shadowRoot) {
-          walk(node.shadowRoot, false);
+          walk(node.shadowRoot, false, nextPre);
         } else {
           if (
             tag.indexOf("-") > 0 &&
@@ -1095,7 +1106,7 @@ export function pageReadFn(
             }
           }
           for (let c = node.firstChild; c; c = c.nextSibling) {
-            walk(c, false);
+            walk(c, false, nextPre);
           }
         }
         if (tag === "TD" || tag === "TH") {
@@ -1104,7 +1115,7 @@ export function pageReadFn(
           parts.push("\n");
         }
       };
-      walk(rootEl, true);
+      walk(rootEl, true, false);
       const rawLines = parts.join("").split("\n");
       const outLines = [];
       let prevShort = "";
@@ -1398,8 +1409,11 @@ export const PRESENCE_OVERLAY_CSS =
   "letter-spacing:.07em;box-shadow:0 0 8px rgba(var(--ccm-rgb),.8)}" +
   "#" +
   AGENT_CURSOR_ID +
-  "{position:fixed;inset:0;width:100vw;height:100vh;z-index:2147483647;overflow:visible;" +
-  "filter:drop-shadow(0 0 2px var(--ccm-hex)) drop-shadow(0 0 5px rgba(var(--ccm-rgb),.95)) " +
+  "{position:fixed;top:0;left:0;width:24px;height:24px;z-index:2147483647;overflow:visible}" +
+  "#" +
+  AGENT_CURSOR_ID +
+  " .ccm-cursor{filter:drop-shadow(0 0 2px var(--ccm-hex)) " +
+  "drop-shadow(0 0 5px rgba(var(--ccm-rgb),.95)) " +
   "drop-shadow(0 0 10px rgba(var(--ccm-rgb),.65))}" +
   "#" +
   AGENT_CURSOR_ID +
