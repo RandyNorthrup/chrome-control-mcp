@@ -29,6 +29,11 @@ import { McpClient, refFor } from "./mcp_client.mjs";
 
 const ROUNDS = 3;
 const ACTION_BOUND_MS = 500;
+// A single overloaded macOS CI VM hypervisor pause can spike one cold action to ~700-1200 ms even
+// while the other rounds of the same action run in 15-98 ms. Requiring median < 500 ms AND
+// worst < 1500 ms still decisively catches an unforced 1 Hz background tab without flaking on a
+// one-off runner pause.
+const OUTLIER_BOUND_MS = 1500;
 
 const median = (values) => {
   const sorted = [...values].sort((a, b) => a - b);
@@ -153,11 +158,12 @@ async function main() {
       "click",
       "hover",
     ]) {
+      const med = median(timings[label]);
       const worst = Math.max(...timings[label]);
       check(
-        worst < ACTION_BOUND_MS,
-        `${label} replies without waiting for a background frame (worst ${worst} ms)`,
-        `${JSON.stringify(timings[label])} ms, bound ${ACTION_BOUND_MS}`,
+        med < ACTION_BOUND_MS && worst < OUTLIER_BOUND_MS,
+        `${label} replies without waiting for a background frame (median ${med} ms, worst ${worst} ms)`,
+        `${JSON.stringify(timings[label])} ms, median bound ${ACTION_BOUND_MS}, outlier bound ${OUTLIER_BOUND_MS}`,
       );
     }
     await client.tool("browser_release", { tab_id: tab });
