@@ -9220,13 +9220,19 @@ async function handleHover(session, tabId, args) {
         frame_x: Math.round(point.x),
         frame_y: Math.round(point.y),
       }));
-  // Move the on-page cursor before dispatching mouseMoved so the cursor overlay queues a
-  // compositor frame before the pointer event hits the browser InputRouter (avoids software-GPU
-  // hover stalls on headless/background tabs).
-  await moveAgentCursor(tabId, point.x, point.y);
-  await dispatchMouse(tabId, "mouseMoved", point.x, point.y, {
-    modifiers: parseModifiers(args.modifiers),
-  });
+  // Ordered on the CDP channel: move cursor overlay first, then dispatch mouseMoved in one wave
+  // (matching clickAt and handleScroll) so hover does not wait an extra round-trip behind cursor
+  // commit while still queueing a compositor frame ahead of the pointer event.
+  const hoverWave = [
+    moveAgentCursor(tabId, point.x, point.y),
+    dispatchMouse(tabId, "mouseMoved", point.x, point.y, {
+      modifiers: parseModifiers(args.modifiers),
+    }),
+  ];
+  for (const pending of hoverWave) {
+    pending.catch(() => {});
+  }
+  await Promise.all(hoverWave);
   const dwell = boundedMs(
     args.duration_ms,
     0,

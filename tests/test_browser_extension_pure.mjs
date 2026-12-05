@@ -6907,11 +6907,11 @@ test("v1.18.1 Report #12 & #12b: presence overlay is top-frame-only, CSP-safe vi
   );
 
   // #12b: Static CSS sheet keeps cursor compact (24x24, never 100vw/100vh) with drop-shadow on
-  // .ccm-cursor so 4K/HiDPI screens never blur a full-viewport layer or inflate scrollbar extent.
+  // static .ccm-arrow (not wrapping the animated .ccm-halo) so 4K/HiDPI screens never re-blur at 60 FPS.
   assert.match(worker.PRESENCE_OVERLAY_CSS, /data-ccm-hidden/);
   assert.match(worker.PRESENCE_OVERLAY_CSS, /data-ccm-color=['"]blue['"]/);
   assert.doesNotMatch(worker.PRESENCE_OVERLAY_CSS, /100vw|100vh/);
-  assert.match(worker.PRESENCE_OVERLAY_CSS, /\.ccm-cursor\{filter:/);
+  assert.match(worker.PRESENCE_OVERLAY_CSS, /\.ccm-arrow\{filter:/);
 
   // #12 & #12b: Presence scripts bail out inside iframes and inject ZERO <style> or inline cssText.
   const presenceJs = worker.controlPresenceScript(120, 80, {
