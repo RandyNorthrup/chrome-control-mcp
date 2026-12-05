@@ -567,9 +567,10 @@ test("release never closes the tab the user is looking at, nor the browser's las
   assert.ok(b.tabs.size >= 1, "the browser still has a tab");
 });
 
-test("releasing an agent's tab releases what it opened and that agent's other tabs, nobody else's", async () => {
-  // Reported from daily use: an agent released its tab_id and left two of its tabs open -- the
-  // popups its clicks had opened, held all day by a server that was still running.
+test("releasing tab_id releases that tab and what it opened, not sibling tabs; agent releases the whole group", async () => {
+  // Releasing a parent tab still cleans up popups its clicks opened, while releasing a single
+  // tab_id (such as an OAuth popup or one tab of a multi-tab agent) leaves its opener and sibling
+  // tabs held; browser_release { agent } releases an entire agent group at once.
   const b = await attachedBrowser();
   b.addTab({}); // the user's own
   const tab = (agent) => {
@@ -592,20 +593,40 @@ test("releasing an agent's tab releases what it opened and that agent's other ta
   const unnamedPopup = popupOf(unnamed);
   await settle();
 
+  // Releasing by tab_id takes that tab and its transitive popups, NOT alphaSecond.
   const released = await b.worker.handleRelease(b.session, {
     tab_id: alpha.id,
   });
   await settle();
   assert.deepEqual(
     new Set(released.closed),
-    new Set([alpha.id, alphaSecond.id, alphaPopup.id, popupOfPopup.id]),
-    "the tab, the agent's other tab, and every page opened from them",
+    new Set([alpha.id, alphaPopup.id, popupOfPopup.id]),
+    "the tab and every page opened from it",
   );
-  for (const t of [alpha, alphaSecond, alphaPopup, popupOfPopup]) {
+  for (const t of [alpha, alphaPopup, popupOfPopup]) {
     assert.ok(!b.tabs.has(t.id), "tab " + t.id + " is closed");
   }
+  assert.ok(
+    b.session.tabs.has(alphaSecond.id),
+    "sibling tab of the same agent stays held",
+  );
+  assert.equal(released.tabs_still_held, 1);
   assert.ok(b.session.tabs.has(beta.id), "another agent's tab is untouched");
   assert.ok(b.tabs.has(beta.id));
+
+  // Passing agent releases every remaining tab under that agent (and any popups from them).
+  const alphaSecondPopup = popupOf(alphaSecond);
+  await settle();
+  const releasedAgent = await b.worker.handleRelease(b.session, {
+    agent: "alpha",
+  });
+  await settle();
+  assert.deepEqual(
+    new Set(releasedAgent.closed),
+    new Set([alphaSecond.id, alphaSecondPopup.id]),
+  );
+  assert.equal(releasedAgent.tabs_still_held, 0);
+  assert.ok(b.session.tabs.has(beta.id), "beta is still untouched");
 
   // An unnamed agent cannot be told apart from another on the same server: its tab and what that
   // tab opened go, and the other unnamed tab stays.
@@ -617,6 +638,129 @@ test("releasing an agent's tab releases what it opened and that agent's other ta
     new Set([unnamed.id, unnamedPopup.id]),
   );
   assert.ok(b.session.tabs.has(unnamedOther.id));
+});
+
+test("v1.18.2 Report #12c: releasing an OAuth popup closes only the popup and keeps the borrowed opener tab held", async () => {
+  const b = await attachedBrowser();
+  b.addTab({}); // the user's own
+  const discord = b.addTab({ windowId: 1, url: "https://discord.com/app" });
+  b.worker.setCurrentTab(b.session, b.copy(discord), "discord-profile");
+  await settle();
+  assert.equal(b.session.tabs.get(discord.id).origin, "adopted");
+
+  // Discord click opens an OAuth popup in its own focused popup window (sole active tab).
+  const oauthPopup = b.addTab({
+    windowId: 2,
+    active: true,
+    openerTabId: discord.id,
+    url: "https://github.com/login/oauth/authorize",
+  });
+  b.worker.claimPopup(
+    b.session,
+    b.session.tabs.get(discord.id),
+    b.copy(oauthPopup),
+  );
+  b.focus(2, true, "popup");
+  await settle();
+  assert.equal(b.session.currentTabId, oauthPopup.id);
+
+  // Releasing tab_id:<popup> closes ONLY the popup, does NOT hand back the borrowed Discord tab,
+  // and restores currentTabId / sessionWindowId back to the still-held Discord tab.
+  const released = await b.worker.handleRelease(b.session, {
+    tab_id: oauthPopup.id,
+  });
+  await settle();
+  assert.deepEqual(Array.from(released.closed), [oauthPopup.id]);
+  assert.deepEqual(Array.from(released.handed_back), []);
+  assert.deepEqual(Array.from(released.kept_open), []);
+  assert.equal(released.tabs_still_held, 1);
+  assert.equal(b.tabs.has(oauthPopup.id), false, "popup window tab is closed");
+  assert.ok(b.session.tabs.has(discord.id), "borrowed Discord tab stays held");
+  assert.equal(
+    b.session.currentTabId,
+    discord.id,
+    "current tab returns to the still-held opener",
+  );
+  assert.equal(b.session.sessionWindowId, 1);
+
+  // A second click opens another OAuth popup; keep_open:true leaves it open without releasing Discord.
+  const keptPopup = b.addTab({
+    windowId: 3,
+    active: true,
+    openerTabId: discord.id,
+    url: "https://github.com/login/oauth/authorize?second=1",
+  });
+  b.worker.claimPopup(
+    b.session,
+    b.session.tabs.get(discord.id),
+    b.copy(keptPopup),
+  );
+  b.focus(3, true, "popup");
+  await settle();
+  const kept = await b.worker.handleRelease(b.session, {
+    tab_id: keptPopup.id,
+    keep_open: true,
+  });
+  await settle();
+  assert.deepEqual(Array.from(kept.closed), []);
+  assert.deepEqual(Array.from(kept.kept_open), [keptPopup.id]);
+  assert.deepEqual(Array.from(kept.handed_back), []);
+  assert.ok(b.tabs.has(keptPopup.id), "keep_open keeps the popup open");
+  assert.ok(b.session.tabs.has(discord.id), "Discord tab is still held");
+  assert.equal(b.session.currentTabId, discord.id);
+  assert.equal(b.session.sessionWindowId, 1);
+});
+
+test("v1.18.2 Report #12c: a held tab whose id is replaced or fires groupId:-1 before grouping stays releasable", async () => {
+  const b = await attachedBrowser();
+  b.addTab({}); // user's tab
+  const first = b.addTab({ active: false });
+  b.worker.holdTab(b.session, b.copy(first), "opened", "discord-profile");
+  await settle();
+  await settle();
+  const existingGroupId = b.tabs.get(first.id).groupId;
+  assert.ok(existingGroupId >= 0, "agent group already exists");
+
+  // Race 1: a newly held tab fires onUpdated({ groupId: -1 }) before initial grouping places it
+  // in ours -- must NOT be evicted as a user drag-out.
+  const fresh = b.addTab({ active: false, url: "https://discord.com/login" });
+  b.worker.holdTab(b.session, b.copy(fresh), "opened", "discord-profile");
+  b.fire(
+    "tabs.onUpdated",
+    fresh.id,
+    { groupId: -1 },
+    b.copy(b.tabs.get(fresh.id)),
+  );
+  await settle();
+  await settle();
+  assert.ok(
+    b.session.tabs.has(fresh.id),
+    "un-grouped new tab is not evicted by pre-group groupId:-1",
+  );
+  assert.equal(
+    b.tabs.get(fresh.id).groupId,
+    existingGroupId,
+    "and still joins its agent group",
+  );
+
+  // Race 2: Chrome swaps the tab's id via tabs.onReplaced (e.g. prerender/redirect swap) after
+  // the caller already received the original tab_id; releasing the original tab_id still succeeds.
+  const replacement = b.addTab({
+    active: false,
+    url: "https://discord.com/login?redirect_to=%2Fapp",
+  });
+  b.tabs.delete(fresh.id);
+  b.fire("tabs.onReplaced", replacement.id, fresh.id);
+  await settle();
+  assert.ok(b.session.tabs.has(replacement.id));
+
+  const released = await b.worker.handleRelease(b.session, {
+    tab_id: fresh.id,
+  });
+  await settle();
+  assert.deepEqual(Array.from(released.closed), [replacement.id]);
+  assert.equal(b.tabs.has(replacement.id), false);
+  assert.ok(b.session.tabs.has(first.id), "sibling tab stays held");
 });
 
 test("a close Chrome refuses is retried; one that never succeeds is handed back, not called closed", async () => {

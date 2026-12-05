@@ -61,7 +61,7 @@ export function fakeBrowser({
   };
   let nextTabId = 100;
   let nextGroupId = 500;
-  let focusedWindow = { id: 1, focused: true };
+  let focusedWindow = { id: 1, focused: true, type: "normal" };
 
   const on = (name) => ({
     addListener: (fn) => {
@@ -339,8 +339,8 @@ export function fakeBrowser({
     fire,
     addTab,
     copy,
-    focus: (windowId, focused = true) => {
-      focusedWindow = { id: windowId, focused };
+    focus: (windowId, focused = true, type = "normal") => {
+      focusedWindow = { id: windowId, focused, type };
     },
   };
 }

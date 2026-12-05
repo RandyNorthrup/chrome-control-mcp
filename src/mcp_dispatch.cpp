@@ -172,10 +172,11 @@ QString serverInstructions() {
       "call browser_upload with paths (ref optional). Each agent has its own "
       "isolated clipboard (never the system clipboard): copy/cut/paste keys "
       "and page buttons use it; stage text, HTML or files with "
-      "browser_clipboard. Call browser_release (with your tab_id) when done: "
-      "opened tabs close (pass keep_open:true to keep them), borrowed tabs are "
-      "handed back, never closed. If a reply notes the extension or server is "
-      "out of date, tell the user what it says.");
+      "browser_clipboard. Call browser_release (with tab_id for one tab or "
+      "agent for an agent group) when done: opened tabs close (pass "
+      "keep_open:true to keep them), borrowed tabs are handed back, never "
+      "closed. If a reply notes the extension or server is out of date, tell "
+      "the user what it says.");
 }
 
 QString negotiateProtocolVersion(const QJsonObject &request) {

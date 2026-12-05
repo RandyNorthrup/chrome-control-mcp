@@ -560,7 +560,8 @@ void BrowserControl::learnFromReply(quint64 id, const QJsonObject &reply) {
     window_owner_.insert(parsed, id);
   }
   for (const QString &list :
-       {QStringLiteral("tabs"), QStringLiteral("your_tabs")}) {
+       {QStringLiteral("tabs"), QStringLiteral("your_tabs"),
+        QStringLiteral("opened_tabs")}) {
     for (const auto &entry : payload.value(list).toArray()) {
       const QJsonObject tab = entry.toObject();
       const QJsonValue tab_id = tab.contains(QStringLiteral("tab_id"))
@@ -629,6 +630,7 @@ ToolResult BrowserControl::fanOut(const QString &name,
   QJsonArray failed;
   qint64 count = 0;
   qint64 still_held = 0;
+  qint64 other_agents_held = 0;
   bool capped = false;
   // Annotate each tab/window entry with the profile name that owns it so the
   // caller can route follow-up actions unambiguously.
@@ -673,6 +675,8 @@ ToolResult BrowserControl::fanOut(const QString &name,
            keep);
     count += payload.value(QStringLiteral("count")).toInteger();
     still_held += payload.value(QStringLiteral("tabs_still_held")).toInteger();
+    other_agents_held +=
+        payload.value(QStringLiteral("other_agents_tabs_held")).toInteger();
     capped = capped || payload.value(QStringLiteral("capped")).toBool();
   }
   // If every profile failed, surface the error directly instead of returning an
@@ -717,6 +721,10 @@ ToolResult BrowserControl::fanOut(const QString &name,
     }
     merged.insert(QStringLiteral("tabs_still_held"),
                   static_cast<double>(still_held));
+    if (other_agents_held > 0) {
+      merged.insert(QStringLiteral("other_agents_tabs_held"),
+                    static_cast<double>(other_agents_held));
+    }
   }
   if (!failed.isEmpty()) {
     merged.insert(QStringLiteral("failed"), failed);

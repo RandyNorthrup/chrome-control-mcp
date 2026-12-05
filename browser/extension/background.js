@@ -406,6 +406,11 @@ function makeSession(hub = CC_HUB) {
     // bound to them. Reported once, on the next reply, then forgotten.
     goneTabIds: new Set(),
 
+    // Chrome tab-id forwarding from chrome.tabs.onReplaced (removedTabId -> addedTabId), so callers
+    // holding the original tab_id returned before a prerender/redirect swap can still act on or
+    // release the live tab.
+    replacedTabIds: new Map(),
+
     // The tab the command in flight acted on, for its reply's tabId and domEpoch.
     actedTabId: null,
 
@@ -494,6 +499,11 @@ function makeTabState(tabId, origin) {
     // tab releases what it opened too: an agent that says it is done with its tab is done with the
     // pages its clicks spawned, and those were left open behind it.
     openedFrom: null,
+
+    // The Chrome tab-group id this worker last confirmed the tab inside, or null until grouped.
+    // Prevents an onUpdated({ groupId: -1 }) fired before initial grouping settles from being
+    // misread as the user dragging the tab out of the AI group.
+    groupedIn: null,
 
     // True while this session's debugger is attached to the tab, and the attach in progress if
     // one is, so a command and a background attach never race each other into two attaches.
@@ -1619,8 +1629,12 @@ async function handleFindTab(session, args) {
   if (!Number.isInteger(tabId) || heldByOtherHost(session, tabId)) {
     return none;
   }
-  const tab = await chrome.tabs.get(tabId).catch(() => null);
-  return tab ? { exists: true, held: session.tabs.has(tabId) } : none;
+  const resolvedId = resolveHeldTabId(session, tabId);
+  if (heldByOtherHost(session, resolvedId)) {
+    return none;
+  }
+  const tab = await chrome.tabs.get(resolvedId).catch(() => null);
+  return tab ? { exists: true, held: session.tabs.has(resolvedId) } : none;
 }
 
 const profileIdentityLoad = loadProfileIdentity();
@@ -3553,9 +3567,18 @@ async function syncSessionGroups(session) {
       if (typeof made !== "number") {
         continue;
       }
+      // Refresh the settle window after Chrome finishes the grouping call so slow tab-strip
+      // updates cannot outlive the window and look like a user ungroup.
+      expectGroupChange(ids);
       groupId = made;
       session.groups.set(key, groupId);
       session.lastTabListing = null; // grouping moves tabs together: every index after is unproven
+    }
+    for (const tab of tabs) {
+      const heldState = session.tabs.get(tab.id);
+      if (heldState) {
+        heldState.groupedIn = groupId;
+      }
     }
     const update = {
       title: groupTitle(session, agent),
@@ -3610,6 +3633,13 @@ function holdTab(session, tab, origin, agent) {
   let state = session.tabs.get(tab.id);
   if (state && typeof agent === "string" && agent !== state.agent) {
     state.agent = agent;
+    const targetGroup = session.groups.get(groupKey(tab.windowId, agent));
+    state.groupedIn =
+      typeof tab.groupId === "number" &&
+      targetGroup !== undefined &&
+      tab.groupId === targetGroup
+        ? targetGroup
+        : null;
     void refreshControlPresence(tab.id, true); // its frame takes the new group's colour
   }
   if (!state) {
@@ -3775,12 +3805,35 @@ async function activeTab(session) {
   return tabs[0];
 }
 
+// Follow chrome.tabs.onReplaced forwarding when Chrome swapped a held tab's id (e.g. prerender or
+// redirect swap) after the caller was handed the original tab_id.
+function resolveHeldTabId(session, tabId) {
+  if (!session || session.tabs.has(tabId) || !session.replacedTabIds) {
+    return tabId;
+  }
+  let current = tabId;
+  const seen = new Set([current]);
+  while (session.replacedTabIds.has(current)) {
+    const next = session.replacedTabIds.get(current);
+    if (seen.has(next)) {
+      break;
+    }
+    seen.add(next);
+    current = next;
+    if (session.tabs.has(current)) {
+      return current;
+    }
+  }
+  return tabId;
+}
+
 // A tab this session holds, by id, as the browser has it now. A tab another session of this host
 // holds is refused naming that session; one nobody holds is refused saying how to take it -- and
 // so is one the other host holds, word for word as an id that names no tab at all, so that an id
 // cannot be probed for whether the other application is using it.
 async function heldTab(session, tabId) {
-  if (!session.tabs.has(tabId)) {
+  const resolvedId = resolveHeldTabId(session, tabId);
+  if (!session.tabs.has(resolvedId)) {
     if (!heldByOtherHost(session, tabId)) {
       requireUnleasedTab(session, { id: tabId });
     }
@@ -3791,9 +3844,9 @@ async function heldTab(session, tabId) {
         "with browser_select_tab.",
     );
   }
-  const tab = await chrome.tabs.get(tabId).catch(() => null);
+  const tab = await chrome.tabs.get(resolvedId).catch(() => null);
   if (!tab) {
-    await dropTab(session, tabId, { closed: true });
+    await dropTab(session, resolvedId, { closed: true });
     throw new Error("Tab " + tabId + " has closed.");
   }
   return tab;
@@ -4180,11 +4233,20 @@ async function onTabGroupChanged(tabId, groupId) {
   if (held) {
     const session = held.session;
     const ours = session.groups.get(groupKey(tab.windowId, held.tab.agent));
-    if (groupId === ours || movingWindows(tabId) || ours === undefined) {
+    const liveGroupId = typeof tab.groupId === "number" ? tab.groupId : groupId;
+    // Only treat leaving the group as "the user dragged it back" when the tab had actually been
+    // placed in our group and is now outside it. Stale groupId:-1 events arriving before initial
+    // grouping finishes (or after the tab already settled into ours) must never evict a held tab.
+    if (
+      liveGroupId === ours ||
+      movingWindows(tabId) ||
+      ours === undefined ||
+      held.tab.groupedIn !== ours
+    ) {
       queueGroupSync(session);
       return;
     }
-    const moved = groupOwner(groupId);
+    const moved = groupOwner(liveGroupId);
     if (moved && moved.session === session) {
       // Dragged into another of this session's agent groups: it is that agent's tab now.
       holdTab(session, tab, held.tab.origin, moved.agent);
@@ -4239,7 +4301,12 @@ chrome.tabs.onReplaced.addListener((addedTabId, removedTabId) => {
   const { session, tab: state } = held;
   session.tabs.delete(removedTabId);
   session.goneTabIds.add(removedTabId);
+  if (!session.replacedTabIds) {
+    session.replacedTabIds = new Map();
+  }
+  session.replacedTabIds.set(removedTabId, addedTabId);
   state.attached = false;
+  state.groupedIn = null;
   releaseTabState(session, state);
   state.id = addedTabId;
   session.tabs.set(addedTabId, state);
@@ -4251,12 +4318,20 @@ chrome.tabs.onReplaced.addListener((addedTabId, removedTabId) => {
   if (session.currentTabId === removedTabId) {
     session.currentTabId = addedTabId;
   }
+  if (session.actedTabId === removedTabId) {
+    session.actedTabId = addedTabId;
+  }
   attachInBackground(session, addedTabId);
   queueGroupSync(session);
+  persistLeases();
 });
 
 chrome.tabs.onDetached.addListener((tabId) => {
   tabsMovingWindows.set(tabId, Date.now());
+  const held = holderOf(tabId);
+  if (held) {
+    held.tab.groupedIn = null;
+  }
 });
 
 chrome.tabs.onAttached.addListener((tabId, attachInfo) => {
@@ -4274,26 +4349,35 @@ chrome.tabs.onAttached.addListener((tabId, attachInfo) => {
 
 // -- When a session lets go -------------------------------------------------------
 
-// Whether the user is looking at this tab right now: the active tab of the focused Chrome window.
-// That tab is never closed out from under them, even one the session opened.
+// Whether the user is looking at this tab right now: the active tab of the focused normal Chrome
+// window. That tab is never closed out from under them, even one the session opened. A popup window
+// (type "popup", e.g. an OAuth popup) only has one tab and Chrome auto-focuses it on open, so it
+// is not treated as a normal tab the user switched to.
 async function userIsLookingAt(tabId) {
   const tab = await chrome.tabs.get(tabId).catch(() => null);
   if (!tab || !tab.active) {
     return false;
   }
   const win = await chrome.windows.getLastFocused().catch(() => null);
-  return Boolean(win && win.focused && win.id === tab.windowId);
+  if (!win || !win.focused || win.id !== tab.windowId) {
+    return false;
+  }
+  return win.type !== "popup";
 }
 
 // Let go of @p states: close the tabs the session opened (when @p closeOpened), hand back the
 // rest. Handing back means the tab leaves the AI group and loses the frame and badge, and is left
-// open exactly where it is. Two tabs are never closed whatever the session opened: the one the
-// user is looking at, and the browser's last tab -- Chrome would quit with it.
+// open exactly where it is. Two tabs are never closed whatever the session opened: a normal tab
+// the user is looking at, and the browser's last tab -- Chrome would quit with it. Click-spawned
+// popups (openedFrom) and popup windows always close unless keep_open is passed (or last tab).
 async function releaseTabs(session, states, { closeOpened }) {
   let toClose = [];
   if (closeOpened) {
     for (const state of states) {
-      if (state.origin === "opened" && !(await userIsLookingAt(state.id))) {
+      if (
+        state.origin === "opened" &&
+        (state.openedFrom !== null || !(await userIsLookingAt(state.id)))
+      ) {
         toClose.push(state.id);
       }
     }
@@ -4307,6 +4391,11 @@ async function releaseTabs(session, states, { closeOpened }) {
     }
   }
   const closing = new Set(toClose);
+  const releasedIds = new Set(states.map((s) => s.id));
+  const releasedCurrent =
+    session.currentTabId !== null && releasedIds.has(session.currentTabId)
+      ? states.find((s) => s.id === session.currentTabId) || null
+      : null;
   const result = { closed: [], handed_back: [], kept_open: [] };
   const leaving = [];
   for (const state of states) {
@@ -4321,6 +4410,13 @@ async function releaseTabs(session, states, { closeOpened }) {
     (state.origin === "opened" ? result.kept_open : result.handed_back).push(
       state.id,
     );
+  }
+  if (session.replacedTabIds && session.replacedTabIds.size > 0) {
+    for (const [oldId, newId] of [...session.replacedTabIds]) {
+      if (releasedIds.has(oldId) || releasedIds.has(newId)) {
+        session.replacedTabIds.delete(oldId);
+      }
+    }
   }
   await ungroupFromSession(session, leaving);
   if (toClose.length > 0) {
@@ -4347,6 +4443,28 @@ async function releaseTabs(session, states, { closeOpened }) {
         session.colors.delete(agent);
       }
     }
+    // If releasing a popup (or other current tab) left sibling/opener tabs held, restore current
+    // targeting to its still-held opener (or most recent held tab) so follow-up calls and new tabs
+    // do not stay pointed at a closed or released popup window.
+    if (releasedCurrent) {
+      const opener =
+        releasedCurrent.openedFrom !== null &&
+        session.tabs.has(releasedCurrent.openedFrom)
+          ? session.tabs.get(releasedCurrent.openedFrom)
+          : null;
+      const nextState =
+        opener ||
+        [...session.tabs.values()].sort(
+          (a, b) => b.lastUsedAt - a.lastUsedAt,
+        )[0];
+      if (nextState) {
+        session.currentTabId = nextState.id;
+        const nextTab = await chrome.tabs.get(nextState.id).catch(() => null);
+        if (nextTab && typeof nextTab.windowId === "number") {
+          session.sessionWindowId = nextTab.windowId;
+        }
+      }
+    }
   }
   // An agent that let go of its last tab let go of its clipboard with it.
   forgetReleasedClipboards(session);
@@ -4363,6 +4481,9 @@ async function standDown(session, { closeOpened }) {
   });
   session.currentTabId = null;
   session.commandGeneration++;
+  if (session.replacedTabIds) {
+    session.replacedTabIds.clear();
+  }
   clearUploads(session);
   discardRecording(session);
   session.clipboards.clear();
@@ -4370,21 +4491,10 @@ async function standDown(session, { closeOpened }) {
   return result;
 }
 
-// What an agent lets go of when it releases @p state: that tab, every tab opened from it (and from
-// those), and -- when the agent named itself -- every other tab under that name. Releasing only the
-// one tab left the agent's popups and its other tabs open behind it, held all day by a server that
-// was still running; an agent that says it is done is done with all of them. An agent with no name
-// is not told apart from other unnamed agents on the same server, so for it the tab and what it
-// opened is the whole of what is certainly its own.
-function releaseScope(session, state) {
-  const ids = new Set([state.id]);
-  if (state.agent) {
-    for (const other of session.tabs.values()) {
-      if (other.agent === state.agent) {
-        ids.add(other.id);
-      }
-    }
-  }
+// Expand @p seedIds to include every held tab transitively opened from them (popups spawned by a
+// tab's clicks), so releasing a parent tab never strands its popups open in an AI group.
+function withOpenedDescendants(session, seedIds) {
+  const ids = new Set(seedIds);
   for (let grew = true; grew;) {
     grew = false;
     for (const other of session.tabs.values()) {
@@ -4398,7 +4508,14 @@ function releaseScope(session, state) {
       }
     }
   }
-  return [...ids].map((id) => session.tabs.get(id));
+  return [...ids].map((id) => session.tabs.get(id)).filter(Boolean);
+}
+
+// What an agent lets go of when it passes tab_id: that tab and every popup transitively opened
+// from it -- never its opener, and never sibling tabs that share the same agent name. Pass
+// browser_release { agent } to release an entire agent group.
+function releaseScope(session, state) {
+  return withOpenedDescendants(session, [state.id]);
 }
 
 // Close @p tabIds, and report the ones still open afterwards. Chrome refuses a removal while the
@@ -4440,7 +4557,8 @@ async function handleRelease(session, args) {
     if (!Number.isInteger(named) || named <= 0) {
       throw new Error("tab_id must be a positive integer.");
     }
-    const state = session.tabs.get(named);
+    const resolvedId = resolveHeldTabId(session, named);
+    const state = session.tabs.get(resolvedId);
     if (!state) {
       throw new Error(
         "Tab " +
@@ -4472,9 +4590,10 @@ async function handleRelease(session, args) {
     });
   }
   if (targetAgent) {
-    const owned = [...session.tabs.values()].filter(
-      (s) => (s.agent || "") === targetAgent,
-    );
+    const seedIds = [...session.tabs.values()]
+      .filter((s) => (s.agent || "") === targetAgent)
+      .map((s) => s.id);
+    const owned = withOpenedDescendants(session, seedIds);
     const result = await releaseTabs(session, owned, { closeOpened });
     const otherRemaining = session.tabs.size;
     return Object.assign({ ok: true }, result, {
@@ -4714,14 +4833,17 @@ async function loadLeases() {
     session.serverId = serverId;
     for (const pair of entry.tabs) {
       const [id, origin, agent, openedFrom] = Array.isArray(pair) ? pair : [];
-      if (
-        Number.isInteger(id) &&
-        (origin === "opened" || origin === "adopted") &&
-        (await chrome.tabs.get(id).catch(() => null))
-      ) {
+      const liveTab =
+        Number.isInteger(id) && (origin === "opened" || origin === "adopted")
+          ? await chrome.tabs.get(id).catch(() => null)
+          : null;
+      if (liveTab) {
         const state = makeTabState(id, origin);
         state.agent = typeof agent === "string" ? agent : "";
         state.openedFrom = Number.isInteger(openedFrom) ? openedFrom : null;
+        if (typeof liveTab.groupId === "number" && liveTab.groupId >= 0) {
+          state.groupedIn = liveTab.groupId;
+        }
         session.tabs.set(id, state);
       }
     }
@@ -12630,10 +12752,17 @@ async function handleDialog(session, tabId, args) {
 function waitForComplete(tabId, priorUrl) {
   return new Promise((resolve, reject) => {
     let done = false;
+    let trackedTabId = tabId;
     // The deadline timer is held so a completed load can cancel it. Left running, every navigate,
     // back/forward and reload pins its listener and this closure alive for the rest of the
     // 15 s window -- in a service worker that is also a keepalive nothing asked for.
     let timer = null;
+    const hasOnReplaced = Boolean(
+      chrome.tabs &&
+      chrome.tabs.onReplaced &&
+      typeof chrome.tabs.onReplaced.addListener === "function" &&
+      typeof chrome.tabs.onReplaced.removeListener === "function",
+    );
     const settle = (fn, value) => {
       if (done) {
         return;
@@ -12645,21 +12774,40 @@ function waitForComplete(tabId, priorUrl) {
       }
       chrome.tabs.onUpdated.removeListener(listener);
       chrome.tabs.onRemoved.removeListener(onRemoved);
+      if (hasOnReplaced) {
+        chrome.tabs.onReplaced.removeListener(onReplaced);
+      }
       fn(value);
     };
     const finish = (completed) => settle(resolve, completed);
     const listener = (id, info) => {
-      if (id === tabId && info.status === "complete") {
+      if (id === trackedTabId && info.status === "complete") {
         finish(true);
       }
     };
     const onRemoved = (id) => {
-      if (id === tabId) {
+      if (id === trackedTabId) {
         settle(reject, new Error("The tab closed while navigating."));
+      }
+    };
+    const onReplaced = (addedTabId, removedTabId) => {
+      if (removedTabId === trackedTabId) {
+        trackedTabId = addedTabId;
+        chrome.tabs.get(trackedTabId).then(
+          (tab) => {
+            if (tabSettledAt(tab, priorUrl)) {
+              finish(true);
+            }
+          },
+          () => {},
+        );
       }
     };
     chrome.tabs.onUpdated.addListener(listener);
     chrome.tabs.onRemoved.addListener(onRemoved);
+    if (hasOnReplaced) {
+      chrome.tabs.onReplaced.addListener(onReplaced);
+    }
     // On this worker's clock, which Chrome coalesces while it is in the background: the page
     // that would keep better time is the one being replaced by this very navigation, so there is
     // none to ask. A late deadline only reports a load that never completed later than it could.
@@ -12707,6 +12855,7 @@ function waitForNavigation(tabId, priorUrl, waitUntil) {
   }
   return new Promise((resolve, reject) => {
     let done = false;
+    let trackedTabId = tabId;
     let timer = null;
     const webNav = chrome.webNavigation;
     const navEvent =
@@ -12717,6 +12866,12 @@ function waitForNavigation(tabId, priorUrl, waitUntil) {
       navEvent &&
       typeof navEvent.addListener === "function" &&
       typeof navEvent.removeListener === "function",
+    );
+    const hasOnReplaced = Boolean(
+      chrome.tabs &&
+      chrome.tabs.onReplaced &&
+      typeof chrome.tabs.onReplaced.addListener === "function" &&
+      typeof chrome.tabs.onReplaced.removeListener === "function",
     );
     const settle = (fn, value) => {
       if (done) {
@@ -12732,16 +12887,19 @@ function waitForNavigation(tabId, priorUrl, waitUntil) {
       if (hasNavEvent) {
         navEvent.removeListener(onNavEvent);
       }
+      if (hasOnReplaced) {
+        chrome.tabs.onReplaced.removeListener(onReplaced);
+      }
       fn(value);
     };
     const finish = (completed) => settle(resolve, completed);
     const onNavEvent = (details) => {
-      if (details && details.tabId === tabId && details.frameId === 0) {
+      if (details && details.tabId === trackedTabId && details.frameId === 0) {
         finish(true);
       }
     };
     const onUpdated = (id, info) => {
-      if (id !== tabId) {
+      if (id !== trackedTabId) {
         return;
       }
       if (info.status === "complete") {
@@ -12756,14 +12914,38 @@ function waitForNavigation(tabId, priorUrl, waitUntil) {
       }
     };
     const onRemoved = (id) => {
-      if (id === tabId) {
+      if (id === trackedTabId) {
         settle(reject, new Error("The tab closed while navigating."));
+      }
+    };
+    const onReplaced = (addedTabId, removedTabId) => {
+      if (removedTabId === trackedTabId) {
+        trackedTabId = addedTabId;
+        chrome.tabs.get(trackedTabId).then(
+          (tab) => {
+            if (tabSettledAt(tab, priorUrl)) {
+              finish(true);
+            } else if (
+              waitUntil === "commit" &&
+              tab &&
+              tab.url &&
+              tab.url !== priorUrl &&
+              tab.url !== "about:blank"
+            ) {
+              finish(true);
+            }
+          },
+          () => {},
+        );
       }
     };
     chrome.tabs.onUpdated.addListener(onUpdated);
     chrome.tabs.onRemoved.addListener(onRemoved);
     if (hasNavEvent) {
       navEvent.addListener(onNavEvent);
+    }
+    if (hasOnReplaced) {
+      chrome.tabs.onReplaced.addListener(onReplaced);
     }
     timer = setTimeout(() => finish(false), NAV_TIMEOUT_MS);
     chrome.tabs.get(tabId).then(
@@ -12790,7 +12972,7 @@ function waitForNavigation(tabId, priorUrl, waitUntil) {
 // that omits it receives the session as its tabId and the tab id as its args.
 // That is not a type error in JavaScript -- it surfaces as args.url being
 // undefined, and the caller is told its perfectly good URL is not http(s).
-async function handleNavigate(_session, tabId, args) {
+async function handleNavigate(session, tabId, args) {
   const url = normalizeUrl(args && args.url);
   if (!url) {
     throw new Error(
@@ -12806,7 +12988,8 @@ async function handleNavigate(_session, tabId, args) {
   // slow navigation is indistinguishable from a completed one, and the model reads a partial
   // page as the final one.
   const loaded = await waitForNavigation(tabId, before.url, waitUntil);
-  const info = await tabInfo(tabId);
+  const liveTabId = resolveHeldTabId(session, tabId);
+  const info = await tabInfo(liveTabId);
   return { ok: true, url: info.url, title: info.title, load_complete: loaded };
 }
 
@@ -13253,20 +13436,23 @@ async function handleNewTab(session, args) {
     loaded = await waitForNavigation(tab.id, null, waitUntil);
   }
   // The tab is in its agent's group, under its name, before the reply says it is open: grouping
-  // can also move it, so its index is read after.
+  // can also move it, so its index is read after. Follow onReplaced if Chrome swapped the tab id
+  // during initial load/redirect.
   await groupsSettled();
-  const now = await chrome.tabs.get(tab.id);
+  const liveTabId = resolveHeldTabId(session, tab.id);
+  session.actedTabId = liveTabId;
+  const now = await chrome.tabs.get(liveTabId);
   const reply = {
     ok: true,
-    tab_id: tab.id,
+    tab_id: liveTabId,
     index: await shownIndex(session, now),
     url: now.url || now.pendingUrl || "",
     title: now.title || "",
     load_complete: loaded,
   };
-  if (args && args.snapshot === true && session.tabs.has(tab.id)) {
+  if (args && args.snapshot === true && session.tabs.has(liveTabId)) {
     try {
-      reply.snapshot = await settledSnapshot(session, tab.id);
+      reply.snapshot = await settledSnapshot(session, liveTabId);
     } catch (error) {
       reply.snapshot_error = String(
         error && error.message ? error.message : error,
