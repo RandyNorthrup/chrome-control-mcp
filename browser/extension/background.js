@@ -8665,6 +8665,7 @@ function controlPresenceScript(x, y, look) {
     "['fill','#ffffff'],['stroke','#12001a'],['stroke-width','1.3'],['stroke-linejoin','round']]" +
     ".forEach(function(a){p.setAttribute(a[0],a[1]);});" +
     "g.appendChild(h);g.appendChild(p);c.appendChild(g);}" +
+    "g.setAttribute('class','ccm-cursor');" +
     "var v=window.visualViewport||{offsetLeft:0,offsetTop:0};" +
     "g.setAttribute('transform','translate('+(" +
     px +
