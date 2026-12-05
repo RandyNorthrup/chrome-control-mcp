@@ -8430,15 +8430,17 @@ async function settleScroll(tabId, flushFrameMs = 250) {
       // instant scroll stopped and that scroll-driven DOM updates ran. Capped once by flushFrameMs
       // so pointer/scroll actions stay responsive while clicks wait for scroll-driven DOM updates.
       flushedFrame = true;
+      const capMs = Math.max(1, Math.round(flushFrameMs));
       await raceDeadline(
         sendCdp(tabId, "Runtime.evaluate", {
           expression:
-            "new Promise(function(resolve){requestAnimationFrame(function(){resolve(true);});})",
+            `new Promise(function(resolve){var done=false;function fin(){if(!done){done=true;resolve(true);}}` +
+            `requestAnimationFrame(fin);setTimeout(fin,${capMs});})`,
           awaitPromise: true,
           returnByValue: true,
-          timeout: flushFrameMs + 50,
+          timeout: capMs + 50,
         }).catch(() => null),
-        flushFrameMs,
+        capMs + 25,
       );
     } else {
       await pageDelay(tabId, SCROLL_SETTLE_STEP_MS).catch(() => {});
