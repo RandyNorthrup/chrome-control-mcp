@@ -8,6 +8,7 @@ entry's heading opens its GitHub release page and downloads. To hear about new r
 
 | Version                      | Released   | What it is                                                              |
 | ---------------------------- | ---------- | ----------------------------------------------------------------------- |
+| [1.18.1](#1181---2026-12-04) | 2026-12-04 | Multi-agent tab isolation, snapshot nesting, OOPIF, and CSP fixes       |
 | [1.18.0](#1180---2026-12-04) | 2026-12-04 | MCP 2025, cross-origin iframes, enterprise policy, and multi-browser    |
 | [1.17.0](#1170---2026-12-03) | 2026-12-03 | Leaner prompts, faster browser loops, and hardened builds               |
 | [1.16.0](#1160---2026-11-18) | 2026-11-18 | One extension for Chrome Control MCP and S.A.K. Utility                 |
@@ -42,6 +43,54 @@ entry's heading opens its GitHub release page and downloads. To hear about new r
 | [1.1.0](#110---2026-09-21)   | 2026-09-21 | The agent works in a tab of its own                                     |
 | [1.0.1](#101---2026-09-16)   | 2026-09-16 | The bridge recovers when another server takes or removes its record     |
 | [1.0.0](#100---2026-08-20)   | 2026-08-20 | First public release                                                    |
+
+## [1.18.1] - 2026-12-04
+
+Field-test reliability fixes across multi-agent tab isolation, large-page snapshot capture and
+nesting, `browser_find` matching, nested cross-origin OOPIF screenshots and clicks, SPA navigation,
+shadow-piercing `browser_read`, and CSP-safe top-frame-only presence overlays.
+
+### Added
+
+- Optional `agent` scoping on `browser_tabs` (`your_tabs`, `other_agent_tabs`,
+  `held_by_other_agent`, `shared_session_agents`) and `browser_release` so sibling agents sharing
+  one MCP server can inspect and release only their own tabs and refs.
+- Optional `all: true` on `browser_read` with `selector`, `include: ["href"]` and role-only search
+  on `browser_find`, `full_urls: true` on `browser_frames`, `case_sensitive` / `exclude_editable` /
+  combined `selector` + `text` on `browser_wait_for`, and `all_history: true` on `browser_console`.
+- Actionable viewport-clipping edge notes on clipped ref screenshots, `browser_wait_for` timeout
+  diagnostics (`result: "timeout"`, live `url`/`title`, `conditions`, `inflight_requests`), and
+  post-`browser_type` target-replacement / focus-shift notices.
+
+### Fixed
+
+- Enforced ref-to-`tab_id` ownership binding before staleness checks in `BrowserBridgeSession` so
+  cross-tab stale refs report the tab mismatch rather than telling a caller to re-snapshot another
+  agent's tab; updated stale-ref errors to recommend `browser_find or browser_snapshot`.
+- Prioritized on-screen nodes and their ancestor chains inside `MAX_CAPTURE_NODES`, extracted
+  `placeholder` and `href` directly from `DOMSnapshot`, tracked kept ancestors across dropped
+  containers in both JS and C++ to eliminate sibling mis-nesting, and reported accurate subtree
+  line/ref counts on `browser_snapshot { ref }`.
+- Upgraded `browser_find` to match `editable` generics as textboxes/`editor`, match descendant
+  visible `statictext` inside `aria-label` controls, preserve single-digit query tokens while
+  dropping weak partial overlaps, add `near:` context for duplicate controls, quote `value="..."`
+  when commas or parentheses appear, and drop HTML-entity noise from closest-name suggestions.
+- Fixed nested OOPIF element screenshots (translating coordinates onto the top-level target instead
+  of failing with CDP `-32000`), in-frame OOPIF click/change tracking with dual top-level +
+  frame-local coordinates, `browser_frames` URL trimming, missing `parent_frame_id` backfill,
+  `about:srcdoc`/`about:blank` inherited origins, and blank `title:` headers on untitled frames.
+- Preserved `domEpoch` and live refs across SPA `Page.navigatedWithinDocument` (`dom: "some"` +
+  `url`), added lazy-feed settle and `loading: true` on `browser_scroll { to: "bottom" }` (omitting
+  spurious center `hit`), added brief post-`js_click` settle, added shadow-piercing `browser_media`
+  container fallback, added dual screenshot/CSS coordinates on scaled clicks, preserved paragraphs
+  on `contentEditable` via `innerText`, and scoped `browser_console` to the current document with
+  3-frame stack trimming.
+- Replaced `browser_read` extraction with a shadow-piercing visible-text walker that strips
+  `<script>`/`<style>`/`aria-hidden`/clip-hidden spam and zero-width chars, collapses repeated
+  one-word filler runs, prefers visible selector matches, and explains empty `mode: "main"` reads.
+- Moved presence overlay styling to top-frame-only `chrome.scripting.insertCSS({ allFrames: false })`
+  with zero `<style>` or inline `style.cssText` mutations, guarded all overlay scripts with
+  `window !== window.top`, and filtered extension-overlay CSP errors from `browser_console`.
 
 ## [1.18.0] - 2026-12-04
 
@@ -1536,6 +1585,7 @@ tried were broken.
 - Unused JSON-RPC client payload helpers and obsolete test-only native-host loop.
 - Redundant quality branch; development and delivery now happen directly on `main`.
 
+[1.18.1]: https://github.com/RandyNorthrup/chrome-control-mcp/releases/tag/v1.18.1
 [1.18.0]: https://github.com/RandyNorthrup/chrome-control-mcp/releases/tag/v1.18.0
 [1.17.0]: https://github.com/RandyNorthrup/chrome-control-mcp/releases/tag/v1.17.0
 [1.16.0]: https://github.com/RandyNorthrup/chrome-control-mcp/releases/tag/v1.16.0
