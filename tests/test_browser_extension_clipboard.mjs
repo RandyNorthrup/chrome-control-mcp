@@ -330,10 +330,19 @@ test("an agent that lets go of its last tab lets go of its clipboard; others kee
       tab_id: tab.id,
     });
   }
+  // Releasing one tab by tab_id leaves the agent's sibling tab and clipboard intact.
   await b.worker.handleRelease(b.session, { tab_id: alpha.id });
   assert.ok(
+    b.session.tabs.has(alphaTwo.id),
+    "releasing one tab_id leaves sibling tabs held",
+  );
+  assert.equal(b.session.clipboards.get("alpha").text, "a");
+
+  // Releasing the agent (or its last remaining tab) drops its clipboard; beta keeps theirs.
+  await b.worker.handleRelease(b.session, { agent: "alpha" });
+  assert.ok(
     !b.session.tabs.has(alphaTwo.id),
-    "releasing alpha takes all its tabs",
+    "releasing the agent drops its remaining tabs",
   );
   assert.equal(b.session.clipboards.has("alpha"), false);
   assert.equal(b.session.clipboards.get("beta").text, "b");

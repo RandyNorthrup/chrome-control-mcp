@@ -3440,17 +3440,19 @@ void appendTabTools(QJsonArray &tools) {
       QStringLiteral("browser_release"),
       QStringLiteral(
           "Call when your task is done: closes opened tabs, hands borrowed "
-          "tabs back (never closed). Pass tab_id to release only your tabs."),
+          "tabs back (never closed). Pass tab_id for one tab, agent for an "
+          "agent group, or omit both for all."),
       toolSchema(
-          QJsonObject{
-              {QStringLiteral("tab_id"),
-               tabIdProperty(QStringLiteral(
-                   "Release this tab/agent group (omit for all)."))},
-              {QStringLiteral("agent"), bareProperty(QStringLiteral("string"))},
-              {QStringLiteral("keep_open"),
-               typedProperty(
-                   QStringLiteral("boolean"),
-                   QStringLiteral("Keep opened tabs open for user."))}},
+          QJsonObject{{QStringLiteral("tab_id"),
+                       tabIdProperty(QStringLiteral(
+                           "Release this tab (and popups it opened)."))},
+                      {QStringLiteral("agent"),
+                       stringProperty(
+                           QStringLiteral("Release all tabs for this agent."))},
+                      {QStringLiteral("keep_open"),
+                       typedProperty(
+                           QStringLiteral("boolean"),
+                           QStringLiteral("Keep opened tabs open for user."))}},
           {})));
   // Tab-group organization helpers for user-visible tab grouping.
   const QJsonObject tab_ids_prop{
