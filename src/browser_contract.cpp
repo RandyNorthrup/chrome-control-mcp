@@ -2189,6 +2189,8 @@ QString validateWaitCondition(const QJsonObject &cond, bool in_any) {
       }
     }
   }
+  // Count mutually exclusive primary wait predicates; selector + text is the
+  // sole compound form (match text inside elements matching selector).
   const bool has_text =
       !cond.value(QStringLiteral("text")).toString().isEmpty();
   const bool has_url_contains =
@@ -2210,6 +2212,8 @@ QString validateWaitCondition(const QJsonObject &cond, bool in_any) {
         "browser_wait_for needs exactly one of text, url_contains, url_regex, "
         "selector (optionally with text), response_url, or network_idle");
   }
+  // Enforce modifier prerequisites so callers get immediate feedback instead of
+  // silently ignored flags (e.g. visible without selector, absent on network).
   if (cond.contains(QStringLiteral("visible")) && !has_selector) {
     return QStringLiteral("visible is only valid with selector");
   }
@@ -2225,6 +2229,8 @@ QString validateWaitCondition(const QJsonObject &cond, bool in_any) {
   if (cond.value(QStringLiteral("absent")).toBool() && has_response) {
     return QStringLiteral("absent cannot be combined with response_url");
   }
+  // Guard regex length, catastrophic backtracking (nested quantifiers), and
+  // syntax before the extension evaluates url_regex.
   if (has_url_regex) {
     if (url_regex.size() > kMaxFindTextChars) {
       return QStringLiteral("url_regex takes at most %1 characters")
@@ -5096,12 +5102,16 @@ QString outlineOptionsFrom(const QJsonObject &arguments, OutlineOptions *out) {
   return {};
 }
 
+// Project a captured SnapshotView into a filtered, depth-bounded, and
+// character-capped outline string (optionally scoped to a single ref subtree).
 Outline renderOutline(const SnapshotView &view, const OutlineOptions &options) {
   Outline out;
   const qsizetype count = view.lines.size();
   out.total = static_cast<int>(count);
   QVector<bool> chosen(count, true);
   int base = 0;
+  // When scoped to a container ref, restrict selection to that subtree and
+  // report subtree totals rather than whole-page counts.
   if (!options.ref.isEmpty()) {
     const auto root = std::find_if(view.lines.cbegin(), view.lines.cend(),
                                    [&options](const SnapshotLine &line) {
@@ -5135,6 +5145,7 @@ Outline renderOutline(const SnapshotView &view, const OutlineOptions &options) {
         "\"interactive\".");
     return out;
   }
+  // Apply depth and visibility/interactivity filters over the selected range.
   for (qsizetype i = 0; i < count; ++i) {
     const SnapshotLine &line = view.lines.at(i);
     if (!chosen.at(i)) {
@@ -5149,6 +5160,8 @@ Outline renderOutline(const SnapshotView &view, const OutlineOptions &options) {
       ++off_screen;
     }
   }
+  // Re-attach each surviving line to its nearest kept ancestor so indentation
+  // stays contiguous after pruned wrappers or filtered-out levels.
   QVector<OutlineEntry> entries;
   QVector<qsizetype> entry_of(count, -1);
   for (qsizetype i = 0; i < count; ++i) {
@@ -5181,6 +5194,8 @@ Outline renderOutline(const SnapshotView &view, const OutlineOptions &options) {
                       [](qsizetype sum, const OutlineEntry &entry) {
                         return sum + entry.rendered.size();
                       });
+  // Assemble final text, eliding regions by viewport priority when over budget,
+  // and append off-screen and capture-level notes.
   QString text;
   text.reserve(total_chars);
   for (const OutlineEntry &entry : entries) {
