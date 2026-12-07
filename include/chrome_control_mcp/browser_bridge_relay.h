@@ -329,12 +329,24 @@ relayPumpOnceRaw(NativeIpcHandle pipe, const BrowserRawReadFn &browser_read,
                  const BrowserRawWriteFn &browser_write,
                  std::chrono::milliseconds cancel_poll = kRelayCancelPoll);
 
+/// How long runRawRelayLoop() waits for the persistent stdin reader thread to
+/// unwind after the server pipe/socket drops mid-exchange (and a best-effort
+/// `cancel` has been written). If the extension handler ignores cancel and
+/// keeps stdin open past this bound, the relay detaches the reader (whose
+/// shared state lives on the heap) and returns with `*reader_detached = true`
+/// so runBrowserRelay() can exit via flushStdoutAndExitNow() and let Chrome
+/// reconnect immediately instead of wedging forever.
+inline constexpr std::chrono::milliseconds kRelayAbandonTimeout{2000};
+
 /// Pump raw command/reply exchanges until either side closes, reusing one
 /// persistent browser-reply reader thread and wakeup primitive across the
 /// entire session instead of spawning and joining a thread per command.
-void runRawRelayLoop(NativeIpcHandle pipe, const BrowserRawReadFn &browser_read,
-                     const BrowserRawWriteFn &browser_write,
-                     std::chrono::milliseconds cancel_poll = kRelayCancelPoll);
+void runRawRelayLoop(
+    NativeIpcHandle pipe, const BrowserRawReadFn &browser_read,
+    const BrowserRawWriteFn &browser_write,
+    std::chrono::milliseconds cancel_poll = kRelayCancelPoll,
+    std::chrono::milliseconds abandon_timeout = kRelayAbandonTimeout,
+    bool *reader_detached = nullptr);
 
 /// Blocking whole-frame read/write helpers for a synchronous (non-overlapped)
 /// client pipe handle. Exposed for the relay pump and its tests; each

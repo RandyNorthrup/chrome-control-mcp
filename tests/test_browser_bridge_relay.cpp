@@ -511,6 +511,7 @@ private slots:
   void browserPresence_oneClosedLookEndsNothing();
   void relayPumpOnceRaw_forwardsProgressAndLargeReplyZeroParse();
   void runRawRelayLoop_reusesPersistentReaderAcrossCommands();
+  void runRawRelayLoop_exitsPromptlyWhenPipeDropsAndExtensionIgnoresCancel();
 };
 
 void BrowserBridgeRelayTests::relayConnect_rejectsForeignServerPid() {
@@ -2299,6 +2300,120 @@ void BrowserBridgeRelayTests::
   closeNativeIpcHandle(pipe);
   QVERIFY(same_reader_thread);
   QCOMPARE(commands_seen, 4);
+}
+
+void BrowserBridgeRelayTests::
+    runRawRelayLoop_exitsPromptlyWhenPipeDropsAndExtensionIgnoresCancel() {
+  QTemporaryDir dir;
+  QVERIFY(dir.isValid());
+  const QString rendezvous = dir.filePath(QStringLiteral("rendezvous.json"));
+  BrowserBridgePipeServer server(serverOptions(rendezvous));
+  QString error;
+  QVERIFY2(server.start(&error), qPrintable(error));
+
+  QString token;
+  int protocol = 0;
+  NativeIpcHandle pipe = relayConnect(rendezvous, &token, &protocol, &error);
+  QVERIFY2(pipe != kInvalidNativeIpcHandle, qPrintable(error));
+  QVERIFY2(relayHandshake(pipe, token, protocol, &error), qPrintable(error));
+  QVERIFY(server.waitForClientConnected(std::chrono::milliseconds(5000)));
+
+  struct Gate {
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool command_received{false};
+    bool cancel_received{false};
+    bool release{false};
+    bool exited{false};
+  };
+  const auto gate = std::make_shared<Gate>();
+  bool reader_detached = false;
+  std::atomic<bool> loop_returned{false};
+
+  std::thread relay([&] {
+    chrome_control_mcp::runRawRelayLoop(
+        pipe,
+        [gate](QByteArray * /*out*/) {
+          std::unique_lock<std::mutex> lock(gate->mutex);
+          gate->cv.wait(lock, [&] { return gate->release; });
+          gate->exited = true;
+          gate->cv.notify_all();
+          return false;
+        },
+        [gate](const QByteArray &raw_cmd) {
+          QJsonObject parsed;
+          if (!chrome_control_mcp::parseFrameBody(
+                  raw_cmd.mid(chrome_control_mcp::kNativeFrameHeaderBytes),
+                  &parsed)) {
+            return false;
+          }
+          const QString type = parsed.value(QStringLiteral("type")).toString();
+          {
+            const std::lock_guard<std::mutex> lock(gate->mutex);
+            if (type == QLatin1String("command")) {
+              gate->command_received = true;
+            } else if (type == QLatin1String("cancel")) {
+              gate->cancel_received = true;
+            }
+          }
+          gate->cv.notify_all();
+          return true;
+        },
+        std::chrono::milliseconds{10}, std::chrono::milliseconds{60},
+        &reader_detached);
+    loop_returned.store(true, std::memory_order_release);
+  });
+
+  // Start a command that the extension deliberately never answers, then drop
+  // the server pipe as happens on a client timeout.
+  std::thread caller([&] {
+    (void)server.sendCommandAwaitReply(
+        QJsonObject{{QStringLiteral("type"), QStringLiteral("command")},
+                    {QStringLiteral("id"), QStringLiteral("hung-1")},
+                    {QStringLiteral("cmd"), QStringLiteral("navigate")}});
+  });
+  QVERIFY(waitUntil(
+      [&] {
+        const std::lock_guard<std::mutex> lock(gate->mutex);
+        return gate->command_received;
+      },
+      2000));
+
+  QElapsedTimer elapsed;
+  elapsed.start();
+  server.stop();
+  caller.join();
+
+  // Regression guard: previously runRawRelayLoop blocked forever waiting on
+  // the wedged browser_read call; it must send cancel, detach, and return.
+  const bool exited_in_time = waitUntil(
+      [&] { return loop_returned.load(std::memory_order_acquire); }, 2000);
+  if (!exited_in_time) {
+    const std::lock_guard<std::mutex> lock(gate->mutex);
+    gate->release = true;
+    gate->cv.notify_all();
+  }
+  relay.join();
+  closeNativeIpcHandle(pipe);
+
+  bool saw_cancel = false;
+  {
+    const std::lock_guard<std::mutex> lock(gate->mutex);
+    saw_cancel = gate->cancel_received;
+    gate->release = true;
+  }
+  gate->cv.notify_all();
+  QVERIFY(waitUntil(
+      [&] {
+        const std::lock_guard<std::mutex> lock(gate->mutex);
+        return gate->exited;
+      },
+      2000));
+
+  QVERIFY2(exited_in_time, "runRawRelayLoop deadlocked on wedged browser_read");
+  QVERIFY(elapsed.elapsed() < 1500);
+  QVERIFY(saw_cancel);
+  QVERIFY(reader_detached);
 }
 
 int main(int argc, char *argv[]) {

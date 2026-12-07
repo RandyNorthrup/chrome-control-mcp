@@ -751,11 +751,18 @@ int runBrowserRelay() {
   // to reconcile for nothing. It writes through the same stdout lock as the
   // raw pump.
   BridgeServerWatcher watcher(offered, liveServerIds, watcher_writer);
-  runRawRelayLoop(pipe, raw_reader, raw_writer);
+  bool reader_detached = false;
+  runRawRelayLoop(pipe, raw_reader, raw_writer, kRelayCancelPoll,
+                  kRelayAbandonTimeout, &reader_detached);
   // The pipe first: the watcher never touches it, and the server should get
   // its endpoint back even if joining the watcher has to wait out a write.
   closeNativeIpcHandle(pipe);
   watcher.stop();
+  if (reader_detached) {
+    // Skip static destructors underneath a detached stdin reader thread so
+    // Chrome observes port.onDisconnect immediately without crashing.
+    flushStdoutAndExitNow();
+  }
   return 0;
 }
 
