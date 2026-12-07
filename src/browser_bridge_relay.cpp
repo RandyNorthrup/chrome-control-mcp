@@ -489,6 +489,7 @@ void runRawRelayLoop(NativeIpcHandle pipe, const BrowserRawReadFn &browser_read,
     }
 
     bool exchange_read_ok = false;
+    bool timed_out = false;
     QByteArray reply_to_send;
     {
       std::unique_lock<std::mutex> lock(state->mutex);
@@ -499,22 +500,31 @@ void runRawRelayLoop(NativeIpcHandle pipe, const BrowserRawReadFn &browser_read,
         state->cv.wait(lock, done);
       } else if (!state->cv.wait_for(lock, abandon_timeout, done)) {
         state->stop = true;
-        lock.unlock();
-        // Best-effort abort of a blocking synchronous ReadFile/_read on stdin.
-        (void)CancelSynchronousIo(static_cast<HANDLE>(reader.native_handle()));
-        lock.lock();
-        if (!state->cv.wait_for(lock, kPostCancelIoWait, done)) {
-          lock.unlock();
-          reader.detach();
-          if (reader_detached != nullptr) {
-            *reader_detached = true;
-          }
-          return;
+        timed_out = true;
+      }
+      if (!timed_out) {
+        exchange_read_ok = state->read_ok;
+        if (pipe_ok && exchange_read_ok) {
+          reply_to_send = std::move(state->raw_reply);
         }
       }
-      exchange_read_ok = state->read_ok;
-      if (pipe_ok && exchange_read_ok) {
-        reply_to_send = std::move(state->raw_reply);
+    }
+    if (timed_out) {
+      // Best-effort abort of a blocking synchronous ReadFile/_read on stdin.
+      (void)CancelSynchronousIo(static_cast<HANDLE>(reader.native_handle()));
+      bool unwound = false;
+      {
+        std::unique_lock<std::mutex> lock(state->mutex);
+        unwound = state->cv.wait_for(lock, kPostCancelIoWait, [&] {
+          return state->finished.load(std::memory_order_acquire);
+        });
+      }
+      if (!unwound) {
+        reader.detach();
+        if (reader_detached != nullptr) {
+          *reader_detached = true;
+        }
+        return;
       }
     }
     if (!pipe_ok || !exchange_read_ok) {

@@ -479,6 +479,7 @@ void runRawRelayLoop(NativeIpcHandle pipe, const BrowserRawReadFn &browser_read,
     }
 
     bool exchange_read_ok = false;
+    bool timed_out = false;
     QByteArray reply_to_send;
     {
       std::unique_lock<std::mutex> lock(state->mutex);
@@ -489,17 +490,21 @@ void runRawRelayLoop(NativeIpcHandle pipe, const BrowserRawReadFn &browser_read,
         state->cv.wait(lock, done);
       } else if (!state->cv.wait_for(lock, abandon_timeout, done)) {
         state->stop = true;
-        lock.unlock();
-        reader.detach();
-        if (reader_detached != nullptr) {
-          *reader_detached = true;
+        timed_out = true;
+      }
+      if (!timed_out) {
+        exchange_read_ok = state->read_ok;
+        if (socket_ok && exchange_read_ok) {
+          reply_to_send = std::move(state->raw_reply);
         }
-        return;
       }
-      exchange_read_ok = state->read_ok;
-      if (socket_ok && exchange_read_ok) {
-        reply_to_send = std::move(state->raw_reply);
+    }
+    if (timed_out) {
+      reader.detach();
+      if (reader_detached != nullptr) {
+        *reader_detached = true;
       }
+      return;
     }
     if (!socket_ok || !exchange_read_ok) {
       break;
