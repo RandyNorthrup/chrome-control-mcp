@@ -169,9 +169,10 @@ public:
     }
     std::array<char, 64> scratch{};
     while (true) {
-      // NOLINTNEXTLINE(clang-analyzer-unix.BlockInCriticalSection) -- WakePipe
-      // is O_NONBLOCK and callers hold no mutex.
+      // WakePipe ends_[0] is O_NONBLOCK and callers hold no mutex.
+      // NOLINTBEGIN(clang-analyzer-unix.BlockInCriticalSection)
       const ssize_t got = ::read(ends_.at(0), scratch.data(), scratch.size());
+      // NOLINTEND(clang-analyzer-unix.BlockInCriticalSection)
       if (got > 0) {
         continue;
       }
