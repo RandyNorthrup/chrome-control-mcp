@@ -1195,3 +1195,93 @@ test("a browser that refuses the cast still runs the command, at the slower pace
     "and stops nothing it never started",
   );
 });
+
+test("cancel immediately aborts a wedged snapshot CDP call and posts an error reply", async () => {
+  let markCaptureStarted;
+  const captureStarted = new Promise((resolve) => {
+    markCaptureStarted = resolve;
+  });
+  const b = await attachedBrowser("100", {
+    cdp: (_tabId, method) => {
+      if (method === "DOMSnapshot.captureSnapshot") {
+        markCaptureStarted();
+        return new Promise(() => {}); // simulates a massive DOM wedging CDP
+      }
+      return {};
+    },
+  });
+  const tab = b.addTab({});
+  b.worker.holdTab(b.session, b.copy(tab), "opened");
+  await settle();
+
+  b.port.emit({
+    type: "command",
+    id: "snap-cancel-1",
+    cmd: "snapshot",
+    tab_id: tab.id,
+  });
+  await captureStarted;
+
+  b.port.emit({ type: "cancel" });
+  let reply = null;
+  for (let i = 0; i < 20 && !reply; i += 1) {
+    await settle();
+    reply = b.port.posted.find((f) => f.id === "snap-cancel-1");
+  }
+  assert.ok(reply, "cancel caused handleCommand to post a reply promptly");
+  assert.equal(reply.type, "error");
+  assert.match(reply.error, /Snapshot cancelled/);
+  assert.equal(b.session.cancelWaiters.size, 0, "no leaked cancel waiters");
+});
+
+test("a command unwinding after port disconnect preserves goneTabIds for reconnect", async () => {
+  let markCaptureStarted;
+  const captureStarted = new Promise((resolve) => {
+    markCaptureStarted = resolve;
+  });
+  const b = await attachedBrowser("100", {
+    cdp: (_tabId, method) => {
+      if (method === "DOMSnapshot.captureSnapshot") {
+        markCaptureStarted();
+        return new Promise(() => {});
+      }
+      return {};
+    },
+  });
+  const keep = b.addTab({});
+  const gone = b.addTab({});
+  b.worker.setCurrentTab(b.session, b.copy(keep));
+  b.worker.holdTab(b.session, b.copy(gone), "opened");
+  await settle();
+
+  b.port.emit({
+    type: "command",
+    id: "snap-drop-1",
+    cmd: "snapshot",
+    tab_id: keep.id,
+  });
+  await captureStarted;
+
+  // Another held tab closes while the snapshot is wedged, then the relay disconnects.
+  b.fire("tabs.onRemoved", gone.id, {});
+  b.tabs.delete(gone.id);
+  await settle();
+  b.port.drop();
+  await settle();
+  await settle();
+
+  // Reconnect a new relay to the same server: goneTabIds must still be reported once.
+  b.worker.probeForServers(b.worker.CC_HUB, { force: true });
+  const next = b.ports[b.ports.length - 1];
+  next.emit({ type: "bridge_offers", protocol: PROTOCOL, servers: ["100"] });
+  next.emit({ type: "bridge_ready", protocol: PROTOCOL });
+  await settle();
+
+  const reply = await command(next, "console");
+  assert.equal(reply.type, "result");
+  assert.deepEqual(
+    Array.from(reply.goneTabIds || []),
+    [gone.id],
+    "goneTabIds survived the dropped reply and reached the reconnected relay",
+  );
+});

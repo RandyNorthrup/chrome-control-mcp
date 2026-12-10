@@ -442,6 +442,11 @@ function makeSession(hub = CC_HUB) {
     // and eventually post a reply into a relay that has already been reset.
     commandGeneration: 0,
 
+    // Active cancellation waiters registered by long-running awaits (snapshots, navigation waits)
+    // so an incoming {type:"cancel"} or port disconnect aborts them immediately instead of sitting
+    // behind a slow CDP call until the server drops the pipe.
+    cancelWaiters: new Set(),
+
     reconnectTimer: null,
 
     // Whether this port ever reached a bridge. What separates "no server is running" from "the
@@ -1794,6 +1799,7 @@ function onDisconnect(session) {
   session.health.error = err ? err.message : "port closed";
   session.bridgeReady = false; // the next host must handshake again before it can command us
   session.port = null;
+  bumpCommandGeneration(session);
   if (session.probe) {
     hub.probeOpenedAt = 0; // this probe is over, whatever it found; the next one may go
   }
@@ -2420,13 +2426,12 @@ function onHostMessage(session, msg) {
     return;
   }
   if (msg.type === "cancel") {
-    // The host abandoning an exchange (its own I/O deadline elapsed) has no other way to stop a
-    // handler that POLLS: browser_wait_for and browser_download keep driving the browser for as
-    // long as their own timeout allows, then post a reply into a relay that has already been
-    // reset. Retiring the generation is the signal those loops watch; the command they belong to
-    // then fails with its own error, so the one-reply-per-command rule still holds. A cancel is
-    // not a command frame and is never replied to.
-    session.commandGeneration++;
+    // The host abandoning an exchange (its own I/O deadline elapsed or MCP caller cancelled) has
+    // no other way to stop a polling or slow-CDP handler: wait_for, download, navigation waits,
+    // and snapshots watch commandGeneration / cancelWaiters and reject immediately so handleCommand
+    // stops its progress beat and returns its single error reply without wedging the relay. A
+    // cancel is not a command frame and is never replied to directly.
+    bumpCommandGeneration(session);
     return;
   }
   if (msg.type === "command") {
@@ -2511,13 +2516,78 @@ function stopProgressBeat(beat) {
   }
 }
 
+// Advance session.commandGeneration and immediately wake any in-flight await registered via
+// raceWithCancel (e.g. a slow DOMSnapshot/AXTree CDP call or navigation wait).
+function bumpCommandGeneration(session) {
+  if (!session) {
+    return;
+  }
+  session.commandGeneration++;
+  if (session.cancelWaiters && session.cancelWaiters.size > 0) {
+    const waiters = [...session.cancelWaiters];
+    session.cancelWaiters.clear();
+    for (const notify of waiters) {
+      try {
+        notify();
+      } catch (_e) {
+        // Waiter cleanup errors must never abort cancel delivery.
+      }
+    }
+  }
+}
+
+// Race @p promise against session.commandGeneration moving past @p gen (on {type:"cancel"}, a
+// newer command, disconnect, or standDown). Always unregisters its waiter once @p promise settles
+// and silences late rejections from an abandoned promise so no unhandledRejection surfaces.
+function raceWithCancel(session, gen, promise, reason = "Command cancelled.") {
+  if (!session || typeof gen !== "number") {
+    return promise;
+  }
+  if (session.commandGeneration !== gen) {
+    Promise.resolve(promise).catch(() => {});
+    return Promise.reject(new Error(reason));
+  }
+  if (!session.cancelWaiters) {
+    session.cancelWaiters = new Set();
+  }
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const onCancel = () => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      session.cancelWaiters.delete(onCancel);
+      reject(new Error(reason));
+    };
+    session.cancelWaiters.add(onCancel);
+    Promise.resolve(promise).then(
+      (value) => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        session.cancelWaiters.delete(onCancel);
+        resolve(value);
+      },
+      (err) => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        session.cancelWaiters.delete(onCancel);
+        reject(err);
+      },
+    );
+  });
+}
+
 async function handleCommand(session, msg) {
   const id = msg.id;
   const cmd = msg.cmd;
-  // Every arriving frame retires whatever came before it. A polling handler captures this value
-  // and re-reads it each iteration, so a loop whose command is no longer the live one stops
-  // instead of running on against a page (and a relay) that has moved on without it.
-  session.commandGeneration++;
+  // Every arriving frame retires whatever came before it. Polling and long-CDP handlers capture
+  // this generation and abort via cancelWaiters, so a command whose relay moved on stops promptly.
+  bumpCommandGeneration(session);
   // Counted before anything awaits, so a reload that looks now sees this command.
   versionReload.commandsRunning += 1;
   beginCommand(session, msg);
@@ -2550,6 +2620,13 @@ async function handleCommand(session, msg) {
     endCommand(session, cmd);
     versionReload.commandsRunning -= 1;
     versionReload.lastCommandEndedAt = Date.now();
+  }
+  // If the port disconnected while this command was in flight, do not call stampReply -- that
+  // would drain session.goneTabIds into a dropped reply instead of preserving them for
+  // resumeParkedSession to forward on reconnect.
+  if (!session.port) {
+    scheduleVersionReload();
+    return;
   }
   stampReply(session, reply);
   send(session, reply);
@@ -2827,19 +2904,36 @@ async function settledSnapshot(
   frameSessionId = undefined,
 ) {
   const tab = tabStateOf(session, tabId);
+  const startGen =
+    session && typeof session.commandGeneration === "number"
+      ? session.commandGeneration
+      : null;
   const giveUp = Date.now() + SNAPSHOT_SETTLE_CAP_MS;
   let page = initialPage;
   for (;;) {
+    if (startGen !== null && session.commandGeneration !== startGen) {
+      throw new Error("Snapshot cancelled.");
+    }
     if (!page) {
-      page = await readPageChanges(tabId, false, frameSessionId);
+      page = await raceWithCancel(
+        session,
+        startGen,
+        readPageChanges(tabId, false, frameSessionId),
+        "Snapshot cancelled.",
+      );
     }
     if (!page || page.quietMs >= SNAPSHOT_QUIET_MS || Date.now() >= giveUp) {
       break;
     }
     page = null;
-    await new Promise((resolve) => {
-      setTimeout(resolve, SNAPSHOT_SETTLE_POLL_MS);
-    });
+    await raceWithCancel(
+      session,
+      startGen,
+      new Promise((resolve) => {
+        setTimeout(resolve, SNAPSHOT_SETTLE_POLL_MS);
+      }),
+      "Snapshot cancelled.",
+    );
   }
   const captured = await captureSnapshot(
     session,
@@ -2869,6 +2963,10 @@ async function withChanges(
   const after = await changesSince(session, tabId, before, frameTarget);
   result.changes = after.changes;
   if (args && args.snapshot === true && session.tabs.has(tabId)) {
+    const startGen =
+      session && typeof session.commandGeneration === "number"
+        ? session.commandGeneration
+        : null;
     const frameId =
       typeof args.frame_id === "string" ? args.frame_id.trim() : "";
     const frameSessionId =
@@ -2882,6 +2980,9 @@ async function withChanges(
         frameSessionId,
       );
     } catch (error) {
+      if (startGen !== null && session.commandGeneration !== startGen) {
+        throw error;
+      }
       result.snapshot_error = String(
         error && error.message ? error.message : error,
       );
@@ -4480,7 +4581,7 @@ async function standDown(session, { closeOpened }) {
     closeOpened,
   });
   session.currentTabId = null;
-  session.commandGeneration++;
+  bumpCommandGeneration(session);
   if (session.replacedTabIds) {
     session.replacedTabIds.clear();
   }
@@ -6087,8 +6188,13 @@ async function ownStaleAttachment(tabId) {
 // symptom at the moment it goes wrong, which is why the divergence survived.
 function releaseTabState(session, state) {
   // Retire whatever a polling handler (browser_wait_for, browser_download) is watching, so it
-  // abandons instead of driving a tab nothing is attached to any more.
-  session.commandGeneration++;
+  // abandons instead of driving a tab nothing is attached to any more. Wake cancelWaiters if this
+  // tab is the one the in-flight command is acting on.
+  if (session.actedTabId === state.id) {
+    bumpCommandGeneration(session);
+  } else {
+    session.commandGeneration++;
+  }
   // The DOM every outstanding ref was captured against is gone. Raising the generation is what
   // makes the server retire this tab's refs rather than hold refs that now name nodes in another
   // renderer.
@@ -7192,13 +7298,16 @@ async function handleListFrames(session, tabId, args) {
 async function captureOopifSnapshot(session, tab, frameTarget) {
   const tabId = tab.id;
   const { frameId, sessionId, child } = frameTarget;
+  const startGen =
+    session && typeof session.commandGeneration === "number"
+      ? session.commandGeneration
+      : null;
   const startTabEpoch = tab.domEpoch;
   const startFrameEpoch = child.domEpoch;
-  const [snapshot, axTree, shown, frameTree] = await withFrameSession(
-    tab,
-    sessionId,
-    frameId,
-    () =>
+  const [snapshot, axTree, shown, frameTree] = await raceWithCancel(
+    session,
+    startGen,
+    withFrameSession(tab, sessionId, frameId, () =>
       Promise.all([
         sendCdp(tabId, "DOMSnapshot.captureSnapshot", {
           computedStyles: ["cursor"],
@@ -7207,6 +7316,8 @@ async function captureOopifSnapshot(session, tab, frameTarget) {
         viewportState(tabId),
         sendCdp(tabId, "Page.getFrameTree", {}).catch(() => null),
       ]),
+    ),
+    "Snapshot cancelled.",
   );
   const boundsByBackend = buildBoundsMap(snapshot);
   const wiredByBackend = buildActionableMap(snapshot);
@@ -7297,14 +7408,23 @@ async function captureOopifSnapshot(session, tab, frameTarget) {
 async function captureSameProcessFrameSnapshot(session, tab, frameTarget) {
   const tabId = tab.id;
   const { frameId, frame } = frameTarget;
+  const startGen =
+    session && typeof session.commandGeneration === "number"
+      ? session.commandGeneration
+      : null;
   const startEpoch = tab.domEpoch;
-  const [rawSnapshot, axTree, info] = await Promise.all([
-    sendCdp(tabId, "DOMSnapshot.captureSnapshot", {
-      computedStyles: ["cursor"],
-    }),
-    sendCdp(tabId, "Accessibility.getFullAXTree", { frameId }),
-    tabInfo(tabId),
-  ]);
+  const [rawSnapshot, axTree, info] = await raceWithCancel(
+    session,
+    startGen,
+    Promise.all([
+      sendCdp(tabId, "DOMSnapshot.captureSnapshot", {
+        computedStyles: ["cursor"],
+      }),
+      sendCdp(tabId, "Accessibility.getFullAXTree", { frameId }),
+      tabInfo(tabId),
+    ]),
+    "Snapshot cancelled.",
+  );
   const snapshot = filterSnapshotToFrame(rawSnapshot, frameId);
   const boundsByBackend = buildBoundsMap(snapshot);
   const wiredByBackend = buildActionableMap(snapshot);
@@ -7390,6 +7510,10 @@ async function captureSnapshot(session, tabId, args) {
   // a cross-process navigation, so a ref minted from A can resolve to an unrelated element in B.
   // The bridge treats a snapshot reply as a NEW baseline rather than a check, so it would adopt
   // that mixed capture as the ref_index of record: the comparison has to happen here.
+  const startGen =
+    session && typeof session.commandGeneration === "number"
+      ? session.commandGeneration
+      : null;
   const startEpoch = tab.domEpoch;
   // Fast reuse path for back-to-back read-only snapshot/find calls on an unchanged single-document
   // page: verify via one 2 ms in-page probe that zero DOM or visibility-style mutations, scrolls,
@@ -7427,17 +7551,25 @@ async function captureSnapshot(session, tabId, args) {
   // Single concurrent wave: DOMSnapshot, AX tree, fused viewport+changes state, tab info, and
   // frame tree. Media and hidden file inputs are extracted directly from DOMSnapshot when
   // available, avoiding a second wave of DOM.getDocument / querySelectorAll / describeNode calls.
-  const [snapshot, axTree, vpAndChanges, info, frameTree] = await Promise.all([
-    sendCdp(tabId, "DOMSnapshot.captureSnapshot", {
-      // cursor is what tells a styled div apart from scenery; it rides along with the geometry
-      // read rather than costing a call of its own.
-      computedStyles: ["cursor"],
-    }),
-    sendCdp(tabId, "Accessibility.getFullAXTree", {}),
-    viewportAndChangesState(tabId),
-    tabInfo(tabId),
-    sendCdp(tabId, "Page.getFrameTree", {}).catch(() => null),
-  ]);
+  // Raced against session.commandGeneration so an incoming {type:"cancel"} aborts a wedged
+  // massive-DOM capture promptly instead of leaving the relay waiting until timeout.
+  const [snapshot, axTree, vpAndChanges, info, frameTree] =
+    await raceWithCancel(
+      session,
+      startGen,
+      Promise.all([
+        sendCdp(tabId, "DOMSnapshot.captureSnapshot", {
+          // cursor is what tells a styled div apart from scenery; it rides along with the geometry
+          // read rather than costing a call of its own.
+          computedStyles: ["cursor"],
+        }),
+        sendCdp(tabId, "Accessibility.getFullAXTree", {}),
+        viewportAndChangesState(tabId),
+        tabInfo(tabId),
+        sendCdp(tabId, "Page.getFrameTree", {}).catch(() => null),
+      ]),
+      "Snapshot cancelled.",
+    );
   const { shown, pageChange } = vpAndChanges;
   const boundsByBackend = buildBoundsMap(snapshot);
   const wiredByBackend = buildActionableMap(snapshot);
@@ -7517,6 +7649,9 @@ async function captureSnapshot(session, tabId, args) {
   } else {
     // If the frame tree is unavailable, do not claim completeness we cannot verify.
     iframesOmitted = true;
+  }
+  if (startGen !== null && session.commandGeneration !== startGen) {
+    throw new Error("Snapshot cancelled.");
   }
   if (tab.domEpoch !== startEpoch) {
     throw new Error(
@@ -12749,7 +12884,10 @@ async function handleDialog(session, tabId, args) {
 // first. The two outcomes are not the same fact, and a caller that cannot tell them apart reports
 // a load that never finished exactly like one that did. Rejects when the tab itself cannot be
 // read, which is neither outcome.
-function waitForComplete(tabId, priorUrl) {
+function waitForComplete(tabId, priorUrl, session = null, gen = null) {
+  if (session && typeof gen === "number" && session.commandGeneration !== gen) {
+    return Promise.reject(new Error("Navigation cancelled."));
+  }
   return new Promise((resolve, reject) => {
     let done = false;
     let trackedTabId = tabId;
@@ -12772,6 +12910,9 @@ function waitForComplete(tabId, priorUrl) {
         clearTimeout(timer);
         timer = null;
       }
+      if (onCancel && session && session.cancelWaiters) {
+        session.cancelWaiters.delete(onCancel);
+      }
       chrome.tabs.onUpdated.removeListener(listener);
       chrome.tabs.onRemoved.removeListener(onRemoved);
       if (hasOnReplaced) {
@@ -12780,6 +12921,10 @@ function waitForComplete(tabId, priorUrl) {
       fn(value);
     };
     const finish = (completed) => settle(resolve, completed);
+    const onCancel =
+      session && typeof gen === "number"
+        ? () => settle(reject, new Error("Navigation cancelled."))
+        : null;
     const listener = (id, info) => {
       if (id === trackedTabId && info.status === "complete") {
         finish(true);
@@ -12803,6 +12948,12 @@ function waitForComplete(tabId, priorUrl) {
         );
       }
     };
+    if (onCancel) {
+      if (!session.cancelWaiters) {
+        session.cancelWaiters = new Set();
+      }
+      session.cancelWaiters.add(onCancel);
+    }
     chrome.tabs.onUpdated.addListener(listener);
     chrome.tabs.onRemoved.addListener(onRemoved);
     if (hasOnReplaced) {
@@ -12849,9 +13000,18 @@ function navigationWaitUntil(args) {
 // "load" uses waitForComplete verbatim; "domcontentloaded" and "commit" listen on
 // chrome.webNavigation (falling back to tabs.onUpdated when unavailable) so slow third-party
 // images/trackers do not stall interactive automation.
-function waitForNavigation(tabId, priorUrl, waitUntil) {
+function waitForNavigation(
+  tabId,
+  priorUrl,
+  waitUntil,
+  session = null,
+  gen = null,
+) {
   if (!waitUntil || waitUntil === "load") {
-    return waitForComplete(tabId, priorUrl);
+    return waitForComplete(tabId, priorUrl, session, gen);
+  }
+  if (session && typeof gen === "number" && session.commandGeneration !== gen) {
+    return Promise.reject(new Error("Navigation cancelled."));
   }
   return new Promise((resolve, reject) => {
     let done = false;
@@ -12882,6 +13042,9 @@ function waitForNavigation(tabId, priorUrl, waitUntil) {
         clearTimeout(timer);
         timer = null;
       }
+      if (onCancel && session && session.cancelWaiters) {
+        session.cancelWaiters.delete(onCancel);
+      }
       chrome.tabs.onUpdated.removeListener(onUpdated);
       chrome.tabs.onRemoved.removeListener(onRemoved);
       if (hasNavEvent) {
@@ -12893,6 +13056,10 @@ function waitForNavigation(tabId, priorUrl, waitUntil) {
       fn(value);
     };
     const finish = (completed) => settle(resolve, completed);
+    const onCancel =
+      session && typeof gen === "number"
+        ? () => settle(reject, new Error("Navigation cancelled."))
+        : null;
     const onNavEvent = (details) => {
       if (details && details.tabId === trackedTabId && details.frameId === 0) {
         finish(true);
@@ -12939,6 +13106,12 @@ function waitForNavigation(tabId, priorUrl, waitUntil) {
         );
       }
     };
+    if (onCancel) {
+      if (!session.cancelWaiters) {
+        session.cancelWaiters = new Set();
+      }
+      session.cancelWaiters.add(onCancel);
+    }
     chrome.tabs.onUpdated.addListener(onUpdated);
     chrome.tabs.onRemoved.addListener(onRemoved);
     if (hasNavEvent) {
@@ -12979,6 +13152,10 @@ async function handleNavigate(session, tabId, args) {
       "navigate takes an http(s) URL; javascript:, data: and file: URLs are refused.",
     );
   }
+  const startGen =
+    session && typeof session.commandGeneration === "number"
+      ? session.commandGeneration
+      : null;
   const waitUntil = navigationWaitUntil(args);
   // Read the outgoing document before asking for the new one, so the wait can tell "the new page
   // is already up" from "the old page is still up because the navigation has not started".
@@ -12987,25 +13164,39 @@ async function handleNavigate(session, tabId, args) {
   // load_complete carries whether the page actually finished loading. Without it a hung or very
   // slow navigation is indistinguishable from a completed one, and the model reads a partial
   // page as the final one.
-  const loaded = await waitForNavigation(tabId, before.url, waitUntil);
+  const loaded = await waitForNavigation(
+    tabId,
+    before.url,
+    waitUntil,
+    session,
+    startGen,
+  );
   const liveTabId = resolveHeldTabId(session, tabId);
   const info = await tabInfo(liveTabId);
   return { ok: true, url: info.url, title: info.title, load_complete: loaded };
 }
 
 async function handleHistory(session, tabId, direction) {
+  const startGen =
+    session && typeof session.commandGeneration === "number"
+      ? session.commandGeneration
+      : null;
   const tab = await chrome.tabs.get(tabId);
   if (direction === "back") {
     await chrome.tabs.goBack(tab.id);
   } else {
     await chrome.tabs.goForward(tab.id);
   }
-  const loaded = await waitForComplete(tab.id, tab.url);
+  const loaded = await waitForComplete(tab.id, tab.url, session, startGen);
   const info = await tabInfo(tab.id);
   return { ok: true, url: info.url, title: info.title, load_complete: loaded };
 }
 
-async function handleReload(_session, tabId, args) {
+async function handleReload(session, tabId, args) {
+  const startGen =
+    session && typeof session.commandGeneration === "number"
+      ? session.commandGeneration
+      : null;
   const tab = await chrome.tabs.get(tabId);
   const waitUntil = navigationWaitUntil(args);
   const bypassCache = Boolean(args && args.ignore_cache === true);
@@ -13016,7 +13207,13 @@ async function handleReload(_session, tabId, args) {
   }
   // A reload lands on the same url it started from, so the pre-navigation url never stops
   // matching and the wait rests entirely on the completion event -- which a reload always fires.
-  const loaded = await waitForNavigation(tab.id, tab.url, waitUntil);
+  const loaded = await waitForNavigation(
+    tab.id,
+    tab.url,
+    waitUntil,
+    session,
+    startGen,
+  );
   const info = await tabInfo(tab.id);
   return { ok: true, url: info.url, title: info.title, load_complete: loaded };
 }
@@ -13380,10 +13577,17 @@ async function handleSelectTab(session, args) {
     title: info.title,
   };
   if (args && args.snapshot === true && session.tabs.has(tab.id)) {
+    const startGen =
+      session && typeof session.commandGeneration === "number"
+        ? session.commandGeneration
+        : null;
     try {
       await ensureAttached(session, tab.id);
       reply.snapshot = await settledSnapshot(session, tab.id);
     } catch (error) {
+      if (startGen !== null && session.commandGeneration !== startGen) {
+        throw error;
+      }
       reply.snapshot_error = String(
         error && error.message ? error.message : error,
       );
@@ -13427,13 +13631,23 @@ async function handleNewTab(session, args) {
   // and url is empty. Reporting the requested url here would state that the tab is at a page no
   // load has been attempted for, so wait for the load and report what the tab actually shows
   // (a redirect, an interstitial, or a failed navigation all say so on their own).
+  const startGen =
+    session && typeof session.commandGeneration === "number"
+      ? session.commandGeneration
+      : null;
   let loaded = true;
   if (url) {
     // null: a tab created for this navigation has no previous document, so any settled url is
     // this load having landed. waitForNavigation re-reads the tab after attaching its listener,
     // which is what makes a load that finished before the wait began report as complete instead
     // of sitting out the navigation timeout and then denying it loaded.
-    loaded = await waitForNavigation(tab.id, null, waitUntil);
+    loaded = await waitForNavigation(
+      tab.id,
+      null,
+      waitUntil,
+      session,
+      startGen,
+    );
   }
   // The tab is in its agent's group, under its name, before the reply says it is open: grouping
   // can also move it, so its index is read after. Follow onReplaced if Chrome swapped the tab id
@@ -13454,6 +13668,9 @@ async function handleNewTab(session, args) {
     try {
       reply.snapshot = await settledSnapshot(session, liveTabId);
     } catch (error) {
+      if (startGen !== null && session.commandGeneration !== startGen) {
+        throw error;
+      }
       reply.snapshot_error = String(
         error && error.message ? error.message : error,
       );

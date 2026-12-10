@@ -159,8 +159,10 @@ public:
     if (ends_.at(1) >= 0) {
       const char byte = 1;
       // One byte is all it takes; a pipe full of them still wakes the loop, so
-      // a short or failed write changes nothing.
+      // a short or failed write changes nothing. ends_[1] is O_NONBLOCK.
+      // NOLINTBEGIN(clang-analyzer-unix.BlockInCriticalSection)
       [[maybe_unused]] const ssize_t written = ::write(ends_.at(1), &byte, 1);
+      // NOLINTEND(clang-analyzer-unix.BlockInCriticalSection)
     }
   }
   void drain() const {
@@ -353,7 +355,7 @@ void runRawRelayLoop(NativeIpcHandle pipe, const BrowserRawReadFn &browser_read,
     BrowserRawReadFn browser_read;
     std::mutex mutex;
     std::condition_variable cv;
-    bool stop{false};
+    std::atomic<bool> stop{false};
     bool work_ready{false};
     bool read_ok{false};
     std::atomic<bool> finished{true};
@@ -367,24 +369,30 @@ void runRawRelayLoop(NativeIpcHandle pipe, const BrowserRawReadFn &browser_read,
     while (true) {
       {
         std::unique_lock<std::mutex> lock(state->mutex);
-        state->cv.wait(lock, [&] { return state->work_ready || state->stop; });
-        if (state->stop) {
+        state->cv.wait(lock, [&] {
+          return state->work_ready ||
+                 state->stop.load(std::memory_order_acquire);
+        });
+        if (state->stop.load(std::memory_order_acquire)) {
           return;
         }
         state->work_ready = false;
       }
       QByteArray local_reply;
       const bool ok = readRawBrowserReplyPastProgress(
-          state->browser_read, &state->progress, &local_reply);
+          state->browser_read, &state->progress, &local_reply, &state->stop);
       {
         const std::lock_guard<std::mutex> lock(state->mutex);
-        if (!state->stop) {
+        if (!state->stop.load(std::memory_order_acquire)) {
           state->raw_reply = std::move(local_reply);
         }
         state->read_ok = ok;
         state->finished.store(true, std::memory_order_release);
+        // Signal inside state->mutex (ends_[1] is O_NONBLOCK) so it strictly
+        // happens-before the pump acquires state->mutex and drains for the next
+        // command.
+        state->replied.wake();
       }
-      state->replied.wake();
       state->cv.notify_one();
     }
   });
@@ -392,7 +400,7 @@ void runRawRelayLoop(NativeIpcHandle pipe, const BrowserRawReadFn &browser_read,
   const auto stop_reader = [&] {
     {
       const std::lock_guard<std::mutex> lock(state->mutex);
-      state->stop = true;
+      state->stop.store(true, std::memory_order_release);
     }
     state->cv.notify_one();
     if (reader.joinable()) {
@@ -473,6 +481,12 @@ void runRawRelayLoop(NativeIpcHandle pipe, const BrowserRawReadFn &browser_read,
         socket_ok = false;
         break;
       }
+      // Defense-in-depth: drain a readable wake pipe if the loop has not yet
+      // observed finished so poll() can never busy-spin on a stale byte.
+      if (watched > 1 && pollReported(descriptors.at(1).revents, POLLIN) &&
+          !state->finished.load(std::memory_order_acquire)) {
+        state->replied.drain();
+      }
     }
 
     if (!socket_ok && !cancel_sent && !browser_write_failed &&
@@ -492,7 +506,7 @@ void runRawRelayLoop(NativeIpcHandle pipe, const BrowserRawReadFn &browser_read,
       if (socket_ok) {
         state->cv.wait(lock, done);
       } else if (!state->cv.wait_for(lock, abandon_timeout, done)) {
-        state->stop = true;
+        state->stop.store(true, std::memory_order_release);
         timed_out = true;
       }
       if (!timed_out) {

@@ -2324,20 +2324,34 @@ void BrowserBridgeRelayTests::
     bool command_received{false};
     bool cancel_received{false};
     bool release{false};
-    bool exited{false};
+    bool reader_destroyed{false};
+  };
+  // Fires only when the detached reader thread finishes its loop and releases
+  // the final shared_ptr<RawRelayState>, preventing main() / sanitizer teardown
+  // from racing the detached thread's exit cleanup.
+  struct ReaderDestroyedSignal {
+    explicit ReaderDestroyedSignal(std::shared_ptr<Gate> g)
+        : gate(std::move(g)) {}
+    std::shared_ptr<Gate> gate;
+    ~ReaderDestroyedSignal() {
+      {
+        const std::lock_guard<std::mutex> lock(gate->mutex);
+        gate->reader_destroyed = true;
+      }
+      gate->cv.notify_all();
+    }
   };
   const auto gate = std::make_shared<Gate>();
   bool reader_detached = false;
   std::atomic<bool> loop_returned{false};
 
   std::thread relay([&] {
+    auto signal = std::make_shared<ReaderDestroyedSignal>(gate);
     chrome_control_mcp::runRawRelayLoop(
         pipe,
-        [gate](QByteArray * /*out*/) {
+        [gate, signal = std::move(signal)](QByteArray * /*out*/) {
           std::unique_lock<std::mutex> lock(gate->mutex);
           gate->cv.wait(lock, [&] { return gate->release; });
-          gate->exited = true;
-          gate->cv.notify_all();
           return false;
         },
         [gate](const QByteArray &raw_cmd) {
@@ -2406,7 +2420,7 @@ void BrowserBridgeRelayTests::
   QVERIFY(waitUntil(
       [&] {
         const std::lock_guard<std::mutex> lock(gate->mutex);
-        return gate->exited;
+        return gate->reader_destroyed;
       },
       2000));
 

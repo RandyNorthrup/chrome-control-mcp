@@ -371,7 +371,7 @@ void runRawRelayLoop(NativeIpcHandle pipe, const BrowserRawReadFn &browser_read,
     BrowserRawReadFn browser_read;
     std::mutex mutex;
     std::condition_variable cv;
-    bool stop{false};
+    std::atomic<bool> stop{false};
     bool work_ready{false};
     bool read_ok{false};
     std::atomic<bool> finished{true};
@@ -385,8 +385,11 @@ void runRawRelayLoop(NativeIpcHandle pipe, const BrowserRawReadFn &browser_read,
     while (true) {
       {
         std::unique_lock<std::mutex> lock(state->mutex);
-        state->cv.wait(lock, [&] { return state->work_ready || state->stop; });
-        if (state->stop) {
+        state->cv.wait(lock, [&] {
+          return state->work_ready ||
+                 state->stop.load(std::memory_order_acquire);
+        });
+        if (state->stop.load(std::memory_order_acquire)) {
           return;
         }
         state->work_ready = false;
@@ -395,16 +398,18 @@ void runRawRelayLoop(NativeIpcHandle pipe, const BrowserRawReadFn &browser_read,
       // pipe-owning thread immediately via the shared Win32 Event.
       QByteArray local_reply;
       const bool ok = readRawBrowserReplyPastProgress(
-          state->browser_read, &state->progress, &local_reply);
+          state->browser_read, &state->progress, &local_reply, &state->stop);
       {
         const std::lock_guard<std::mutex> lock(state->mutex);
-        if (!state->stop) {
+        if (!state->stop.load(std::memory_order_acquire)) {
           state->raw_reply = std::move(local_reply);
         }
         state->read_ok = ok;
         state->finished.store(true, std::memory_order_release);
+        // Signal inside state->mutex so it strictly happens-before the pump
+        // thread acquires state->mutex and resets replied for the next command.
+        state->replied.set();
       }
-      state->replied.set();
       state->cv.notify_one();
     }
   });
@@ -413,7 +418,7 @@ void runRawRelayLoop(NativeIpcHandle pipe, const BrowserRawReadFn &browser_read,
   const auto stop_reader = [&] {
     {
       const std::lock_guard<std::mutex> lock(state->mutex);
-      state->stop = true;
+      state->stop.store(true, std::memory_order_release);
     }
     state->cv.notify_one();
     if (reader.joinable()) {
@@ -499,7 +504,7 @@ void runRawRelayLoop(NativeIpcHandle pipe, const BrowserRawReadFn &browser_read,
       if (pipe_ok) {
         state->cv.wait(lock, done);
       } else if (!state->cv.wait_for(lock, abandon_timeout, done)) {
-        state->stop = true;
+        state->stop.store(true, std::memory_order_release);
         timed_out = true;
       }
       if (!timed_out) {
