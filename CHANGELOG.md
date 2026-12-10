@@ -8,6 +8,7 @@ entry's heading opens its GitHub release page and downloads. To hear about new r
 
 | Version                      | Released   | What it is                                                              |
 | ---------------------------- | ---------- | ----------------------------------------------------------------------- |
+| [1.18.3](#1183---2026-12-09) | 2026-12-09 | Relay timeout deadlock fix, cancel propagation, and wakeup race fix     |
 | [1.18.2](#1182---2026-12-04) | 2026-12-04 | Scoped tab release, OAuth popup cleanup, and tab-tracking hardening     |
 | [1.18.1](#1181---2026-12-04) | 2026-12-04 | Multi-agent tab isolation, snapshot nesting, OOPIF, and CSP fixes       |
 | [1.18.0](#1180---2026-12-04) | 2026-12-04 | MCP 2025, cross-origin iframes, enterprise policy, and multi-browser    |
@@ -44,6 +45,28 @@ entry's heading opens its GitHub release page and downloads. To hear about new r
 | [1.1.0](#110---2026-09-21)   | 2026-09-21 | The agent works in a tab of its own                                     |
 | [1.0.1](#101---2026-09-16)   | 2026-09-16 | The bridge recovers when another server takes or removes its record     |
 | [1.0.0](#100---2026-08-20)   | 2026-08-20 | First public release                                                    |
+
+## [1.18.3] - 2026-12-09
+
+Fixed a native-messaging relay deadlock on mid-exchange pipe drops, eliminated a relay wakeup
+busy-spin race, propagated cancellation directly into slow extension snapshot and navigation waits,
+and preserved `goneTabIds` across dropped post-disconnect replies.
+
+### Fixed
+
+- Bounded `runRawRelayLoop()` reader drain wait to `kRelayAbandonTimeout` (2 s) with heap-owned
+  `RawRelayState` on Windows and POSIX, best-effort `CancelSynchronousIo()` on Windows, and prompt
+  `flushStdoutAndExitNow()` exit before `watcher.stop()` when detached so Chrome fires
+  `port.onDisconnect` and reconnects instead of wedging forever.
+- Moved `replied.set()` / `replied.wake()` inside `state->mutex` (plus a POSIX wake-pipe drain guard
+  and `stop` checks between progress beats in `readRawBrowserReplyPastProgress()`) to prevent a
+  100% CPU busy-spin race across consecutive commands.
+- Added `cancelWaiters` / `raceWithCancel()` in the extension so `{ type: "cancel" }` and port
+  disconnects immediately abort wedged `captureSnapshot` / `settledSnapshot` (including OOPIF and
+  same-process iframe snapshots) and `waitForNavigation` / `waitForComplete` calls.
+- Skipped `stampReply()` in `handleCommand` when `session.port` is already disconnected so
+  `session.goneTabIds` survives for `resumeParkedSession` instead of being cleared into a dropped
+  reply.
 
 ## [1.18.2] - 2026-12-04
 
@@ -1608,6 +1631,7 @@ tried were broken.
 - Unused JSON-RPC client payload helpers and obsolete test-only native-host loop.
 - Redundant quality branch; development and delivery now happen directly on `main`.
 
+[1.18.3]: https://github.com/RandyNorthrup/chrome-control-mcp/releases/tag/v1.18.3
 [1.18.2]: https://github.com/RandyNorthrup/chrome-control-mcp/releases/tag/v1.18.2
 [1.18.1]: https://github.com/RandyNorthrup/chrome-control-mcp/releases/tag/v1.18.1
 [1.18.0]: https://github.com/RandyNorthrup/chrome-control-mcp/releases/tag/v1.18.0
