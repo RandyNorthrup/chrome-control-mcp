@@ -13,6 +13,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <memory>
 #include <mutex>
 #include <thread>
 
@@ -354,58 +355,78 @@ bool awaitRawBrowserReply(NativeIpcHandle pipe,
 
 void runRawRelayLoop(NativeIpcHandle pipe, const BrowserRawReadFn &browser_read,
                      const BrowserRawWriteFn &browser_write,
-                     std::chrono::milliseconds cancel_poll) {
-  // Reuse one background stdin reader thread and one manual-reset Win32 Event
-  // across the whole session so every command skips thread creation/join and
-  // CreateEventW/CloseHandle syscalls.
-  std::mutex state_mutex;
-  std::condition_variable state_cv;
-  bool stop = false;
-  bool work_ready = false;
-  bool read_ok = false;
-  std::atomic<bool> finished{true};
-  QByteArray *active_reply = nullptr;
-  RelayRawProgressQueue progress;
-  const ReplyEvent replied;
+                     std::chrono::milliseconds cancel_poll,
+                     std::chrono::milliseconds abandon_timeout,
+                     bool *reader_detached) {
+  if (reader_detached != nullptr) {
+    *reader_detached = false;
+  }
+  // Heap-own every object the persistent stdin reader thread touches so that
+  // if the server drops the pipe mid-exchange and the extension never replies
+  // to cancel, we can detach the reader after @p abandon_timeout without
+  // leaving dangling stack references.
+  struct RawRelayState {
+    explicit RawRelayState(BrowserRawReadFn read_fn)
+        : browser_read(std::move(read_fn)) {}
+    BrowserRawReadFn browser_read;
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::atomic<bool> stop{false};
+    bool work_ready{false};
+    bool read_ok{false};
+    std::atomic<bool> finished{true};
+    QByteArray raw_reply;
+    RelayRawProgressQueue progress;
+    ReplyEvent replied;
+  };
+  const auto state = std::make_shared<RawRelayState>(browser_read);
 
-  std::thread reader([&] {
+  std::thread reader([state] {
     while (true) {
-      QByteArray *target = nullptr;
       {
-        std::unique_lock<std::mutex> lock(state_mutex);
-        state_cv.wait(lock, [&] { return work_ready || stop; });
-        if (stop) {
+        std::unique_lock<std::mutex> lock(state->mutex);
+        state->cv.wait(lock, [&] {
+          return state->work_ready ||
+                 state->stop.load(std::memory_order_acquire);
+        });
+        if (state->stop.load(std::memory_order_acquire)) {
           return;
         }
-        target = active_reply;
-        work_ready = false;
+        state->work_ready = false;
       }
       // Read the extension's reply (buffering any progress beats) and wake the
       // pipe-owning thread immediately via the shared Win32 Event.
-      const bool ok =
-          readRawBrowserReplyPastProgress(browser_read, &progress, target);
+      QByteArray local_reply;
+      const bool ok = readRawBrowserReplyPastProgress(
+          state->browser_read, &state->progress, &local_reply, &state->stop);
       {
-        const std::lock_guard<std::mutex> lock(state_mutex);
-        read_ok = ok;
-        finished.store(true, std::memory_order_release);
+        const std::lock_guard<std::mutex> lock(state->mutex);
+        if (!state->stop.load(std::memory_order_acquire)) {
+          state->raw_reply = std::move(local_reply);
+        }
+        state->read_ok = ok;
+        state->finished.store(true, std::memory_order_release);
+        // Signal inside state->mutex so it strictly happens-before the pump
+        // thread acquires state->mutex and resets replied for the next command.
+        state->replied.set();
       }
-      replied.set();
-      state_cv.notify_one();
+      state->cv.notify_one();
     }
   });
 
-  // Always stop and join the persistent reader on every exit path.
+  // Always stop and join the persistent reader on normal exit paths.
   const auto stop_reader = [&] {
     {
-      const std::lock_guard<std::mutex> lock(state_mutex);
-      stop = true;
+      const std::lock_guard<std::mutex> lock(state->mutex);
+      state->stop.store(true, std::memory_order_release);
     }
-    state_cv.notify_one();
+    state->cv.notify_one();
     if (reader.joinable()) {
       reader.join();
     }
   };
 
+  constexpr std::chrono::milliseconds kPostCancelIoWait{50};
   while (true) {
     QByteArray raw_command;
     if (!relayReadRawPipeFrame(pipe, &raw_command,
@@ -416,29 +437,28 @@ void runRawRelayLoop(NativeIpcHandle pipe, const BrowserRawReadFn &browser_read,
       break;
     }
     // Reset shared per-exchange state and dispatch the read to the idle worker.
-    QByteArray raw_reply;
     {
-      const std::lock_guard<std::mutex> progress_lock(progress.m_mutex);
-      progress.m_frames.clear();
-      progress.m_seen = 0;
+      const std::lock_guard<std::mutex> progress_lock(state->progress.m_mutex);
+      state->progress.m_frames.clear();
+      state->progress.m_seen = 0;
     }
-    replied.reset();
-    finished.store(false, std::memory_order_release);
+    state->replied.reset();
+    state->finished.store(false, std::memory_order_release);
     {
-      const std::lock_guard<std::mutex> lock(state_mutex);
-      active_reply = &raw_reply;
-      read_ok = false;
-      work_ready = true;
+      const std::lock_guard<std::mutex> lock(state->mutex);
+      state->raw_reply.clear();
+      state->read_ok = false;
+      state->work_ready = true;
     }
-    state_cv.notify_one();
+    state->cv.notify_one();
 
     // Poll the named pipe for cancel frames and drain queued progress beats
     // until the worker signals completion.
     bool pipe_ok = true;
     bool cancel_sent = false;
     bool browser_write_failed = false;
-    while (!finished.load(std::memory_order_acquire)) {
-      if (!drainRawProgressToPipe(pipe, &progress)) {
+    while (!state->finished.load(std::memory_order_acquire)) {
+      if (!drainRawProgressToPipe(pipe, &state->progress)) {
         pipe_ok = false;
         break;
       }
@@ -449,7 +469,7 @@ void runRawRelayLoop(NativeIpcHandle pipe, const BrowserRawReadFn &browser_read,
         break;
       }
       if (available < kNativeFrameHeaderBytes) {
-        replied.wait(static_cast<DWORD>(cancel_poll.count()));
+        state->replied.wait(static_cast<DWORD>(cancel_poll.count()));
         continue;
       }
       QByteArray raw_frame;
@@ -468,24 +488,54 @@ void runRawRelayLoop(NativeIpcHandle pipe, const BrowserRawReadFn &browser_read,
     }
 
     if (!pipe_ok && !cancel_sent && !browser_write_failed &&
-        !finished.load(std::memory_order_acquire)) {
+        !state->finished.load(std::memory_order_acquire)) {
       (void)browser_write(encodeFrame(
           QJsonObject{{QStringLiteral("type"), QStringLiteral("cancel")}}));
     }
 
-    // Wait for the reader to finish touching raw_reply before inspecting it or
-    // unwinding the stack frame.
     bool exchange_read_ok = false;
+    bool timed_out = false;
+    QByteArray reply_to_send;
     {
-      std::unique_lock<std::mutex> lock(state_mutex);
-      state_cv.wait(lock,
-                    [&] { return finished.load(std::memory_order_acquire); });
-      exchange_read_ok = read_ok;
+      std::unique_lock<std::mutex> lock(state->mutex);
+      const auto done = [&] {
+        return state->finished.load(std::memory_order_acquire);
+      };
+      if (pipe_ok) {
+        state->cv.wait(lock, done);
+      } else if (!state->cv.wait_for(lock, abandon_timeout, done)) {
+        state->stop.store(true, std::memory_order_release);
+        timed_out = true;
+      }
+      if (!timed_out) {
+        exchange_read_ok = state->read_ok;
+        if (pipe_ok && exchange_read_ok) {
+          reply_to_send = std::move(state->raw_reply);
+        }
+      }
+    }
+    if (timed_out) {
+      // Best-effort abort of a blocking synchronous ReadFile/_read on stdin.
+      (void)CancelSynchronousIo(static_cast<HANDLE>(reader.native_handle()));
+      bool unwound = false;
+      {
+        std::unique_lock<std::mutex> lock(state->mutex);
+        unwound = state->cv.wait_for(lock, kPostCancelIoWait, [&] {
+          return state->finished.load(std::memory_order_acquire);
+        });
+      }
+      if (!unwound) {
+        reader.detach();
+        if (reader_detached != nullptr) {
+          *reader_detached = true;
+        }
+        return;
+      }
     }
     if (!pipe_ok || !exchange_read_ok) {
       break;
     }
-    if (!relayWriteRawPipeFrame(pipe, raw_reply)) {
+    if (!relayWriteRawPipeFrame(pipe, reply_to_send)) {
       break;
     }
   }

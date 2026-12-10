@@ -510,8 +510,12 @@ bool relayRawFrameIsCancel(const QByteArray &raw_frame) {
 
 bool readRawBrowserReplyPastProgress(const BrowserRawReadFn &browser_read,
                                      RelayRawProgressQueue *progress,
-                                     QByteArray *reply) {
+                                     QByteArray *reply,
+                                     const std::atomic<bool> *stop) {
   for (;;) {
+    if (stop != nullptr && stop->load(std::memory_order_acquire)) {
+      return false;
+    }
     QByteArray frame;
     if (!browser_read(&frame)) {
       return false;
@@ -519,6 +523,9 @@ bool readRawBrowserReplyPastProgress(const BrowserRawReadFn &browser_read,
     if (!relayRawFrameIsProgress(frame)) {
       *reply = std::move(frame);
       return true;
+    }
+    if (stop != nullptr && stop->load(std::memory_order_acquire)) {
+      return false;
     }
     const std::lock_guard<std::mutex> lock(progress->m_mutex);
     if (++progress->m_seen > kMaxProgressFramesPerExchange) {
@@ -751,10 +758,19 @@ int runBrowserRelay() {
   // to reconcile for nothing. It writes through the same stdout lock as the
   // raw pump.
   BridgeServerWatcher watcher(offered, liveServerIds, watcher_writer);
-  runRawRelayLoop(pipe, raw_reader, raw_writer);
+  bool reader_detached = false;
+  runRawRelayLoop(pipe, raw_reader, raw_writer, kRelayCancelPoll,
+                  kRelayAbandonTimeout, &reader_detached);
   // The pipe first: the watcher never touches it, and the server should get
   // its endpoint back even if joining the watcher has to wait out a write.
   closeNativeIpcHandle(pipe);
+  if (reader_detached) {
+    // Exit before joining the watcher: if stdout is wedged, watcher.stop()
+    // could block in writeStdoutFrame(), whereas flushStdoutAndExitNow() bounds
+    // the stdout lock wait and skips static destructors underneath the detached
+    // reader thread so Chrome observes port.onDisconnect promptly.
+    flushStdoutAndExitNow();
+  }
   watcher.stop();
   return 0;
 }

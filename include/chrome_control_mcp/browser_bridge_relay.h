@@ -11,6 +11,7 @@
 #include <QString>
 #include <QStringList>
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <functional>
@@ -227,10 +228,9 @@ struct RelayRawProgressQueue {
 [[nodiscard]] bool relayRawFrameIsProgress(const QByteArray &raw_frame);
 [[nodiscard]] bool relayRawFrameIsCancel(const QByteArray &raw_frame);
 
-[[nodiscard]] bool
-readRawBrowserReplyPastProgress(const BrowserRawReadFn &browser_read,
-                                RelayRawProgressQueue *progress,
-                                QByteArray *reply);
+[[nodiscard]] bool readRawBrowserReplyPastProgress(
+    const BrowserRawReadFn &browser_read, RelayRawProgressQueue *progress,
+    QByteArray *reply, const std::atomic<bool> *stop = nullptr);
 
 [[nodiscard]] bool drainRawProgressToPipe(NativeIpcHandle pipe,
                                           RelayRawProgressQueue *progress);
@@ -273,7 +273,8 @@ awaitBrowserReply(NativeIpcHandle pipe, const BrowserReadFn &browser_read,
                   const BrowserWriteFn &browser_write, QJsonObject *reply,
                   std::chrono::milliseconds cancel_poll = kRelayCancelPoll);
 
-/// Raw zero-parse equivalent of awaitBrowserReply used by runBrowserRelay().
+/// Raw zero-parse equivalent of awaitBrowserReply (used by relayPumpOnceRaw;
+/// runBrowserRelay() uses runRawRelayLoop()).
 [[nodiscard]] bool
 awaitRawBrowserReply(NativeIpcHandle pipe, const BrowserRawReadFn &browser_read,
                      const BrowserRawWriteFn &browser_write, QByteArray *reply,
@@ -321,20 +322,33 @@ relayPumpOnce(NativeIpcHandle pipe, const BrowserReadFn &browser_read,
               const BrowserWriteFn &browser_write,
               std::chrono::milliseconds cancel_poll = kRelayCancelPoll);
 
-/// Zero-parse raw passthrough equivalent of relayPumpOnce used by
-/// runBrowserRelay(): forwards length-prefixed UTF-8 frames verbatim without
-/// QJsonObject parsing or re-serialization on commands or multi-MB replies.
+/// Zero-parse raw passthrough equivalent of relayPumpOnce: forwards
+/// length-prefixed UTF-8 frames verbatim without QJsonObject parsing or
+/// re-serialization on commands or multi-MB replies. runBrowserRelay() uses
+/// runRawRelayLoop() to reuse a persistent reader thread across commands.
 [[nodiscard]] bool
 relayPumpOnceRaw(NativeIpcHandle pipe, const BrowserRawReadFn &browser_read,
                  const BrowserRawWriteFn &browser_write,
                  std::chrono::milliseconds cancel_poll = kRelayCancelPoll);
 
+/// How long runRawRelayLoop() waits for the persistent stdin reader thread to
+/// unwind after the server pipe/socket drops mid-exchange (and a best-effort
+/// `cancel` has been written). If the extension handler ignores cancel and
+/// keeps stdin open past this bound, the relay detaches the reader (whose
+/// shared state lives on the heap) and returns with `*reader_detached = true`
+/// so runBrowserRelay() can exit via flushStdoutAndExitNow() and let Chrome
+/// reconnect immediately instead of wedging forever.
+inline constexpr std::chrono::milliseconds kRelayAbandonTimeout{2000};
+
 /// Pump raw command/reply exchanges until either side closes, reusing one
 /// persistent browser-reply reader thread and wakeup primitive across the
 /// entire session instead of spawning and joining a thread per command.
-void runRawRelayLoop(NativeIpcHandle pipe, const BrowserRawReadFn &browser_read,
-                     const BrowserRawWriteFn &browser_write,
-                     std::chrono::milliseconds cancel_poll = kRelayCancelPoll);
+void runRawRelayLoop(
+    NativeIpcHandle pipe, const BrowserRawReadFn &browser_read,
+    const BrowserRawWriteFn &browser_write,
+    std::chrono::milliseconds cancel_poll = kRelayCancelPoll,
+    std::chrono::milliseconds abandon_timeout = kRelayAbandonTimeout,
+    bool *reader_detached = nullptr);
 
 /// Blocking whole-frame read/write helpers for a synchronous (non-overlapped)
 /// client pipe handle. Exposed for the relay pump and its tests; each
@@ -423,8 +437,8 @@ void watchForBrowserExit();
 ///      `{type:"attach_session", session:"<pid>"}` naming the one to take
 ///   3. connect to that record, verify the server's code identity, and complete
 ///      the token/protocol handshake
-///   4. announce `{type:"bridge_ready", protocol}` and pump relayPumpOnce until
-///      either side closes, while a BridgeServerWatcher sends
+///   4. announce `{type:"bridge_ready", protocol}` and pump runRawRelayLoop
+///      until either side closes, while a BridgeServerWatcher sends
 ///      `{type:"bridge_servers", servers:[<pid>, ...]}` whenever the set of
 ///      running servers changes
 ///
