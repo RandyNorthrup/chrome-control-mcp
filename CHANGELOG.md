@@ -92,6 +92,10 @@ the user cannot see are marked; and the server speaks the newest MCP revision.
   URLs" on, and no `CHROME_CONTROL_MCP_UPLOAD_ROOTS` set. 40 MB took 0.13 seconds and not 11, and 300 MiB a
   tenth of a second and not a minute and a half. Where it does not, the pieces a file is sent in overlap, which
   takes about a third less time, and the first slow upload says how to have the fast way.
+- Clicks, typing, hovers and shortcuts ask the page their questions together where they do not depend on each
+  other: a click takes five round trips to the page and not eight. A screenshot wakes a tab in the
+  background while it asks how large the page is, and of a window behind another it no longer waits a third of
+  a second for a frame that may not come.
 - Built with Qt 6.12.1, and the Linux archives carry only the ICU libraries Qt loads.
 
 ### Fixed
@@ -154,7 +158,11 @@ the user cannot see are marked; and the server speaks the newest MCP revision.
   the network list now count what they withhold as `blocked_by_policy`; of a dialog the kind and the
   answer are left.
 - A click that scrolled answered before a busy machine had drawn the page, so the page read next was
-  one frame old.
+  one frame old. On one too busy to draw it in three seconds, whoever looks at the page next waits for it.
+- A screenshot failed with `Unable to capture screenshot` while Chrome's GPU process was starting again, as it
+  does after a driver reset or when a computer wakes up.
+- An element that the page had replaced was scrolled to and waited for before it was refused, and the refusal
+  did not say that it had been replaced.
 - A value a page put in a field could be mistaken for part of a snapshot's own notation.
 - On a page that loaded quickly the frame, badge and pointer that show an agent at work were drawn without
   their style: no frame around the page, and the badge's text at the end of the page's own, where a

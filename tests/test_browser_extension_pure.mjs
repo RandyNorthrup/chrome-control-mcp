@@ -139,7 +139,6 @@ const EXPORTED = [
   "tabIsOnScreen",
   "tabScreenState",
   "captureScreenshotWithFrames",
-  "UNFOCUSED_CAPTURE_DEADLINE_MS",
   "SCROLL_EDGE_TIMEOUT_MS",
   "NEW_WINDOW_FOCUS_SETTLE_MS",
   "handleType",
@@ -1293,9 +1292,10 @@ test("a scroll whose point misses its element is refused, not aimed at a strange
     false,
     "no wheel may be dispatched once the point is known to miss",
   );
-  // The box is taken twice: once, then again after the point is found to have slipped off.
+  // Aimed twice: once, then again after the point is found to have slipped off.
   assert.equal(
-    missed.calls.filter((c) => c.method === "DOM.getBoxModel").length,
+    missed.calls.filter((c) => c.method === "DOM.scrollIntoViewIfNeeded")
+      .length,
     2,
   );
 });
@@ -1326,7 +1326,8 @@ test("a point that slips once is re-resolved and the scroll goes ahead", async (
   // The box was taken again after the first point was found to have slipped: without that the
   // wheel would go to the same stale point a second time and miss in exactly the same way.
   assert.equal(
-    recovered.calls.filter((c) => c.method === "DOM.getBoxModel").length,
+    recovered.calls.filter((c) => c.method === "DOM.scrollIntoViewIfNeeded")
+      .length,
     2,
   );
   // And the wheel went to the re-read point, not the first one.
@@ -2736,6 +2737,52 @@ test("a tab that is not on screen is captured with frames forced, and the cast i
   assert.deepEqual(cast.params, worker.FRAME_FORCING_SCREENCAST);
 });
 
+test("a window behind another gets its frames forced from the start", async () => {
+  const { calls, worker } = captureHarness({
+    tab: { active: true, windowId: 7 },
+    window: { state: "normal", focused: false },
+    capture: () => ({ data: "forced" }),
+  });
+  await worker.captureScreenshotWithFrames(1, { format: "png" });
+  assert.deepEqual(
+    methodsOf(calls).filter((method) => method.startsWith("Page.")),
+    ["Page.startScreencast", "Page.captureScreenshot", "Page.stopScreencast"],
+  );
+});
+
+test("a capture is asked for again while Chrome has no GPU process, and only then", async () => {
+  // What Chrome says until the process has started again, @p times over.
+  const capturing = async (times, message = "Unable to capture screenshot") => {
+    let left = times;
+    const { calls, worker } = captureHarness({
+      tab: { active: false, windowId: 7 },
+      window: { state: "normal" },
+      capture: () => {
+        left -= 1;
+        if (left >= 0) {
+          throw new Error(message);
+        }
+        return { data: "drawn" };
+      },
+    });
+    const shot = await worker
+      .captureScreenshotWithFrames(1, { format: "png" })
+      .catch((error) => error);
+    const asked = methodsOf(calls).filter(
+      (method) => method === "Page.captureScreenshot",
+    ).length;
+    return [shot.data || shot.message, asked];
+  };
+  const [back, other, never] = await Promise.all([
+    capturing(3),
+    capturing(1, "Not attached to an active page"),
+    capturing(Infinity),
+  ]);
+  assert.deepEqual(back, ["drawn", 4]);
+  assert.deepEqual(other, ["Not attached to an active page", 1]);
+  assert.equal(never[0], "Unable to capture screenshot");
+});
+
 test("a capture that fails is not left with a screencast running", async () => {
   const { calls, worker } = captureHarness({
     tab: { active: false, windowId: 7 },
@@ -4060,7 +4107,6 @@ test("tabScreenState distinguishes focused vs unfocused on-screen windows", asyn
   const st = await unfocused.worker.tabScreenState(1);
   assert.equal(st.onScreen, true);
   assert.equal(st.focused, false);
-  assert.ok(w.UNFOCUSED_CAPTURE_DEADLINE_MS <= 500);
   assert.ok(w.SCROLL_EDGE_TIMEOUT_MS <= 200);
   assert.ok(w.NEW_WINDOW_FOCUS_SETTLE_MS <= 250);
 });

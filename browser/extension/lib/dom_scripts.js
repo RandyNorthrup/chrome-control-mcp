@@ -1536,6 +1536,7 @@ export function whollyInViewFn(withViewport) {
           inView,
           view: inView ? readView() : null,
           framed: window !== window.top,
+          gone: this.isConnected === false,
         }
       : inView;
   if (window !== window.top) {

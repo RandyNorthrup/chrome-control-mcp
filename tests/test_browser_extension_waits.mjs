@@ -66,6 +66,156 @@ test("a click, a hover and a chord with ControlOrMeta use the system's own key",
   }
 });
 
+// What is sent for a command while one of its questions is still unanswered: the answers to those for
+// which @p slow is true are held back, and the methods sent by then are given.
+async function sentMeanwhile(slow, cmd, args, frame = {}) {
+  let held = false;
+  const b = await acting({
+    late: (method, _session, params) =>
+      held && slow({ method, params: params || {} }) ? 200 : 0,
+  });
+  b.calls.cdp.length = 0;
+  held = true;
+  const answer = b.tool(cmd, { backendNodeId: b.button, ...frame, ...args });
+  await later(100);
+  const sent = b.calls.cdp.map(({ method, params, sessionId }) => ({
+    method,
+    fn: String((params && params.functionDeclaration) || ""),
+    sessionId,
+  }));
+  const reply = await answer;
+  assert.equal(reply.error, undefined);
+  const times = (asked) =>
+    b.calls.cdp.filter(({ method }) => method === asked).length;
+  return { sent, times };
+}
+
+test("an action asks for its element while the page before it is being read", async () => {
+  const baseline = ({ method, params }) =>
+    method === "Runtime.evaluate" &&
+    /changes__/.test(params.expression) &&
+    params.expression.includes("read(false)");
+  for (const [cmd, args, frame] of [
+    ["click", {}, {}],
+    ["click", {}, { frame_id: "OTHER" }],
+    ["jsClick", {}, {}],
+    ["setValue", { value: "x" }, { frame_id: "OTHER" }],
+  ]) {
+    const { sent, times } = await sentMeanwhile(baseline, cmd, args, frame);
+    const nodes = sent.filter(({ method }) => method === "DOM.resolveNode");
+    assert.equal(nodes.length, 1);
+    assert.equal(nodes[0].sessionId, frame.frame_id ? "other" : undefined);
+    // Nothing that acts on the page before what it was like is known, and asked for only once.
+    assert.ok(!sent.some(({ method }) => method.startsWith("Input.")));
+    assert.ok(!sent.some(({ fn }) => /el\.click\(|fillFieldFn/.test(fn)));
+    assert.equal(times("DOM.resolveNode"), 1, cmd);
+  }
+});
+
+test("an element's box is asked for with whether it is in view", async () => {
+  const { sent, times } = await sentMeanwhile(
+    ({ method, params }) =>
+      method === "Runtime.callFunctionOn" &&
+      params.functionDeclaration.includes("withViewport"),
+    "click",
+  );
+  assert.ok(sent.some(({ method }) => method === "DOM.getBoxModel"));
+  assert.equal(times("DOM.getBoxModel"), 1);
+  assert.ok(!sent.some(({ method }) => method === "DOM.getNodeForLocation"));
+});
+
+test("typing asks where the focus went right behind asking for it", async () => {
+  const { sent } = await sentMeanwhile(
+    ({ method }) => method === "DOM.focus",
+    "type",
+    { text: "x" },
+  );
+  assert.ok(sent.some(({ fn }) => fn.includes("shouldClear")));
+  assert.ok(!sent.some(({ method }) => method === "Input.insertText"));
+});
+
+test("an element the page has replaced is refused at once, and nothing is moved for it", async () => {
+  const b = await acting({ gone: () => true, below: () => true });
+  b.calls.cdp.length = 0;
+  for (const cmd of ["click", "hover", "type"]) {
+    const { error } = await b.tool(cmd, { backendNodeId: b.button, text: "x" });
+    assert.match(error, /no longer in the page.*take a fresh snapshot/);
+  }
+  assert.deepEqual(b.sent, []);
+  assert.ok(
+    !b.calls.cdp.some(({ method }) =>
+      /scrollIntoView|DOM\.focus|insertText/.test(method),
+    ),
+  );
+});
+
+test("who looks at a page waits for the frame of a scroll that its action did not wait for", async () => {
+  const isFrame = (method, params) =>
+    method === "Runtime.evaluate" &&
+    /requestAnimationFrame/.test(params.expression);
+  const looks = [
+    ["snapshot", {}, "DOMSnapshot.captureSnapshot"],
+    ["box", {}, "DOM.getBoxModel"],
+    ["hover", { snapshot: true }, "DOMSnapshot.captureSnapshot"],
+  ];
+  for (const [cmd, args, looking] of looks) {
+    let drawnAt = 0;
+    let lookedAt = 0;
+    const b = await acting({
+      below: () => true,
+      late: (method, _session, params) => {
+        if (isFrame(method, params || {}) && drawnAt === 0) {
+          drawnAt = Date.now() + 400;
+          return 400;
+        }
+        if (drawnAt > 0 && method === looking) {
+          lookedAt = Date.now();
+        }
+        return 0;
+      },
+    });
+    const node = { backendNodeId: b.button };
+    if (cmd !== "hover") {
+      const reply = await b.tool("hover", node);
+      assert.equal(reply.error, undefined);
+      assert.ok(Date.now() < drawnAt, "the action itself does not wait");
+    }
+    const reply = await b.tool(cmd, { ...node, ...args });
+    assert.equal(reply.error, undefined);
+    assert.ok(lookedAt >= drawnAt - 5, `${cmd} looked before the frame`);
+  }
+});
+
+test("an action does not wait for its cast to stop, and the next one does", async () => {
+  let slow = true;
+  const b = await acting({
+    late: (method) => (slow && method === "Page.stopScreencast" ? 300 : 0),
+  });
+  const casts = () =>
+    b.calls.cdp.filter(({ method }) => method.endsWith("Screencast"));
+  b.calls.cdp.length = 0;
+  const began = Date.now();
+  await b.tool("click", { backendNodeId: b.button });
+  assert.ok(Date.now() - began < 250, "the reply waited for the cast");
+  slow = false;
+  const next = b.tool("click", { backendNodeId: b.button });
+  await later(60);
+  assert.deepEqual(
+    casts().map(({ method }) => method),
+    ["Page.startScreencast", "Page.stopScreencast"],
+  );
+  await next;
+  assert.deepEqual(
+    casts().map(({ method }) => method),
+    [
+      "Page.startScreencast",
+      "Page.stopScreencast",
+      "Page.startScreencast",
+      "Page.stopScreencast",
+    ],
+  );
+});
+
 test("a command given up on in a frame leaves the next one the page", async () => {
   const root = shop();
   root.focus = "search";
@@ -224,7 +374,7 @@ test("a command given up on half way does not do the rest", async () => {
         "type",
         (b) => ({ backendNodeId: b.button, text: "x", clear: true }),
         ({ method }) => method === "DOM.focus",
-        /shouldClear/,
+        /insertText|keyDown/i,
       ],
       [
         "clipboard",
@@ -272,9 +422,9 @@ test("a command given up on half way does not do the rest", async () => {
         b.calls.cdp.length = 0;
       };
       const did = () =>
-        b.calls.cdp.filter(({ params }) =>
+        b.calls.cdp.filter(({ method, params }) =>
           rest.test(
-            (params && (params.functionDeclaration || params.type)) || "",
+            `${method} ${(params && (params.functionDeclaration || params.type)) || ""}`,
           ),
         ).length;
       await ready();

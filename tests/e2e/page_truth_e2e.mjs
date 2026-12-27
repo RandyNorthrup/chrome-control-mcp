@@ -26,10 +26,11 @@ import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { commandIn, devtoolsEndpoint } from "./devtools.mjs";
 import { waitForExtensionAttached } from "./extension_attach.mjs";
 import { McpClient } from "./mcp_client.mjs";
 
-const EXPECTED_CHECKS = 41;
+const EXPECTED_CHECKS = 42;
 // What Chrome paints a tab group of each color, which the frame and badge on its pages share.
 const GROUP_COLORS = {
   grey: "rgb(95, 99, 104)",
@@ -739,6 +740,27 @@ async function main() {
       readAfter.every((at) => Number(at) > 0),
       "a page read after a click that scrolled it knows where it is, slow as it is to draw",
       readAfter.join(", "),
+    );
+
+    // A driver reset, or a computer that wakes up, takes Chrome's GPU process away for a moment, in which
+    // it refuses to draw a page. Once only: at the third time in a row Chrome gives up itself.
+    const { port } = await devtoolsEndpoint();
+    const { webSocketDebuggerUrl } = await (
+      await fetch(`http://127.0.0.1:${port}/json/version`)
+    ).json();
+    await go("/leads");
+    await commandIn(webSocketDebuggerUrl, "Browser.crashGpuProcess");
+    const shots = [];
+    for (let i = 0; i < 3; i += 1) {
+      const shot = await tool("browser_screenshot");
+      if (shot.isError) {
+        shots.push(shot.text);
+      }
+    }
+    check(
+      shots.length === 0,
+      "a picture is taken though Chrome's GPU process has just gone",
+      shots.join("; "),
     );
 
     // -- addresses that open no page --------------------------------------------------------------------

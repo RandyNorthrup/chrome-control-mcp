@@ -336,6 +336,9 @@ export async function open(root, options = {}) {
           const wait = /setTimeout\(done, (\d+)\)/.exec(params.expression);
           return wait ? later(Number(wait[1]), { result: {} }) : undefined;
         }
+        if (/scrollX, window\.scrollY/.test(params.expression)) {
+          return { result: { value: [0, 0, 0, 0] } }; // where it is scrolled to: it stays there
+        }
         if (/^(?:window|document)$/.test(params.expression)) {
           const { objectOf } = options;
           const objectId = objectOf ? objectOf(session, params) : "element";
@@ -608,8 +611,12 @@ export async function acting(options = {}) {
           return {
             result: {
               value: params.functionDeclaration.includes("withViewport")
-                ? { inView: !(options.below && options.below()), view }
-                : { ok: true, onTarget: true },
+                ? {
+                    inView: !(options.below && options.below()),
+                    view,
+                    gone: Boolean(options.gone && options.gone()),
+                  }
+                : { ok: true, onTarget: true, focused: true, selected: true },
             },
           };
         case "Input.dispatchMouseEvent":

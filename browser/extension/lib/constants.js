@@ -161,11 +161,9 @@ export const FRAME_FORCING_SCREENCAST = {
 
 // A capture of a tab that IS on screen answers in milliseconds; this is the patience for one
 // before the frame-forcing path is tried instead, long enough that a large full-page raster on a
-// slow machine is not abandoned mid-way. When the Chrome window is NOT focused (e.g. sitting
-// occluded behind an IDE), desktop compositors routinely pause its frames; waiting only
-// UNFOCUSED_CAPTURE_DEADLINE_MS avoids stalling 4 seconds before switching to frame-forcing.
+// slow machine is not abandoned mid-way. Only a window in front is given it: one behind an IDE
+// often gets no frames of its own, so its capture forces them from the start.
 export const ON_SCREEN_CAPTURE_DEADLINE_MS = 4000;
-export const UNFOCUSED_CAPTURE_DEADLINE_MS = 350;
 
 // How long a snapshot remains reusable when a live in-page probe confirms zero DOM mutations,
 // zero visibility-style mutations, same URL, same title, same scroll/visual viewport offset,
@@ -182,6 +180,11 @@ export const SNAPSHOT_CACHE_TTL_MS = 20000;
 // (click completes in ~7-13 ms) with zero 1 s spikes. Tests can still override via
 // setWarmFramesLeaseMs().
 export const WARM_FRAMES_LEASE_MS = 0;
+
+// Chrome draws nothing, and refuses a capture, while its GPU process starts again: after a driver
+// reset, a computer that wakes up, or a crash of it. Measured at 0.2 s; asked again until this is over.
+export const GPU_RESTART_MS = 3000;
+export const GPU_RESTART_POLL_MS = 100;
 
 // The bound on a forced capture. Every path here must end well inside the app's transport
 // deadline so a screenshot that cannot be taken is one failed tool call, not a dead bridge.
