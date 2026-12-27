@@ -9923,10 +9923,11 @@ async function captureSameProcessFrameSnapshot(
 
 const SCAN_GROUP = "chrome_control_mcp_scan";
 // Part of a page this large is not worth describing to know what one element shows.
-const MAX_CONTROL_NODES = 300;
+// How much of the text a control shows the server knows it by (kMaxNameChars).
+const SHOWN_TEXT_CHARS = 120;
 // How many times the scan is asked for more of what it found, and how deep Chrome's own parts of a
 // control are followed.
-const MAX_SCAN_ROUNDS = 3;
+const MAX_SCAN_ROUNDS = 6;
 const MAX_INNER_LEVELS = 8;
 // How long a page that cannot be searched this way is not tried again, unless it is another one.
 const UNSCANNABLE_MS = 10000;
@@ -10177,6 +10178,36 @@ async function gatherNamed(tab, contextId, phrases, first, rect) {
     }
     throw new ReadWhole("a control too deep");
   };
+  const isControl = (i) => {
+    const node = nodeOf.get(facts.ids[i]);
+    return (
+      Boolean(node) &&
+      !node.ignored &&
+      (actsByRole(node) || wiredFact(facts, i))
+    );
+  };
+  // Whether what is described of the control at @p i has as much of its text as it is called by, for
+  // which the text of a control in it does not count.
+  const saysEnough = (i) => {
+    const { found, ids } = facts;
+    const { f, h, r } = found[i];
+    if (f && !h) {
+      return true;
+    }
+    let said = 0;
+    for (let at = i + 1; at < i + r && said < SHOWN_TEXT_CHARS; at += 1) {
+      if (found[at].h && !(found[at].k > 1)) {
+        return false; // the page in a frame, which has text too
+      }
+      let holder = at;
+      while (holder !== i && (holder === at || !isControl(holder))) {
+        holder = found[holder].p;
+      }
+      const text = found[at].t === TEXT_NODE && holder === i;
+      said += text ? axValue((nodeOf.get(ids[at]) || {}).name).length : 0;
+    }
+    return said >= SHOWN_TEXT_CHARS;
+  };
   // Two of the parts Chrome draws have a place on the page: the number or bullet of a list item, and
   // the picture a style sheet puts before or after an element.
   const learnMarkers = async () => {
@@ -10203,33 +10234,25 @@ async function gatherNamed(tab, contextId, phrases, first, rect) {
   for (let round = 0; round < MAX_SCAN_ROUNDS; round += 1) {
     await learnNodes();
     await learnListeners();
-    // A control is also called by the text it shows, all of it, so all of that has to be here.
-    const partly = facts.found.flatMap((fact, i) => {
-      const node = nodeOf.get(facts.ids[i]);
-      const control =
-        node && !node.ignored && (actsByRole(node) || wiredFact(facts, i));
-      return control && !(fact.f && !fact.h) && !coversWindow(boxOf(fact), rect)
-        ? [i]
-        : [];
-    });
+    // A control is also called by the first of the text it shows, so that has to be here.
+    const partly = facts.found.flatMap((fact, i) =>
+      isControl(i) && !coversWindow(boxOf(fact), rect) && !saysEnough(i)
+        ? [[i, SHOWN_TEXT_CHARS * 4 ** (round + 1)]]
+        : [],
+    );
     if (partly.length === 0) {
       await learnInner();
       return { facts, nodes, markers: await learnMarkers() };
     }
-    if (
-      partly.some((i) => {
-        const { k, h } = facts.found[i];
-        return k > MAX_CONTROL_NODES || h;
-      })
-    ) {
-      throw new ReadWhole("a control that holds too much");
+    if (partly.some(([i]) => facts.found[i].f)) {
+      break; // there is no more of it to ask for: it holds the page of a frame
     }
     facts = await scanNames(tab, contextId, phrases, partly);
     if (!facts.found) {
       throw new ReadWhole(facts.why);
     }
   }
-  throw new ReadWhole("controls in controls");
+  throw new ReadWhole("a control that holds too much");
 }
 
 const ELEMENT_NODE = 1;
@@ -10350,6 +10373,28 @@ async function captureByWords(session, tab, args, phrases) {
   return reply;
 }
 
+// Whether a control among @p records of which only a part was read, one of @p brief, was not given as much
+// of its text as it is called by.
+function lacksText(records, brief) {
+  // The control that each record on the way down is in, by depth.
+  const holders = [];
+  const said = new Map();
+  for (const rec of records) {
+    const holder = holders[rec.depth - 1] || null;
+    holders[rec.depth] = rec.interactable ? rec : holder;
+    if (holder && rec.role === "statictext" && !rec.invisible) {
+      said.set(holder, (said.get(holder) || 0) + rec.name.length);
+    }
+  }
+  return records.some(
+    (rec) =>
+      rec.interactable &&
+      !rec.ground &&
+      brief.has(rec.backendNodeId) &&
+      (said.get(rec) || 0) < SHOWN_TEXT_CHARS,
+  );
+}
+
 // The records of the nodes gathered, in a capture's reply that says it is part of one.
 async function namedReply(session, tab, args, got, page) {
   const { facts, nodes, markers } = got;
@@ -10382,6 +10427,10 @@ async function namedReply(session, tab, args, got, page) {
     invisible,
   );
   const captured = records.finish();
+  const brief = new Set(ids.filter((_id, i) => !found[i].f || found[i].h));
+  if (lacksText(captured, brief)) {
+    throw new ReadWhole("a control that holds too much");
+  }
   const policy = commandOriginPolicy(args);
   const inner = (page.frameTree.frameTree.childFrames || []).length;
   if (policy.active && inner > 0) {

@@ -42,8 +42,8 @@ export const NAME_SCAN_LIMITS = {
 //   { small, elements }          the page is not a large one
 //   { why, elements }            it cannot vouch for having found every place
 //   { found, counted, ... }      `found` describes the nodes, in document order, parents first
-// With @p within, the second question about the same page: positions in `found` whose whole subtrees
-// are wanted too.
+// With @p within, the second question about the same page: [position in `found`, characters] for the
+// nodes of which more is wanted, from their beginning to where they have said that much.
 export function nameScanFn(phrases, limits, within) {
   const HELD = "__chrome_control_mcp_scan__";
   const HOLD_MS = 10000;
@@ -184,6 +184,11 @@ export function nameScanFn(phrases, limits, within) {
       giveUp(limits.later);
     }
     const told = order.map((at) => nodes[at]);
+    // How many of the nodes from each on are described without one left out.
+    const runs = order.map(() => 1);
+    for (let i = order.length - 2; i >= 0; i -= 1) {
+      runs[i] += order[i + 1] === order[i] + 1 ? runs[i + 1] : 0;
+    }
     const found = order.map((at, position) => {
       const node = nodes[at];
       const element = node.nodeType === 1;
@@ -196,8 +201,9 @@ export function nameScanFn(phrases, limits, within) {
         t: node.nodeType,
         n: node.nodeName,
         k: size,
-        // Whether everything in it is described as well.
-        f: firstFrom(order, ends[at]) - position === size,
+        // How much of what is in it is described as well: from its beginning on, and whether all.
+        r: Math.min(runs[position], size),
+        f: runs[position] >= size,
         b: boxOf(node, holder),
       };
       if (held.has(at)) {
@@ -246,10 +252,13 @@ export function nameScanFn(phrases, limits, within) {
     if (!scan) {
       return answer({ why: "the page went on" });
     }
-    for (const position of within) {
+    for (const [position, characters] of within) {
       const from = scan.order[position];
-      for (let at = from; at < scan.ends[from]; at += 1) {
+      let said = 0;
+      for (let at = from; at < scan.ends[from] && said < characters; at += 1) {
         scan.want.add(at);
+        const node = scan.nodes[at];
+        said += node.nodeType === TEXT ? node.data.trim().length : 0;
       }
     }
     try {

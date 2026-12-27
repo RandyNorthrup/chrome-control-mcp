@@ -238,8 +238,10 @@ function pageOf(seed, apart, said = []) {
   };
   const body = Array.from({ length: 12 }, () => {
     const gap = rng.chance(0.3) ? '<p style="height:300px"></p>' : "";
-    const later = puts && rng.chance(0.5) ? '<div class="later">' : "<div>";
-    return `${later}<div ${attributes()}>${inside(1)}</div></div>${gap}`;
+    const later = puts && rng.chance(0.5) ? '<div class="later"' : "<div";
+    // A list that listens for all that is in it.
+    const all = rng.chance(0.06) ? " data-click" : "";
+    return `${later}${all}><div ${attributes()}>${inside(1)}</div></div>${gap}`;
   }).join("\n");
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>${plain()}</title><style>
     .gone { display: none } .unseen { visibility: hidden } .shown { visibility: visible }
@@ -325,8 +327,8 @@ async function startSite() {
     } else if (pathname === "/rows") {
       const rows = Array.from({ length: ROWS }, (_row, i) => row(i)).join("\n");
       response.end(
-        `<!doctype html><title>Rows</title><body>${rows}<script>
-          document.body.addEventListener("click", (e) => {
+        `<!doctype html><title>Rows</title><body><h1>Rows</h1><div style="width:60%">${rows}</div><script>
+          document.querySelector("div").addEventListener("click", (e) => {
             if (e.isTrusted && e.target.dataset.i) fetch("/pressed?" + e.target.dataset.i, { method: "POST" });
           });
           setTimeout(() => {
