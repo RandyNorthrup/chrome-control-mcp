@@ -56,11 +56,23 @@ export function quadPoint(quad, u, v) {
   return { x: topX + (bottomX - topX) * v, y: topY + (bottomY - topY) * v };
 }
 
+// The bit of a modifier by its name, undefined when it is none. "ControlOrMeta" is the one shortcuts
+// are pressed with on the system the browser runs on, which an agent rarely knows: Command on
+// macOS, where Control+A goes to the start of the line and Control+click opens a menu, and Control
+// anywhere else.
+function modifierBit(name, isMac) {
+  const word = String(name).trim().toLowerCase();
+  if (word === "controlormeta") {
+    return isMac ? MODIFIER_BITS.meta : MODIFIER_BITS.control;
+  }
+  return MODIFIER_BITS[word];
+}
+
 // Parse "Control+Shift" -> the CDP modifier bitmask (reuses MODIFIER_BITS).
 // A modifier the map does not know is REFUSED, not dropped. Silently ignoring it would send a
 // plain click while reporting the modified one the model asked for -- and "ctrl+click" versus
 // "click" is the difference between opening a background tab and navigating the page away.
-export function parseModifiers(spec) {
+export function parseModifiers(spec, isMac) {
   if (!spec) {
     return 0;
   }
@@ -70,14 +82,14 @@ export function parseModifiers(spec) {
     if (name === "") {
       continue;
     }
-    const bit = MODIFIER_BITS[name];
+    const bit = modifierBit(name, isMac);
     if (!bit) {
       throw new Error(
         "Unknown modifier '" +
           name +
           "'; use one or more of: " +
           Object.keys(MODIFIER_BITS).join(", ") +
-          ".",
+          ", controlormeta.",
       );
     }
     mods |= bit;
@@ -201,7 +213,7 @@ export function keyDefinition(token, modifiers) {
   throw new Error("Unsupported key: " + token);
 }
 
-export function parseChord(keys) {
+export function parseChord(keys, isMac) {
   // '+' is a key in its own right ("+" alone, "Control++"), and splitting on '+' leaves it as an
   // empty trailing token. Dropping empty tokens would lose the key entirely -- or, worse, promote
   // the last MODIFIER into the key slot and press something the caller never named.
@@ -218,7 +230,7 @@ export function parseChord(keys) {
   }
   let modifiers = 0;
   for (const mod of parts) {
-    const bit = MODIFIER_BITS[String(mod).trim().toLowerCase()];
+    const bit = modifierBit(mod, isMac);
     if (!bit) {
       throw new Error("Unknown modifier: " + mod);
     }

@@ -443,8 +443,10 @@ async function checkForm(who, frameId, { tool, sites, check }) {
     `${who}: and the reply names the field that has the focus`,
     says(typed),
   );
-  await tool("browser_press_key", { keys: "Control+a" });
-  const copied = await tool("browser_press_key", { keys: "Control+c" });
+  await tool("browser_press_key", { keys: "ControlOrMeta+a" });
+  const copied = await tool("browser_press_key", {
+    keys: "ControlOrMeta+c",
+  });
   check(
     parsed(copied).focus?.id === "name",
     `${who}: a key pressed there is said to have gone to the field`,

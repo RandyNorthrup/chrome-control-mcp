@@ -27,6 +27,45 @@ import {
 } from "./frames_model.mjs";
 import { fastClock } from "./extension_harness.mjs";
 
+test("a click, a hover and a chord with ControlOrMeta use the system's own key", async () => {
+  for (const [os, bit] of [
+    ["mac", 4],
+    ["win", 2],
+    ["linux", 2],
+  ]) {
+    const b = await acting({
+      overrides: { "runtime.getPlatformInfo": async () => ({ os }) },
+    });
+    const at = { frame_id: "OTHER", backendNodeId: b.button };
+    const pressed = async (cmd, args, type) => {
+      b.calls.cdp.length = 0;
+      await b.tool(cmd, args);
+      return b.calls.cdp.find(({ params }) => params?.type === type).params;
+    };
+    const modifiers = "ControlOrMeta";
+    const click = await pressed("click", { ...at, modifiers }, "mousePressed");
+    const hover = await pressed("hover", { ...at, modifiers }, "mouseMoved");
+    const key = await pressed(
+      "pressKey",
+      { keys: "ControlOrMeta+A" },
+      "keyDown",
+    );
+    assert.deepEqual(
+      [click.modifiers, hover.modifiers, key.modifiers],
+      [bit, bit, bit],
+      os,
+    );
+    assert.deepEqual(
+      plain(key.commands || []),
+      os === "mac" ? ["selectAll"] : [],
+    );
+    assert.equal(
+      (await pressed("click", at, "mousePressed")).modifiers || 0,
+      0,
+    );
+  }
+});
+
 test("a command given up on in a frame leaves the next one the page", async () => {
   const root = shop();
   root.focus = "search";

@@ -3291,9 +3291,8 @@ void appendActionTools(QJsonArray &tools) {
   // Named keys, F1-F12, key down/up holds, and platform chords.
   tools.append(toolEntry(
       QStringLiteral("browser_press_key"),
-      QStringLiteral(
-          "Press (or hold down/up) a key or chord, e.g. \"Enter\", \"F5\", "
-          "\"Shift+Tab\", \"Control+A\"."),
+      QStringLiteral("Press or hold a key or chord, e.g. \"Enter\", \"F5\", "
+                     "\"Shift+Tab\", \"ControlOrMeta+A\" (Meta on macOS)."),
       toolSchema(QJsonObject{{QStringLiteral("keys"),
                               bareProperty(QStringLiteral("string"))},
                              {QStringLiteral("state"),

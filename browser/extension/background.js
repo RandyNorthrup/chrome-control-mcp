@@ -11763,7 +11763,7 @@ async function handleClick(
   requireSnapshotTab(session, tabId);
   const button = mouseButton(args.button);
   const clickCount = clickCountOf(args.click_count);
-  const modifiers = parseModifiers(args.modifiers);
+  const modifiers = await modifiersOf(args);
   const {
     point,
     occlusion: occ,
@@ -11841,6 +11841,7 @@ async function handleHover(session, tabId, args) {
   if (byPoint && typeof args.backendNodeId === "number") {
     throw new Error("browser_hover takes EITHER a ref or x/y, not both.");
   }
+  const modifiers = await modifiersOf(args);
   let point;
   if (byPoint) {
     point = await screenshotPoint(
@@ -11867,9 +11868,7 @@ async function handleHover(session, tabId, args) {
   // commit while still queueing a compositor frame ahead of the pointer event.
   const hoverWave = [
     moveAgentCursor(tabId, point.x, point.y),
-    dispatchMouse(turn, "mouseMoved", point.x, point.y, {
-      modifiers: parseModifiers(args.modifiers),
-    }),
+    dispatchMouse(turn, "mouseMoved", point.x, point.y, { modifiers }),
   ];
   for (const pending of hoverWave) {
     pending.catch(() => {});
@@ -12104,6 +12103,9 @@ async function handleClickAt(session, tabId, args) {
   await ensureAttached(session, tabId);
   const sx = Number(args.x);
   const sy = Number(args.y);
+  const button = mouseButton(args.button);
+  const clickCount = clickCountOf(args.click_count);
+  const modifiers = await modifiersOf(args);
   const point = await screenshotPoint(
     session,
     tabId,
@@ -12111,13 +12113,7 @@ async function handleClickAt(session, tabId, args) {
     sy,
     "browser_click_at",
   );
-  const button = mouseButton(args.button);
-  const clickCount = clickCountOf(args.click_count);
-  await clickAt(turn, point.x, point.y, {
-    button,
-    clickCount,
-    modifiers: parseModifiers(args.modifiers),
-  });
+  await clickAt(turn, point.x, point.y, { button, clickCount, modifiers });
   const roundedSx = Math.round(sx);
   const roundedSy = Math.round(sy);
   const cssX = Math.round(point.x);
@@ -15030,6 +15026,13 @@ async function isMacPlatform() {
   return macPlatform;
 }
 
+// The modifiers a pointer action is made with.
+async function modifiersOf(args) {
+  return args.modifiers
+    ? parseModifiers(args.modifiers, await isMacPlatform())
+    : 0;
+}
+
 async function dispatchKey(turn, def, modifiers) {
   const isMac = await isMacPlatform();
   const sent = [
@@ -15085,7 +15088,7 @@ async function handlePressKey(session, tabId, args) {
   const turn = turnOf(session, tabId);
   await ensureAttached(session, tabId);
   const { tab } = turn;
-  const { modifiers, def } = parseChord(args.keys);
+  const { modifiers, def } = parseChord(args.keys, await isMacPlatform());
   const state =
     args && typeof args.state === "string" && args.state.length > 0
       ? args.state.toLowerCase()

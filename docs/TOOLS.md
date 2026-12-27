@@ -546,6 +546,9 @@ in a frame within frames too. Over a frame the origin policy blocks, a `note` sa
   `response_status` network response waits. A condition that is known without asking the page, such as a
   response, is told of though the page is too busy to answer the others in `any`.
 - `browser_scroll` supports horizontal `left` / `right` scrolling and `to: "top" | "bottom"`.
+- `ControlOrMeta` in `keys` and `modifiers` is Command where the browser runs on macOS and Control
+  anywhere else, as in Playwright: `ControlOrMeta+A` selects all on every system, while `Control+A`
+  on macOS goes to the start of the line.
 - `browser_press_key` accepts `state: "press" | "down" | "up"` for held modifier/key flows, and
   `browser_type` accepts `delay_ms` for keystroke pacing.
 - `browser_upload` takes a folder in `paths` as it takes a file: every file in it is sent.

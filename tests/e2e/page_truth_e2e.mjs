@@ -587,8 +587,8 @@ async function main() {
     );
     await tool("browser_press_key", { keys: "Escape" });
     await tool("browser_click", { target: "Sign-in help" });
-    await tool("browser_press_key", { keys: "Control+a" });
-    await tool("browser_press_key", { keys: "Control+c" });
+    await tool("browser_press_key", { keys: "ControlOrMeta+a" });
+    await tool("browser_press_key", { keys: "ControlOrMeta+c" });
     const copied = (await tool("browser_clipboard", { action: "read" })).text;
     check(
       copied.includes("Sign-in help") && times(copied) === 1,

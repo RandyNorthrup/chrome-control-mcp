@@ -63,7 +63,7 @@ machine kept for it.
 | clang-tidy, exhaustive cppcheck    | Pass   | clang-tidy 21.1.8 and cppcheck 2.19.0 on the laptop: 0 findings                    |
 | Semgrep                            | Pass   | 1.190.0, 265 rules on 84 files: 0 findings                                         |
 | ctest                              | Pass   | 37/37 Windows with each Qt; 36/36 Linux                                            |
-| JavaScript suites                  | Pass   | 602/602 under `npm run test:js`                                                    |
+| JavaScript suites                  | Pass   | 604/604 under `npm run test:js`                                                    |
 | Sanitizers                         | Pass   | ASan + UBSan and TSan with Qt 6.12.1, 36/36 each, on the laptop                    |
 | Live browser suites                | Pass   | All 18 runs on the laptop and 14 on the test PC, Chrome for Testing 159.0.8154.112 |
 | CHANGELOG updated                  | Pass   | `CHANGELOG.md` `[Unreleased]`                                                      |

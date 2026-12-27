@@ -70,6 +70,7 @@ const EXPORTED = [
   "collectFrameUrls",
   "countFrames",
   "parseModifiers",
+  "parseChord",
   "mouseButton",
   "clickCountOf",
   "documentHitPoint",
@@ -1916,6 +1917,25 @@ test("parseModifiers refuses an unknown modifier rather than dropping it", () =>
   assert.equal(w.parseModifiers("CTRL + SHIFT"), ctrl | shift);
   assert.throws(() => w.parseModifiers("hyper"), /Unknown modifier/);
   assert.throws(() => w.parseModifiers("ctrl+hyper"), /Unknown modifier/);
+});
+
+test("ControlOrMeta is Command on macOS and Control anywhere else", () => {
+  const [control, meta, shift] = [2, 4, 8];
+  assert.equal(w.parseModifiers("ControlOrMeta", true), meta);
+  assert.equal(w.parseModifiers("ControlOrMeta", false), control);
+  assert.equal(w.parseModifiers("shift+controlormeta", true), meta | shift);
+  // The keys that are named are the keys that are pressed.
+  assert.equal(w.parseModifiers("Control", true), control);
+  assert.equal(w.parseModifiers("Meta", false), meta);
+  const selectAll = (isMac) => {
+    const { def, modifiers } = w.parseChord("ControlOrMeta+A", isMac);
+    return { modifiers, event: w.keyDownEvent(def, modifiers, isMac) };
+  };
+  assert.equal(selectAll(true).modifiers, meta);
+  assert.deepEqual(crossRealm(selectAll(true).event.commands), ["selectAll"]);
+  assert.equal(selectAll(false).modifiers, control);
+  assert.equal(selectAll(false).event.commands, undefined);
+  assert.throws(() => w.parseChord("ControlOrAlt+A", true), /Unknown modifier/);
 });
 
 test("scrollAmountPx refuses a non-positive or non-finite distance", () => {

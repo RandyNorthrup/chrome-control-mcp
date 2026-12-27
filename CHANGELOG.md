@@ -71,6 +71,8 @@ the user cannot see are marked; and the server speaks the newest MCP revision.
 - MCP `2026-07-28`, the revision without a handshake, beside `2025-11-25` and the three before it.
 - Snapshots and finds mark text the user cannot see as `(invisible)` and drop Unicode tag characters.
 - `browser_cookies` takes `include_values`.
+- `ControlOrMeta` in the keys and modifiers of an action: Command where the browser runs on macOS,
+  Control anywhere else.
 - `http_status` in the reply to a navigation when the server answered with an error page (400 or above).
 
 ### Changed
