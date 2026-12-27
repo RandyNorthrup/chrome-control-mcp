@@ -60,6 +60,47 @@ constexpr int kDefaultSnapshotChars = 30'000;
 // leaves this session: what is sent is the search itself.
 constexpr QLatin1StringView kLocateKey{"locate"};
 
+// The words a search sends along (searchWords): a large page is then asked only
+// for the elements that can have them. An extension older than 1.19.0 reads the
+// whole page.
+constexpr QLatin1StringView kWordsKey{"words"};
+
+void setWords(QJsonObject &frame, const QVector<QStringList> &searches) {
+  QJsonArray words;
+  for (const QStringList &each : searches) {
+    words.append(QJsonArray::fromStringList(each));
+  }
+  if (words.isEmpty()) {
+    frame.remove(kWordsKey);
+  } else {
+    frame.insert(kWordsKey, words);
+  }
+}
+
+// What a capture of part of a page lacks for the search it was made for.
+BrowserBridgeSession::Incoming::Lacks lacking(const SnapshotView &view,
+                                              const QJsonObject &sent_args) {
+  using Lacks = BrowserBridgeSession::Incoming::Lacks;
+  if (!sent_args.contains(kLocateKey)) {
+    FindQuery query;
+    (void)findQueryFrom(sent_args, &query); // checked when it was sent
+    return settles(view, query) ? Lacks::kNone : Lacks::kNotEnough;
+  }
+  Lacks lacks = Lacks::kNone;
+  for (const QJsonValue phrase : sent_args.value(kLocateKey).toArray()) {
+    switch (targetAnswer(view, phrase.toString())) {
+    case TargetAnswer::kFound:
+      break;
+    case TargetAnswer::kNone:
+      return Lacks::kNothing;
+    case TargetAnswer::kUnsure:
+      lacks = Lacks::kNotEnough;
+      break;
+    }
+  }
+  return lacks;
+}
+
 // How many refs one tab may hold: those of its last capture, and those kept
 // from before it when it was cut short.
 constexpr qsizetype kMaxTabRefs = qsizetype{2} * kMaxSearchNodes;
@@ -729,6 +770,11 @@ BrowserBridgeSession::beginCommand(const QString &tool,
   }
   if (searches) {
     out.frame.insert(QStringLiteral("max_nodes"), kMaxSearchNodes);
+    FindQuery query;
+    (void)findQueryFrom(arguments, &query); // checked with the command
+    setWords(out.frame, searchWords(query));
+    search_sent_ = arguments;
+    search_args_ = arguments;
   }
   out.frame.insert(QStringLiteral("type"), QStringLiteral("command"));
   out.frame.insert(QStringLiteral("id"), id);
@@ -783,6 +829,19 @@ BrowserBridgeSession::beginLocate(const QStringList &phrases,
   if (out.ok) {
     outstanding_args_ =
         QJsonObject{{kLocateKey, QJsonArray::fromStringList(phrases)}};
+    search_args_ = outstanding_args_;
+    setWords(out.frame, targetWords(phrases));
+  }
+  return out;
+}
+
+BrowserBridgeSession::Outgoing BrowserBridgeSession::askForAll() {
+  const QJsonObject read_by = search_args_;
+  Outgoing out = beginCommand(QStringLiteral("browser_find"), search_sent_);
+  if (out.ok) {
+    outstanding_args_ = read_by;
+    search_args_ = read_by;
+    out.frame.remove(kWordsKey);
   }
   return out;
 }
@@ -980,9 +1039,14 @@ BrowserBridgeSession::installSnapshot(const QJsonObject &capture, qint64 tab,
   // backendNodeId from the old document does not name the same node in the
   // new one.
   const bool stale = tabStale(tab);
-  previous_look_ = std::exchange(trackTab(tab).look, CapturedLines{});
+  // Part of a page is nothing to compare the next look with: the last whole one
+  // stays that.
+  const bool partial = capture.value(QStringLiteral("partial")).toBool();
+  previous_look_ = {};
   if (stale) {
-    previous_look_ = {};
+    trackTab(tab).look = {};
+  } else if (!partial) {
+    previous_look_ = std::exchange(trackTab(tab).look, CapturedLines{});
   }
   const QString target_frame =
       capture.value(QStringLiteral("frameId")).toString().trimmed();
@@ -1069,8 +1133,8 @@ BrowserBridgeSession::installSnapshot(const QJsonObject &capture, qint64 tab,
   }
   // A capture cut short says nothing about the elements past the cut: one found
   // by a search that looked further is still where it was, and its ref still
-  // names it.
-  if (view.truncated) {
+  // names it. Nor does one of part of the page about the rest.
+  if (view.truncated || partial) {
     for (auto it = prior.cbegin();
          it != prior.cend() && new_tab_refs.size() < kMaxTabRefs; ++it) {
       ref_map_[it.key()] = it.value();
@@ -1083,7 +1147,7 @@ BrowserBridgeSession::installSnapshot(const QJsonObject &capture, qint64 tab,
   ref_index_dirty_ = true;
   ref_high_water_ = std::max(ref_high_water_, view.highest_ref);
   trackTab(tab).stale = false;
-  if (view.lines.size() <= kMaxLookLines) {
+  if (!partial && view.lines.size() <= kMaxLookLines) {
     trackTab(tab).look = {.lines = view.lines,
                           .frame_id = view.frame_id,
                           .truncated = view.truncated};
@@ -1159,6 +1223,12 @@ qint64 BrowserBridgeSession::fillSnapshotResult(quint64 sent_epoch,
   // The capture is installed whatever the tool shows of it: a find and a
   // snapshot leave the tab's refs the same, so either serves every later call.
   // browser_find reads view.lines directly and never needs view.outline.
+  if (view.partial) {
+    incoming.lacks = lacking(view, sent_args);
+    if (incoming.lacks != Incoming::Lacks::kNone) {
+      return tab;
+    }
+  }
   if (sent_args.contains(kLocateKey)) {
     QStringList refs;
     for (const QJsonValue phrase : sent_args.value(kLocateKey).toArray()) {

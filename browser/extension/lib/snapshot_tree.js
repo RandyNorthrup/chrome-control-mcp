@@ -137,6 +137,26 @@ function hasRoom(box) {
   );
 }
 
+// The frames of @p snapshot whose documents have parts that Chrome puts off drawing until they are
+// scrolled near. Whether it does so now is for the page to say: a part that is put off can have boxes
+// in a capture all the same.
+export function framesWithParts(snapshot) {
+  const docs = (snapshot && snapshot.documents) || [];
+  const strings = (snapshot && snapshot.strings) || [];
+  const auto = strings.indexOf("auto");
+  if (auto < 0) {
+    return [];
+  }
+  return docs
+    .filter((doc) =>
+      ((doc && doc.layout && doc.layout.styles) || []).some(
+        (style) => style && style[STYLE_DRAWN] === auto,
+      ),
+    )
+    .map((doc) => String(strings[doc.frameId] || ""))
+    .filter((frameId) => frameId !== "");
+}
+
 // The documents a capture holds besides its first, each after the one it is in:
 // { at, frameId, url, owner, shown, place, clip }. `owner` is the backendNodeId of the <iframe>.
 // `shown` says whether that has a box worth looking into; the content of one that does stands where
@@ -428,6 +448,7 @@ const STYLE_IMAGE = SNAPSHOT_STYLES.indexOf("background-image");
 const STYLE_CLIP_PATH = SNAPSHOT_STYLES.indexOf("clip-path");
 const STYLE_OVERFLOW = SNAPSHOT_STYLES.indexOf("overflow-y");
 const STYLE_SCHEME = SNAPSHOT_STYLES.indexOf("color-scheme");
+const STYLE_DRAWN = SNAPSHOT_STYLES.indexOf("content-visibility");
 
 const DOM_TEXT_NODE = 3;
 const CLIPPED_AWAY =
@@ -523,8 +544,10 @@ function showsOverPaint({ i, box, ink }, painters, parents) {
 // ancestor decides -- hidden already; clipping or scrolling, where a box above or left of the
 // page is scrolled away rather than parked; the color behind -- and one pass up counts. @p canvas
 // is the color behind the whole document, null when that is not known, and @p unseenFrame says that
-// nobody can see the frame it is in. An <iframe> nobody can see is added for what it holds.
-function addInvisibleNodes(doc, strings, out, canvas, unseenFrame) {
+// nobody can see the frame it is in. An <iframe> nobody can see is added for what it holds. The
+// texts in the color of their background go into @p doubts, when there is one: whether something
+// else is painted behind them only the whole document tells.
+function addInvisibleNodes(doc, strings, out, canvas, unseenFrame, doubts) {
   const nodes = (doc && doc.nodes) || {};
   const layout = (doc && doc.layout) || {};
   const ids = nodes.backendNodeId || [];
@@ -625,6 +648,7 @@ function addInvisibleNodes(doc, strings, out, canvas, unseenFrame) {
     }
   }
   for (const text of camouflaged) {
+    doubts?.add(ids[text.i]);
     if (!showsOverPaint(text, painters, parents)) {
       unseen[text.i] = 1;
     }
@@ -643,16 +667,18 @@ function addInvisibleNodes(doc, strings, out, canvas, unseenFrame) {
 
 // @p framed says that the first document is a frame's too, not the page itself. A frame that paints
 // no background shows what the page around it has there.
-export function buildInvisibleSet(snapshot, framed = false) {
+export function buildInvisibleSet(snapshot, framed = false, doubts = null) {
   const out = new Set();
   const strings = (snapshot && snapshot.strings) || [];
   const docs = (snapshot && snapshot.documents) || [];
   if (docs.length > 0) {
-    addInvisibleNodes(docs[0], strings, out, framed ? null : PAGE_WHITE, false);
+    const canvas = framed ? null : PAGE_WHITE;
+    addInvisibleNodes(docs[0], strings, out, canvas, false, doubts);
   }
   // Each after the one it is in, so what hides its frame is known.
   for (const { at, owner, shown } of heldDocuments(snapshot)) {
-    addInvisibleNodes(docs[at], strings, out, null, !shown || out.has(owner));
+    const unseen = !shown || out.has(owner);
+    addInvisibleNodes(docs[at], strings, out, null, unseen, doubts);
   }
   return out;
 }
@@ -848,6 +874,29 @@ export function markOffscreen(nodes, placed, rect) {
   }
 }
 
+// Mark the elements that take up so much of the window that they are what the page stands on, not a
+// thing on it: at least as tall as nearly all of it, and half of it in all. A page built by a
+// framework listens for clicks on one such element, and the first words of the page are not its name.
+const GROUND_HEIGHT = 0.9;
+const GROUND_AREA = 0.5;
+const MIN_GROUND_PX = 400;
+
+export function coversWindow(box, rect) {
+  return (
+    Boolean(box && rect) &&
+    box.height >= Math.max(MIN_GROUND_PX, GROUND_HEIGHT * rect.height) &&
+    box.width * box.height >= GROUND_AREA * rect.width * rect.height
+  );
+}
+
+export function markGround(nodes, rect) {
+  for (const rec of nodes) {
+    if (rec.interactable && coversWindow(rec.bounds, rect)) {
+      rec.ground = true;
+    }
+  }
+}
+
 export function isEditableRole(role) {
   return role === "textbox" || role === "searchbox";
 }
@@ -951,6 +1000,16 @@ export function axApplyGeometry(node, boundsByBackend, rec) {
 export function hasUsableBox(boundsByBackend, backend) {
   const box = backend === null ? null : boundsByBackend.get(backend);
   return Boolean(box) && box.width > 0 && box.height > 0;
+}
+
+// Whether an accessibility node can be acted on for what it is, whatever the page wired to it.
+export function actsByRole(node) {
+  const role = axValue(node.role).toLowerCase();
+  return (
+    INTERACTABLE_ROLES.has(role) ||
+    (indexProps(node.properties).focusable === true &&
+      !STRUCTURAL_ROLES.has(role))
+  );
 }
 
 export function axNodeToCapture(

@@ -81,8 +81,8 @@ export const INLINE_FRAME_CAPTURE_MS = 1500;
 export const SILENT_FRAME_CAPTURE_MS = 100;
 
 // The computed styles a capture asks DOMSnapshot for, in the order every styles array has them:
-// the cursor says what the page wired to the pointer, and the rest say whether a person looking
-// at the page can see its text.
+// the cursor says what the page wired to the pointer, the last whether Chrome puts off drawing what
+// is in it (see uncover.js), and the rest whether a person looking at the page can see its text.
 export const SNAPSHOT_STYLES = [
   "cursor",
   "opacity",
@@ -93,6 +93,7 @@ export const SNAPSHOT_STYLES = [
   "clip-path",
   "overflow-y",
   "color-scheme",
+  "content-visibility",
 ];
 
 export const MAX_READ_CHARS = 200000;

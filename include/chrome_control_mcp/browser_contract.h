@@ -10,6 +10,7 @@
 #include <QString>
 #include <QStringList>
 #include <QVector>
+#include <cstdint>
 
 /// @file browser_contract.h
 /// @brief Pure, OS-agnostic contract for the assistant's browser-control
@@ -51,6 +52,9 @@ struct SnapshotLine {
   bool editable{false};
   bool offscreen{false};
   bool invisible{false};
+  // It takes up so much of the window that what it shows is the page, not what
+  // it is called.
+  bool ground{false};
 };
 
 /// One live element ref in the session's O(1) index, replacing repeated
@@ -105,6 +109,9 @@ inline constexpr int kMaxSearchNodes = 50'000;
 /// truncation and omitted-frame lines that close it, and `positions` whether
 /// the capture said where the viewport is (an extension older than 1.12.0 does
 /// not). `truncated` is whether part of the page was left out for its size.
+/// `partial` is whether the capture holds only the elements whose names can
+/// have the words of searchWords(), with what is around them: enough for that
+/// search when settles() or targetAnswer() says so, and for nothing else.
 struct SnapshotView {
   QString url;
   QString title;
@@ -118,6 +125,7 @@ struct SnapshotView {
   QString notes;
   bool positions{false};
   bool truncated{false};
+  bool partial{false};
 };
 
 /// What part of a snapshot to show: the subtree under `ref`, `depth` levels
@@ -200,6 +208,25 @@ struct TargetPhrases {
 /// @p arguments with each target replaced by the ref found for it.
 [[nodiscard]] QJsonObject withTargetRefs(const QJsonObject &arguments,
                                          const QStringList &refs);
+
+/// The words each search of @p query is after: every element that matches it
+/// well has all of them in its name, placeholder, text or value. So the
+/// extension may look for the elements that can have them instead of reading a
+/// large page whole. Empty when that cannot be said of every search: a regex, a
+/// role alone, or nothing but punctuation.
+[[nodiscard]] QVector<QStringList> searchWords(const FindQuery &query);
+
+/// The same for the elements @p phrases name (resolveTarget).
+[[nodiscard]] QVector<QStringList> targetWords(const QStringList &phrases);
+
+/// Whether a `partial` @p view answers @p query as the whole page would.
+[[nodiscard]] bool settles(const SnapshotView &view, const FindQuery &query);
+
+/// What a `partial` view says of the element a phrase names: which one it is,
+/// that the page has none, or not enough to tell.
+enum class TargetAnswer : std::uint8_t { kFound, kNone, kUnsure };
+[[nodiscard]] TargetAnswer targetAnswer(const SnapshotView &view,
+                                        const QString &phrase);
 
 /// The one element @p phrase names in @p view, matched as browser_find's
 /// `query` matches. Empty with @p error set when nothing matches well enough,
@@ -354,6 +381,8 @@ void markNewRefs(SnapshotView *view, const QSet<QString> &known);
 /// snapshot's exact line format with its ref and followed by the containers
 /// it sits in; or, with no match, the closest names on the page. Code, not a
 /// model: the same query on the same capture always gives the same answer.
+/// With a `partial` view the answer is the whole page's only when settles()
+/// says so.
 [[nodiscard]] QString renderFind(const SnapshotView &view,
                                  const FindQuery &query);
 

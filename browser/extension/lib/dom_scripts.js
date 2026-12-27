@@ -1481,6 +1481,28 @@ export function pageReadFn(
   }
 }
 
+// Resolves to whether the element, in a part of the page that Chrome puts off drawing until it is
+// scrolled near, is drawn: as soon as it is, and after @p ms at the latest.
+export function untilDrawnFn(ms) {
+  return new Promise((resolve) => {
+    const giveUp = performance.now() + ms;
+    const look = () => {
+      const drawn = this.checkVisibility({ contentVisibilityAuto: true });
+      if (drawn || !this.checkVisibility() || performance.now() >= giveUp) {
+        resolve(drawn);
+        return;
+      }
+      // A frame draws it. One that is not shown comes late or never, so the clock is asked as well.
+      const timer = setTimeout(look, 50);
+      requestAnimationFrame(() => {
+        clearTimeout(timer);
+        setTimeout(look, 0);
+      });
+    };
+    look();
+  });
+}
+
 // Whether the element's whole box is visible as the page stands, so bringing it into view would
 // move nothing: inside the viewport, and inside every scrolling container around it. Only in the
 // top document (an element in a frame is in view only if the frame is, which this cannot see) and
@@ -1530,6 +1552,11 @@ export function whollyInViewFn(withViewport) {
       height: Math.round(ih),
     };
   };
+  // In a part of the page that Chrome puts off drawing until it is scrolled near.
+  const later =
+    typeof this.checkVisibility === "function" &&
+    this.checkVisibility() &&
+    !this.checkVisibility({ contentVisibilityAuto: true });
   const finish = (inView) =>
     withViewport === true
       ? {
@@ -1537,9 +1564,10 @@ export function whollyInViewFn(withViewport) {
           view: inView ? readView() : null,
           framed: window !== window.top,
           gone: this.isConnected === false,
+          later,
         }
       : inView;
-  if (window !== window.top) {
+  if (window !== window.top || later) {
     return finish(false);
   }
   const v = window.visualViewport;

@@ -230,10 +230,18 @@ private:
   /// One command round trip on an already-synced session, to connection @p id:
   /// send the frame and feed the reply back in, learning what it says about
   /// tabs, windows and the profile. Shared by every path, including the
-  /// upload, which is several commands for one tool call.
+  /// upload, which is several commands for one tool call. A search that part of
+  /// the page did not answer is made again for the whole page.
   [[nodiscard]] ToolResult
   exchange(quint64 id, const browser::BrowserBridgeSession::Outgoing &outgoing,
            QJsonObject *reply_payload = nullptr, bool forward_beats = true);
+
+  /// The same without the second try: @p lacks says when there is no answer.
+  using Lacks = browser::BrowserBridgeSession::Incoming::Lacks;
+  [[nodiscard]] ToolResult
+  exchangeOnce(quint64 id,
+               const browser::BrowserBridgeSession::Outgoing &outgoing,
+               QJsonObject *reply_payload, bool forward_beats, Lacks &lacks);
 
   /// True iff the active invoke() call has been cooperatively cancelled.
   [[nodiscard]] bool isCancelled() const;

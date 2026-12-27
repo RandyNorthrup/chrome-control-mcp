@@ -120,6 +120,7 @@ import {
   stageAppendFn,
   takeFilesFn,
   summarizeChanges,
+  untilDrawnFn,
   whollyInViewFn,
 } from "./lib/dom_scripts.js";
 import {
@@ -151,8 +152,16 @@ import {
   zoomCrop,
   zoomFactor,
 } from "./lib/png.js";
+import { UNCOVER_SOURCE } from "./lib/uncover.js";
 import {
+  NAME_SCAN_LIMITS,
+  NAME_SCAN_SOURCE,
+  sparseSnapshot,
+} from "./lib/name_scan.js";
+import {
+  actsByRole,
   axRootTitle,
+  axValue,
   buildActionableMap,
   buildBoundsMap,
   buildHrefMap,
@@ -164,11 +173,14 @@ import {
   collectFrameUrls,
   collectOmittedFrames,
   countFrames,
+  coversWindow,
   extractSnapshotMediaAndFileInputs,
   filterSnapshotToFrame,
   flattenFrameTree,
+  framesWithParts,
   heldDocuments,
   placedBackends,
+  markGround,
   markOffscreen,
   stripFragment,
   visibleRect,
@@ -710,6 +722,14 @@ function makeTabState(tabId, origin) {
     // Cached snapshot result verified by domEpoch, TTL, single-document check, and an in-page
     // probe confirming zero DOM mutations and identical URL/scroll/viewport.
     lastCapture: null,
+
+    // How many elements the page has, as { epoch, elements } or the promise of it, and until when a
+    // search of it by words alone is not worth trying again, as { epoch, until }: see captureByWords.
+    pageSize: null,
+    unscannable: null,
+    // The frames that put off drawing parts of theirs, by the session they are read in: `under` there
+    // is "" for the page's own. See readAllDrawn.
+    putOff: new Map(),
 
     // True when a command resolved at least one CDP RemoteObject in CDP_OBJECT_GROUP on this tab.
     dirtyObjectGroup: false,
@@ -9029,6 +9049,7 @@ async function viewportAndChangesState(tabId) {
       "href:location.href,title:document.title," +
       "iw:window.innerWidth,ih:window.innerHeight," +
       "vs:vv?vv.scale:1,vl:vv?vv.offsetLeft:0,vt:vv?vv.offsetTop:0," +
+      "elements:document.getElementsByTagName('*').length," +
       "count:r&&Number.isFinite(r.count)?r.count:null," +
       "styleCount:r&&Number.isFinite(r.styleCount)?r.styleCount:0};})()",
     returnByValue: true,
@@ -9082,7 +9103,7 @@ async function viewportAndChangesState(tabId) {
           styleCount: Number.isFinite(v.styleCount) ? v.styleCount : 0,
         }
       : null;
-  return { shown, pageChange };
+  return { shown, pageChange, elements: v ? v.elements : undefined };
 }
 
 function collectFrameParentMap(tree, map) {
@@ -9273,6 +9294,7 @@ function recordsOf(
     finish() {
       if (rect) {
         markOffscreen(this.nodes, placed, rect);
+        markGround(this.nodes, rect);
       }
       // Zero-area nodes were already filtered in axNodeToCapture; stripping `bounds` cuts ~45% of
       // wire JSON serialized over native messaging.
@@ -9304,6 +9326,55 @@ function viewportFields(shown) {
     : {};
 }
 
+// Draw what the documents of @p frames put off, or with @p on false put it off again. Returns how many
+// parts that were.
+async function uncover(tab, sessionId, frames, on) {
+  const counts = await Promise.all(
+    frames.map(async (frameId) => {
+      const contextId = await frameWorld(tab, { frameId, sessionId });
+      const { result } = await sendCdp(
+        tab.id,
+        "Runtime.evaluate",
+        {
+          expression: `(${UNCOVER_SOURCE})(${on})`,
+          contextId,
+          returnByValue: true,
+        },
+        sessionId,
+      );
+      return Number(result.value) || 0;
+    }),
+  ).catch(() => [0]); // of a frame that has gone meanwhile
+  return counts.reduce((sum, count) => sum + count, 0);
+}
+
+// What @p read gets of a page or a frame, { rawSnapshot, ... }, with nothing in it put off until it is
+// scrolled near: where it was, that is drawn and @p read asked again.
+async function readAllDrawn(tab, sessionId, read) {
+  const under = sessionId || "";
+  const known = tab.putOff.get(under);
+  const frames = known && known.epoch === tab.domEpoch ? [...known.frames] : [];
+  try {
+    if (frames.length > 0) {
+      await uncover(tab, sessionId, frames, true);
+    }
+    const got = await read();
+    const others = framesWithParts(got.rawSnapshot).filter(
+      (frameId) => !frames.includes(frameId),
+    );
+    frames.push(...others);
+    if ((await uncover(tab, sessionId, others, true)) === 0) {
+      return got;
+    }
+    tab.putOff.set(under, { epoch: tab.domEpoch, frames: [...frames] });
+    return await read();
+  } finally {
+    if (frames.length > 0) {
+      await uncover(tab, sessionId, frames, false);
+    }
+  }
+}
+
 // Capture one out-of-process frame through its own debugger session. The session is named on
 // every call rather than made the tab's active one: several frames are captured at once, and one
 // must never answer for another. `box` is handed back beside the reply for the frames inside it.
@@ -9316,25 +9387,30 @@ async function captureOopif(session, tab, frameTarget, maxNodes, policy) {
       : null;
   const startTabEpoch = tab.domEpoch;
   const startFrameEpoch = child.domEpoch;
-  const [rawSnapshot, rawAxTree, shown, frameTree] = await raceWithCancel(
-    session,
-    startGen,
-    Promise.all([
+  const read = async () => {
+    const [rawSnapshot, rawAxTree, shown, frameTree] = await Promise.all([
       sendCdp(tabId, "DOMSnapshot.captureSnapshot", SNAPSHOT_PARAMS, sessionId),
       sendCdp(tabId, "Accessibility.getFullAXTree", {}, sessionId),
       viewportState(tabId, sessionId),
       sendCdp(tabId, "Page.getFrameTree", {}, sessionId).catch(() => null),
-    ]),
-    "Snapshot cancelled.",
-  );
-  const allowed = allowedDocuments(rawSnapshot, rawAxTree, policy);
-  const { snapshot, dropped } = allowed;
-  const { axTree, omitted } = await raceWithCancel(
-    session,
-    startGen,
-    withHeldFrames(tabId, sessionId, snapshot, allowed.axTree),
-    "Snapshot cancelled.",
-  );
+    ]);
+    const allowed = allowedDocuments(rawSnapshot, rawAxTree, policy);
+    const { snapshot, dropped } = allowed;
+    const held = await withHeldFrames(
+      tabId,
+      sessionId,
+      snapshot,
+      allowed.axTree,
+    );
+    return { rawSnapshot, shown, frameTree, snapshot, dropped, ...held };
+  };
+  const { rawSnapshot, shown, frameTree, snapshot, dropped, axTree, omitted } =
+    await raceWithCancel(
+      session,
+      startGen,
+      readAllDrawn(tab, sessionId, read),
+      "Snapshot cancelled.",
+    );
   const records = recordsOf(snapshot, axTree, shown, maxNodes, true);
   const nodes = records.finish();
   let iframesOmitted = omitted.length > 0;
@@ -9736,35 +9812,41 @@ async function captureSameProcessFrameSnapshot(
       : null;
   const startEpoch = tab.domEpoch;
   const startFrameEpoch = child ? child.domEpoch : null;
-  const [rawSnapshot, rawAxTree, info, hidden] = await raceWithCancel(
-    session,
-    startGen,
-    Promise.all([
+  const read = async () => {
+    const [rawSnapshot, rawAxTree, info, hidden] = await Promise.all([
       sendCdp(tabId, "DOMSnapshot.captureSnapshot", SNAPSHOT_PARAMS, sessionId),
       sendCdp(tabId, "Accessibility.getFullAXTree", { frameId }, sessionId),
       tabInfo(tabId),
       child ? isHiddenFrame(tab, child) : false,
-    ]),
-    "Snapshot cancelled.",
-  );
-  const captured = filterSnapshotToFrame(rawSnapshot, frameId);
-  const url = frameDocumentUrl(captured, rawAxTree);
-  if (url === null) {
-    throw new Error(
-      "The frame navigated while the snapshot was being taken; take another snapshot.",
+    ]);
+    const captured = filterSnapshotToFrame(rawSnapshot, frameId);
+    const url = frameDocumentUrl(captured, rawAxTree);
+    if (url === null) {
+      throw new Error(
+        "The frame navigated while the snapshot was being taken; take another snapshot.",
+      );
+    }
+    const allowed = allowedDocuments(
+      captured,
+      rawAxTree,
+      commandOriginPolicy(args),
     );
-  }
-  const allowed = allowedDocuments(
-    captured,
-    rawAxTree,
-    commandOriginPolicy(args),
-  );
-  const { axTree, omitted } = await raceWithCancel(
+    const held = await withHeldFrames(
+      tabId,
+      sessionId,
+      allowed.snapshot,
+      allowed.axTree,
+    );
+    return { rawSnapshot, rawAxTree, info, hidden, url, allowed, ...held };
+  };
+  const got = await raceWithCancel(
     session,
     startGen,
-    withHeldFrames(tabId, sessionId, allowed.snapshot, allowed.axTree),
+    readAllDrawn(tab, sessionId, read),
     "Snapshot cancelled.",
   );
+  const { rawSnapshot, rawAxTree, info, hidden, url } = got;
+  const { allowed, axTree, omitted } = got;
   const records = recordsOf(
     allowed.snapshot,
     axTree,
@@ -9822,6 +9904,505 @@ async function captureSameProcessFrameSnapshot(
     nodes,
     truncated: records.truncated,
     ...inside,
+  };
+}
+
+// -- a search of a large page ------------------------------------------------
+//
+// Reading a page of ten thousand elements whole takes over a second. A search that says which words
+// it is after (args.words) is answered from the places that can hold them: lib/name_scan.js finds
+// those, Chrome names them, and they go through the same record code as a whole page. The server is
+// told that this is only part of the page, and asks again without the words when that is not enough.
+
+const SCAN_GROUP = "chrome_control_mcp_scan";
+// Part of a page this large is not worth describing to know what one element shows.
+const MAX_CONTROL_NODES = 300;
+// How many times the scan is asked for more of what it found, and how deep Chrome's own parts of a
+// control are followed.
+const MAX_SCAN_ROUNDS = 3;
+const MAX_INNER_LEVELS = 8;
+// How long a page that cannot be searched this way is not tried again, unless it is another one.
+const UNSCANNABLE_MS = 10000;
+const MAX_SEARCH_PHRASES = 20;
+// What stops a search by words for any words: these are about the page.
+const ABOUT_THE_PAGE =
+  /^(?:small|names only Chrome|a date field|a player|a fold|a plug-in|a fenced|a closed part|drawings|the page did not answer)/;
+const CLICK_EVENTS = new Set(["click", "mousedown", "mouseup", "DOMActivate"]);
+
+// Says that the whole page has to be read, and why.
+class ReadWhole extends Error {}
+
+// The words of each search in a command, or null when it does not say them all.
+function searchPhrases(args) {
+  const given = args && args.words;
+  if (
+    !Array.isArray(given) ||
+    given.length === 0 ||
+    given.length > MAX_SEARCH_PHRASES
+  ) {
+    return null;
+  }
+  const usable = given.every(
+    (words) =>
+      Array.isArray(words) &&
+      words.length > 0 &&
+      words.every((word) => typeof word === "string" && word !== ""),
+  );
+  return usable ? given : null;
+}
+
+function rememberSize(tab, epoch, elements) {
+  if (Number.isInteger(elements)) {
+    tab.pageSize = { epoch, elements };
+  }
+}
+
+// Ask how large the page is, before anyone needs to know.
+function askSize(tab) {
+  const epoch = tab.domEpoch;
+  const asking = sendCdp(
+    tab.id,
+    "Runtime.evaluate",
+    {
+      expression: "document.getElementsByTagName('*').length",
+      returnByValue: true,
+    },
+    null,
+  )
+    .then((res) => ({ epoch, elements: res.result.value }))
+    .catch(() => ({ epoch, elements: 0 }));
+  tab.pageSize = asking;
+  return asking;
+}
+
+async function isLargePage(tab) {
+  const refused = tab.unscannable;
+  if (refused && refused.epoch === tab.domEpoch && Date.now() < refused.until) {
+    return false;
+  }
+  let size = await tab.pageSize;
+  if (!size || size.epoch !== tab.domEpoch) {
+    size = await askSize(tab);
+  }
+  return size.elements >= NAME_SCAN_LIMITS.minElements;
+}
+
+// Ask the page where the words can be. @p within asks for more of what it found last time. Returns the
+// facts it gave (see nameScanFn) with `ids`, the backend node ids of the nodes they are about.
+async function scanNames(tab, contextId, phrases, within = null) {
+  const given = [phrases, NAME_SCAN_LIMITS, within].map((value) =>
+    JSON.stringify(value),
+  );
+  const call = await sendCdp(
+    tab.id,
+    "Runtime.evaluate",
+    {
+      expression: `(${NAME_SCAN_SOURCE})(${given.join(",")})`,
+      contextId,
+      objectGroup: SCAN_GROUP,
+      // Nodes come back as what Chrome knows them by, every one of them in this one reply.
+      serializationOptions: {
+        serialization: "deep",
+        maxDepth: 2,
+        additionalParameters: { maxNodeDepth: 0, includeShadowTree: "none" },
+      },
+    },
+    null,
+  );
+  const deep = call.result && call.result.deepSerializedValue;
+  if (call.exceptionDetails || !deep || !Array.isArray(deep.value)) {
+    return { why: "the page did not answer" };
+  }
+  const parts = Object.fromEntries(deep.value);
+  const facts = JSON.parse(parts.facts.value);
+  // One told of twice is spelled out once.
+  const told = new Map();
+  facts.ids = parts.nodes.value.map((node) => {
+    const id = node.value && node.value.backendNodeId;
+    if (id !== undefined) {
+      told.set(node.weakLocalObjectReference, id);
+      return id;
+    }
+    return told.get(node.weakLocalObjectReference);
+  });
+  return facts;
+}
+
+// How many elements Chrome counts in the page and the frames that share its process, those in closed
+// shadow trees among them.
+async function countElements(tabId, query, inControls = false) {
+  const { searchId, resultCount } = await sendCdp(tabId, "DOM.performSearch", {
+    query,
+    includeUserAgentShadowDOM: inControls,
+  });
+  sendCdp(tabId, "DOM.discardSearchResults", { searchId }).catch(() => {});
+  return resultCount;
+}
+
+// Whether a drawing the page takes from another file can bring words with it. Its copy is where only
+// Chrome sees it.
+async function spritesHaveWords(tabId) {
+  const counts = await Promise.all(
+    ["<title", "<text", "<desc"].flatMap((tag) => [
+      countElements(tabId, tag, true),
+      countElements(tabId, tag, false),
+    ]),
+  );
+  return counts.some((count, i) => i % 2 === 0 && count !== counts[i + 1]);
+}
+
+// What Chrome says of the nodes a scan found, gathered until it is enough to make their records:
+// the scan's facts, and the accessibility nodes by id.
+async function gatherNamed(tab, contextId, phrases, first, rect) {
+  const tabId = tab.id;
+  const nodes = new Map();
+  const nodeOf = new Map();
+  const answers = new Map();
+  let facts = first;
+  const place = (node) => {
+    if (!nodes.has(node.nodeId)) {
+      nodes.set(node.nodeId, node);
+    }
+  };
+  const learnNodes = async () => {
+    const fresh = facts.found
+      .map((fact, i) => facts.ids[fact.at ?? i])
+      .filter((id, i) => facts.found[i].at === undefined && !nodeOf.has(id));
+    const trees = await Promise.all(
+      fresh.map((backendNodeId) =>
+        sendCdp(tabId, "Accessibility.getPartialAXTree", {
+          backendNodeId,
+          fetchRelatives: false,
+        }),
+      ),
+    );
+    trees.forEach((tree, i) => {
+      const [node] = tree.nodes;
+      const known = Boolean(node) && (node.parentId || node.childIds);
+      nodeOf.set(fresh[i], known ? node : null);
+      if (known) {
+        place(node);
+      }
+    });
+    // Some are held by what the scan did not see: a part of a control that Chrome draws, or whatever
+    // names them in aria-owns.
+    const orphans = new Map();
+    for (const node of nodes.values()) {
+      if (node.parentId && !nodes.has(node.parentId)) {
+        orphans.set(node.parentId, node.backendDOMNodeId);
+      }
+    }
+    const chains = await Promise.all(
+      [...orphans.values()].map((backendNodeId) =>
+        sendCdp(tabId, "Accessibility.getAXNodeAndAncestors", {
+          backendNodeId,
+        }),
+      ),
+    );
+    chains.flatMap((chain) => chain.nodes).forEach(place);
+  };
+  // Which elements answer clicks for a listener on them, or on the control they label.
+  const learnListeners = async () => {
+    const asked = [];
+    facts.found.forEach((fact, i) => {
+      const node = nodeOf.get(facts.ids[i]);
+      const matters =
+        fact.t !== TEXT_NODE &&
+        !fact.c &&
+        fact.at === undefined &&
+        fact.b &&
+        node &&
+        !node.ignored &&
+        !actsByRole(node);
+      if (matters) {
+        asked.push([fact, facts.ids[i]]);
+        if (fact.l !== undefined) {
+          asked.push([fact, facts.ids[fact.l]]);
+        }
+      }
+    });
+    await Promise.all(
+      asked
+        .map(([, id]) => id)
+        .filter((id, i, all) => !answers.has(id) && all.indexOf(id) === i)
+        .map(async (backendNodeId) => {
+          const { object } = await sendCdp(tabId, "DOM.resolveNode", {
+            backendNodeId,
+            objectGroup: SCAN_GROUP,
+          });
+          const { listeners } = await sendCdp(
+            tabId,
+            "DOMDebugger.getEventListeners",
+            { objectId: object.objectId },
+          );
+          answers.set(
+            backendNodeId,
+            listeners.some(({ type }) => CLICK_EVENTS.has(type)),
+          );
+        }),
+    );
+    for (const [fact, id] of asked) {
+      fact.c = fact.c || answers.get(id);
+    }
+  };
+  // What is inside a control Chrome draws has no node of the page's, and text of its own.
+  const learnInner = async () => {
+    let level = facts.found
+      .filter((fact) => fact.f && fact.at === undefined)
+      .map((fact) => nodeOf.get(facts.ids[facts.found.indexOf(fact)]));
+    for (let depth = 0; depth < MAX_INNER_LEVELS; depth += 1) {
+      const lacking = level.filter(
+        (node) =>
+          node &&
+          !WITH_PARTS_OF_ITS_OWN.has(axValue(node.role)) &&
+          (node.childIds || []).some((id) => !nodes.has(id)),
+      );
+      if (lacking.length === 0) {
+        return;
+      }
+      const inner = await Promise.all(
+        lacking.map(({ nodeId }) =>
+          sendCdp(tabId, "Accessibility.getChildAXNodes", { id: nodeId }),
+        ),
+      );
+      level = inner.flatMap((got) => got.nodes);
+      level.forEach(place);
+    }
+    throw new ReadWhole("a control too deep");
+  };
+  // The number or bullet of a list item is the one part Chrome draws that has a place on the page.
+  const learnMarkers = async () => {
+    const boxes = new Map();
+    const { x, y } = rect;
+    await Promise.all(
+      [...nodes.values()]
+        .filter((node) => axValue(node.role) === "ListMarker")
+        .map(async ({ backendDOMNodeId: backendNodeId }) => {
+          const { model } = await sendCdp(tabId, "DOM.getBoxModel", {
+            backendNodeId,
+          });
+          const at = quadRect(model.border);
+          boxes.set(backendNodeId, [x + at.x, y + at.y, at.width, at.height]);
+        }),
+    );
+    return boxes;
+  };
+  for (let round = 0; round < MAX_SCAN_ROUNDS; round += 1) {
+    await learnNodes();
+    await learnListeners();
+    // A control is also called by the text it shows, all of it, so all of that has to be here.
+    const partly = facts.found.flatMap((fact, i) => {
+      const node = nodeOf.get(facts.ids[i]);
+      const control =
+        node && !node.ignored && (actsByRole(node) || wiredFact(facts, i));
+      return control && !(fact.f && !fact.h) && !coversWindow(boxOf(fact), rect)
+        ? [i]
+        : [];
+    });
+    if (partly.length === 0) {
+      await learnInner();
+      return { facts, nodes, markers: await learnMarkers() };
+    }
+    if (
+      partly.some((i) => {
+        const { k, h } = facts.found[i];
+        return k > MAX_CONTROL_NODES || h;
+      })
+    ) {
+      throw new ReadWhole("a control that holds too much");
+    }
+    facts = await scanNames(tab, contextId, phrases, partly);
+    if (!facts.found) {
+      throw new ReadWhole(facts.why);
+    }
+  }
+  throw new ReadWhole("controls in controls");
+}
+
+const ELEMENT_NODE = 1;
+const TEXT_NODE = 3;
+// What these hold is not told of here: the lines a text is broken into, and the page in a frame.
+const WITH_PARTS_OF_ITS_OWN = new Set(["StaticText", "Iframe"]);
+
+function boxOf({ b: box }) {
+  return box && { x: box[0], y: box[1], width: box[2], height: box[3] };
+}
+
+// Whether the page wired the element at @p at of a scan to the pointer: see wiredReasonFor, which says how.
+function wiredFact({ found }, at) {
+  const fact = found[at];
+  if (!fact.b || Math.round(fact.b[2]) <= 0 || Math.round(fact.b[3]) <= 0) {
+    return false;
+  }
+  const pointer = (of) => Boolean(of && of.s && of.s[0] === "pointer");
+  const attributes = (fact.a || []).filter((_text, i) => i % 2 === 0);
+  return (
+    fact.c === true ||
+    attributes.some((name) =>
+      NAME_SCAN_LIMITS.handlers.includes(name.toLowerCase()),
+    ) ||
+    (pointer(fact) && !pointer(found[fact.p]))
+  );
+}
+
+// The answer to a search from the places that can hold its words, or null when that takes the whole page.
+async function captureByWords(session, tab, args, phrases) {
+  const tabId = tab.id;
+  const startEpoch = tab.domEpoch;
+  const startGen =
+    session && typeof session.commandGeneration === "number"
+      ? session.commandGeneration
+      : null;
+  let uncovered = [];
+  const look = async () => {
+    const frameId = await outermostFrame(tab, "");
+    const contextId = await frameWorld(tab, { frameId, sessionId: "" });
+    const [scanned, counted, { shown }, info, frameTree] = await Promise.all([
+      scanNames(tab, contextId, phrases),
+      countElements(tabId, "<"),
+      viewportAndChangesState(tabId),
+      tabInfo(tabId),
+      sendCdp(tabId, "Page.getFrameTree", {}),
+    ]);
+    rememberSize(tab, startEpoch, scanned.elements);
+    let first = scanned;
+    if (first.why === NAME_SCAN_LIMITS.later) {
+      uncovered = [frameId];
+      await uncover(tab, "", uncovered, true);
+      first = await scanNames(tab, contextId, phrases);
+    }
+    if (!first.found) {
+      throw new ReadWhole(first.why || "small");
+    }
+    if (first.counted !== counted) {
+      throw new ReadWhole("a closed part");
+    }
+    if (!shown.ok) {
+      throw new ReadWhole("no viewport");
+    }
+    if (first.spriteElsewhere && (await spritesHaveWords(tabId))) {
+      throw new ReadWhole("drawings with words");
+    }
+    const rect = visibleRect(shown);
+    const got = await gatherNamed(tab, contextId, phrases, first, rect);
+    return await namedReply(session, tab, args, got, {
+      shown,
+      info,
+      frameTree,
+    });
+  };
+  let reply;
+  try {
+    reply = await raceWithCancel(
+      session,
+      startGen,
+      look(),
+      "Snapshot cancelled.",
+    );
+  } catch (error) {
+    if (/cancelled/i.test(String(error && error.message))) {
+      throw error;
+    }
+    // Any other error is of a node gone by the time it was asked about: the page is changing.
+    const why = String((error && error.message) || error);
+    const forNow = error instanceof ReadWhole && ABOUT_THE_PAGE.test(why);
+    tab.unscannable = {
+      why,
+      epoch: startEpoch,
+      until: forNow ? Date.now() + UNSCANNABLE_MS : 0,
+    };
+    return null;
+  } finally {
+    if (uncovered.length > 0) {
+      await uncover(tab, "", uncovered, false);
+    }
+    sendCdp(tabId, "Runtime.releaseObjectGroup", {
+      objectGroup: SCAN_GROUP,
+    }).catch(() => {});
+  }
+  if (tab.domEpoch !== startEpoch) {
+    throw new Error(
+      "The page navigated while the snapshot was being taken; take another snapshot.",
+    );
+  }
+  if (reply) {
+    tab.lastSnapshotEpoch = tab.domEpoch; // as a whole capture does
+  }
+  return reply;
+}
+
+// The records of the nodes gathered, in a capture's reply that says it is part of one.
+async function namedReply(session, tab, args, got, page) {
+  const { facts, nodes, markers } = got;
+  const found = [...facts.found];
+  const ids = found.map((fact, i) => facts.ids[fact.at ?? i]);
+  for (const [id, box] of markers) {
+    found.push({ p: -1, t: ELEMENT_NODE, n: "::marker", b: box, f: true });
+    ids.push(id);
+  }
+  const snapshot = sparseSnapshot(found, ids);
+  const doubts = new Set();
+  const invisible = buildInvisibleSet(snapshot, false, doubts);
+  if (doubts.size > 0) {
+    throw new ReadWhole("words in the color behind them");
+  }
+  found.forEach((fact, i) => {
+    // Of one that holds more than is here, what is here says nothing.
+    if (!fact.f) {
+      invisible.delete(ids[i]);
+    }
+  });
+  const maxNodes = captureBudget(args);
+  const axTree = { nodes: [...nodes.values()] };
+  const records = recordsOf(
+    snapshot,
+    axTree,
+    page.shown,
+    maxNodes,
+    false,
+    invisible,
+  );
+  const captured = records.finish();
+  const policy = commandOriginPolicy(args);
+  const inner = (page.frameTree.frameTree.childFrames || []).length;
+  if (policy.active && inner > 0) {
+    throw new ReadWhole("frames, and rules about them");
+  }
+  const owners = await Promise.all(
+    childFramesUnder(tab, "").map(({ frameId }) =>
+      sendCdp(tab.id, "DOM.getFrameOwner", { frameId }, null).then(
+        ({ backendNodeId }) => backendNodeId,
+        () => 0,
+      ),
+    ),
+  );
+  if (facts.apart.some((at) => !owners.includes(ids[at]))) {
+    throw new ReadWhole("a frame that is closed to the page");
+  }
+  const inside = await frameFields(
+    session,
+    tab,
+    args,
+    {
+      frameId: "",
+      under: "",
+      sessionId: null,
+      box: records.box,
+      hides: records.hides,
+      nodes: captured,
+    },
+    maxNodes,
+    { frames: [], truncated: false, uncounted: 0 },
+  );
+  return {
+    url: page.info.url,
+    title: page.info.title,
+    nodes: captured,
+    truncated: records.truncated,
+    partial: true,
+    ...inside,
+    ...liveFrameIds(tab, page.frameTree),
+    ...viewportFields(page.shown),
   };
 }
 
@@ -9896,37 +10477,47 @@ async function captureSnapshot(session, tabId, args) {
       return { ...cached.result };
     }
   }
+  const phrases = searchPhrases(args);
+  if (phrases && (await isLargePage(tab))) {
+    const named = await captureByWords(session, tab, args, phrases);
+    if (named) {
+      return named;
+    }
+  }
   // Single concurrent wave: DOMSnapshot, AX tree, fused viewport+changes state, tab info, and
   // frame tree. Media and hidden file inputs are extracted directly from DOMSnapshot when
   // available, avoiding a second wave of DOM.getDocument / querySelectorAll / describeNode calls.
   // Raced against session.commandGeneration so an incoming {type:"cancel"} aborts a wedged
   // massive-DOM capture promptly instead of leaving the relay waiting until timeout.
-  const [rawSnapshot, rawAxTree, vpAndChanges, info, frameTree] =
-    await raceWithCancel(
-      session,
-      startGen,
-      Promise.all([
+  const read = async () => {
+    const [rawSnapshot, rawAxTree, vpAndChanges, info, frameTree] =
+      await Promise.all([
         sendCdp(tabId, "DOMSnapshot.captureSnapshot", SNAPSHOT_PARAMS),
         sendCdp(tabId, "Accessibility.getFullAXTree", {}),
         viewportAndChangesState(tabId),
         tabInfo(tabId),
         sendCdp(tabId, "Page.getFrameTree", {}).catch(() => null),
-      ]),
-      "Snapshot cancelled.",
+      ]);
+    const allowed = allowedDocuments(
+      rawSnapshot,
+      rawAxTree,
+      commandOriginPolicy(args),
     );
-  const { shown, pageChange } = vpAndChanges;
-  const allowed = allowedDocuments(
-    rawSnapshot,
-    rawAxTree,
-    commandOriginPolicy(args),
-  );
-  const { snapshot, dropped } = allowed;
-  const { axTree, omitted } = await raceWithCancel(
+    const { snapshot, dropped } = allowed;
+    const held = await withHeldFrames(tabId, null, snapshot, allowed.axTree);
+    const got = { rawSnapshot, vpAndChanges, info, frameTree };
+    return { ...got, snapshot, dropped, ...held };
+  };
+  const got = await raceWithCancel(
     session,
     startGen,
-    withHeldFrames(tabId, null, snapshot, allowed.axTree),
+    readAllDrawn(tab, null, read),
     "Snapshot cancelled.",
   );
+  const { rawSnapshot, info, frameTree, snapshot, dropped, axTree, omitted } =
+    got;
+  const { shown, pageChange, elements } = got.vpAndChanges;
+  rememberSize(tab, startEpoch, elements);
   const records = recordsOf(snapshot, axTree, shown, maxNodes);
   let { truncated } = records;
   if (records.extracted === null) {
@@ -11013,6 +11604,8 @@ async function resolveActionPoint(turn, backendNodeId, opts = {}) {
 // busy with other work at 1000 ms, a click that scrolled there answered before the page's own scroll
 // handlers had run, and the page read next was one frame old.
 const SCROLL_FRAME_CAP_MS = 3000;
+// How long a part of the page that Chrome puts off drawing may take to be there once it is scrolled to.
+const DRAWN_WAIT_MS = 2000;
 // How long after the scroll whoever looks at the page next still waits for that frame. The page is
 // asked for it once, and an action that answers without it leaves it to them (tab.frameOwed).
 const SCROLL_FRAME_OWED_MS = 10000;
@@ -11146,6 +11739,7 @@ async function whollyInView(turn, backendNodeId, existingObjectId = null) {
       objectId,
       framed: value.framed === true,
       gone: value.gone === true,
+      later: value.later === true,
       box,
     };
   }
@@ -11216,19 +11810,34 @@ async function resolveActionTarget(
   let view = check.view;
   if (!check.inView) {
     view = null;
-    assertTurn(turn);
-    await sendInput(turn, "DOM.scrollIntoViewIfNeeded", {
-      backendNodeId,
-    }).catch(() => {});
-    await settleScroll(
-      tabId,
-      typeof opts.flushFrameMs === "number"
-        ? opts.flushFrameMs
-        : SCROLL_FRAME_CAP_MS,
-    );
-    if (check.framed) {
-      // The frame it is in may have been scrolled as well, and says so nowhere but in the frame.
-      await settleScroll(tabId, 0, { objectId: check.objectId });
+    const scroll = async () => {
+      assertTurn(turn);
+      await sendInput(turn, "DOM.scrollIntoViewIfNeeded", {
+        backendNodeId,
+      }).catch(() => {});
+      await settleScroll(
+        tabId,
+        typeof opts.flushFrameMs === "number"
+          ? opts.flushFrameMs
+          : SCROLL_FRAME_CAP_MS,
+      );
+      if (check.framed) {
+        // The frame it is in may have been scrolled as well, and says so nowhere but in the frame.
+        await settleScroll(tabId, 0, { objectId: check.objectId });
+      }
+    };
+    await scroll();
+    if (check.later) {
+      // Until it is drawn, whatever is there takes the pointer. Drawn, it can have moved: what it is in
+      // has the size it was only guessed to have.
+      await sendCdp(tabId, "Runtime.callFunctionOn", {
+        objectId: check.objectId,
+        functionDeclaration: untilDrawnFn.toString(),
+        arguments: [{ value: DRAWN_WAIT_MS }],
+        awaitPromise: true,
+        returnByValue: true,
+      }).catch(() => {});
+      await scroll();
     }
   }
   // Overlap DOM.getBoxModel with viewportState whenever whollyInView did not already return view.
