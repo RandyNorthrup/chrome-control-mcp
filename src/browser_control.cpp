@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <iterator>
+#include <numeric>
 #include <thread>
 #include <utility>
 
@@ -875,7 +876,7 @@ ToolResult BrowserControl::dispatch(const QString &name,
     }
   }
   ToolResult result = exchange(target, outgoing);
-  result.note = note;
+  result.note = std::move(note);
   if (name == QLatin1String("browser_record_start") && !result.is_error &&
       target != 0) {
     recording_connection_ = target;
@@ -1154,10 +1155,11 @@ ToolResult BrowserControl::deliverUpload(quint64 id, const QString &name,
     return done.has_value() ? *std::move(done)
                             : uploadInPieces(id, name, arguments, plan);
   }
-  qint64 bytes = 0;
-  for (const browser::UploadSource &file : plan.files) {
-    bytes += file.size;
-  }
+  const qint64 bytes =
+      std::accumulate(plan.files.cbegin(), plan.files.cend(), qint64{0},
+                      [](qint64 sum, const browser::UploadSource &file) {
+                        return sum + file.size;
+                      });
   const bool slow = bytes >= kSlowUploadBytes;
   ToolResult sent = uploadInPieces(id, name, arguments, plan);
   // The connection can have gone meanwhile, and with it what is known of it.
