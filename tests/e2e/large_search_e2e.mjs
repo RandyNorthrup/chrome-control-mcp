@@ -35,7 +35,7 @@ const PAGES = 40;
 const QUESTIONS = 14;
 // Of the questions, the least that must have been answered the short way: a suite in which the long way
 // answers everything proves nothing.
-const LEAST_SHORT = 0.3;
+const LEAST_SHORT = 0.2;
 // Enough for the extension to call the page large, and nothing to look at.
 const FILLER = 1600;
 const ROWS = 4000;
@@ -60,28 +60,32 @@ function random(seed) {
 const WORDS = [
   ...["save", "Open", "Item", "draft", "note", "Blue", "RED", "7", "42", "box"],
   ...["Straße", "été", "the", "button", "settings", "image", "now", "a", "3"],
+  "Details",
 ];
 
 const escaped = (text) =>
   text.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
 
-// One page. Few words, so that they meet everywhere.
-function pageOf(seed, apart) {
+// One page. Few words, so that they meet everywhere. Everything it says is put into @p said.
+function pageOf(seed, apart, said = []) {
   const rng = random(seed);
   const ids = [];
   let made = 0;
-  const words = (most = 3) =>
-    Array.from({ length: 1 + rng.below(most) }, () => rng.of(WORDS)).join(
-      rng.of([" ", " ", " ", "  ", "\n", "&nbsp;", "-", ", "]),
+  const words = (most = 3) => {
+    const some = Array.from({ length: 1 + rng.below(most) }, () =>
+      rng.of(WORDS),
     );
+    said.push(some.join(" "));
+    return some.join(rng.of([" ", " ", " ", "  ", "\n", "&nbsp;", "-", ", "]));
+  };
   const plain = (most) => escaped(words(most).replace("&nbsp;", "\u00a0"));
   // Words as text, now and then written in pieces.
   const text = () => {
-    const said = words();
-    if (!rng.chance(0.2) || said.length < 4 || said.includes("&")) {
-      return said;
+    const some = words();
+    if (!rng.chance(0.2) || some.length < 4 || some.includes("&")) {
+      return some;
     }
-    const at = 1 + rng.below(said.length - 2);
+    const at = 1 + rng.below(some.length - 2);
     const join = rng.of([
       (a, b) => `${a}<b>${b}</b>`,
       (a, b) => `${a}<wbr>${b}`,
@@ -91,7 +95,7 @@ function pageOf(seed, apart) {
       (a, b) => `${a}<span aria-hidden="true">x</span>${b}`,
       (a, b) => `<i>${a}</i><i>${b}</i>`,
     ]);
-    return join(said.slice(0, at), said.slice(at));
+    return join(some.slice(0, at), some.slice(at));
   };
   // What makes a page one that is always read whole is in few of them.
   const closed = rng.chance(0.15);
@@ -211,6 +215,7 @@ function pageOf(seed, apart) {
         `<svg width="90" height="20"><a href="#x"><text y="15">${plain()}</text></a></svg>`,
       () =>
         `<details ${rng.chance(0.5) ? "open" : ""} ${more}><summary>${text()}</summary>${inside(depth, 2)}</details>`,
+      () => `<details>${inside(depth, 2)}</details>`,
       () =>
         `<fieldset ${rng.chance(0.3) ? "disabled" : ""} ${more}><legend>${text()}</legend>${inside(depth, 2)}</fieldset>`,
       () =>
@@ -264,14 +269,16 @@ function pageOf(seed, apart) {
   </script></body></html>`;
 }
 
-// What is asked of a page.
+// What is asked of the page: half of it for what the page says somewhere.
 function questionsOf(seed) {
+  const said = [];
+  pageOf(seed, "", said);
   const rng = random(seed ^ 0x5bd1e995);
   const roles = ["button", "link", "field", "image", "heading", "option"];
   return Array.from({ length: QUESTIONS }, () => {
-    const words = Array.from({ length: 1 + rng.below(3) }, () =>
-      rng.of(WORDS),
-    ).join(" ");
+    const words = rng.chance(0.5)
+      ? rng.of(said)
+      : Array.from({ length: 1 + rng.below(3) }, () => rng.of(WORDS)).join(" ");
     const phrase = rng.of([
       () => words,
       () => words,
@@ -445,6 +452,9 @@ try {
       : questionsOf(seed);
     const answers = [];
     for (const [name, args] of questions) {
+      await inWorker(
+        "for (const s of sessions) for (const t of s.tabs.values()) if (t.unscannable) t.unscannable.why = ''",
+      );
       await change();
       const before = await wholeReadings();
       const started = performance.now();

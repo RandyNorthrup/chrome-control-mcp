@@ -186,6 +186,7 @@ import {
   visibleRect,
   withFrameTrees,
   withoutDeniedDocuments,
+  withoutFolds,
 } from "./lib/snapshot_tree.js";
 import {
   makeRoute,
@@ -9242,6 +9243,17 @@ async function withHeldFrames(tabId, sessionId, snapshot, axTree) {
 // geometry read rather than costing a call of their own.
 const SNAPSHOT_PARAMS = { computedStyles: SNAPSHOT_STYLES };
 
+async function captureLayout(tabId, sessionId = undefined) {
+  return withoutFolds(
+    await sendCdp(
+      tabId,
+      "DOMSnapshot.captureSnapshot",
+      SNAPSHOT_PARAMS,
+      sessionId,
+    ),
+  );
+}
+
 // The records one captured document yields: its accessibility nodes joined to their geometry,
 // then the media, hidden file inputs and frames the accessibility tree says nothing of. @p shown
 // is that document's viewport (see viewportState), or null when it was not read. `extracted` is
@@ -9389,7 +9401,7 @@ async function captureOopif(session, tab, frameTarget, maxNodes, policy) {
   const startFrameEpoch = child.domEpoch;
   const read = async () => {
     const [rawSnapshot, rawAxTree, shown, frameTree] = await Promise.all([
-      sendCdp(tabId, "DOMSnapshot.captureSnapshot", SNAPSHOT_PARAMS, sessionId),
+      captureLayout(tabId, sessionId),
       sendCdp(tabId, "Accessibility.getFullAXTree", {}, sessionId),
       viewportState(tabId, sessionId),
       sendCdp(tabId, "Page.getFrameTree", {}, sessionId).catch(() => null),
@@ -9485,12 +9497,7 @@ async function isHiddenFrame(tab, child) {
       return raceDeadline(
         Promise.all([
           sendCdp(tab.id, "DOM.getFrameOwner", { frameId }, sessionId),
-          sendCdp(
-            tab.id,
-            "DOMSnapshot.captureSnapshot",
-            SNAPSHOT_PARAMS,
-            sessionId,
-          ),
+          captureLayout(tab.id, sessionId),
         ]).then(
           ([{ backendNodeId }, snapshot]) =>
             !holderHasRoom(snapshot, backendNodeId) ||
@@ -9814,7 +9821,7 @@ async function captureSameProcessFrameSnapshot(
   const startFrameEpoch = child ? child.domEpoch : null;
   const read = async () => {
     const [rawSnapshot, rawAxTree, info, hidden] = await Promise.all([
-      sendCdp(tabId, "DOMSnapshot.captureSnapshot", SNAPSHOT_PARAMS, sessionId),
+      captureLayout(tabId, sessionId),
       sendCdp(tabId, "Accessibility.getFullAXTree", { frameId }, sessionId),
       tabInfo(tabId),
       child ? isHiddenFrame(tab, child) : false,
@@ -10170,13 +10177,19 @@ async function gatherNamed(tab, contextId, phrases, first, rect) {
     }
     throw new ReadWhole("a control too deep");
   };
-  // The number or bullet of a list item is the one part Chrome draws that has a place on the page.
+  // Two of the parts Chrome draws have a place on the page: the number or bullet of a list item, and
+  // the picture a style sheet puts before or after an element.
   const learnMarkers = async () => {
     const boxes = new Map();
     const { x, y } = rect;
+    const drawn = (node) =>
+      axValue(node.role) === "ListMarker" ||
+      (axValue(node.role) === "image" &&
+        node.backendDOMNodeId !== undefined &&
+        !facts.ids.includes(node.backendDOMNodeId));
     await Promise.all(
       [...nodes.values()]
-        .filter((node) => axValue(node.role) === "ListMarker")
+        .filter(drawn)
         .map(async ({ backendDOMNodeId: backendNodeId }) => {
           const { model } = await sendCdp(tabId, "DOM.getBoxModel", {
             backendNodeId,
@@ -10254,23 +10267,15 @@ async function captureByWords(session, tab, args, phrases) {
       ? session.commandGeneration
       : null;
   let uncovered = [];
-  const look = async () => {
-    const frameId = await outermostFrame(tab, "");
-    const contextId = await frameWorld(tab, { frameId, sessionId: "" });
-    const [scanned, counted, { shown }, info, frameTree] = await Promise.all([
+  const look = async (frameId, contextId) => {
+    const [first, counted, { shown }, info, frameTree] = await Promise.all([
       scanNames(tab, contextId, phrases),
       countElements(tabId, "<"),
       viewportAndChangesState(tabId),
       tabInfo(tabId),
       sendCdp(tabId, "Page.getFrameTree", {}),
     ]);
-    rememberSize(tab, startEpoch, scanned.elements);
-    let first = scanned;
-    if (first.why === NAME_SCAN_LIMITS.later) {
-      uncovered = [frameId];
-      await uncover(tab, "", uncovered, true);
-      first = await scanNames(tab, contextId, phrases);
-    }
+    rememberSize(tab, startEpoch, first.elements);
     if (!first.found) {
       throw new ReadWhole(first.why || "small");
     }
@@ -10291,12 +10296,26 @@ async function captureByWords(session, tab, args, phrases) {
       frameTree,
     });
   };
+  const lookAll = async () => {
+    const frameId = await outermostFrame(tab, "");
+    const contextId = await frameWorld(tab, { frameId, sessionId: "" });
+    try {
+      return await look(frameId, contextId);
+    } catch (error) {
+      if (String(error && error.message) !== NAME_SCAN_LIMITS.later) {
+        throw error;
+      }
+    }
+    uncovered = [frameId];
+    await uncover(tab, "", uncovered, true);
+    return await look(frameId, contextId);
+  };
   let reply;
   try {
     reply = await raceWithCancel(
       session,
       startGen,
-      look(),
+      lookAll(),
       "Snapshot cancelled.",
     );
   } catch (error) {
@@ -10492,7 +10511,7 @@ async function captureSnapshot(session, tabId, args) {
   const read = async () => {
     const [rawSnapshot, rawAxTree, vpAndChanges, info, frameTree] =
       await Promise.all([
-        sendCdp(tabId, "DOMSnapshot.captureSnapshot", SNAPSHOT_PARAMS),
+        captureLayout(tabId),
         sendCdp(tabId, "Accessibility.getFullAXTree", {}),
         viewportAndChangesState(tabId),
         tabInfo(tabId),

@@ -137,6 +137,78 @@ function hasRoom(box) {
   );
 }
 
+// The nodes of @p doc that are in a closed <details> or in what content-visibility hides.
+function foldedNodes(doc, strings) {
+  const { nodeName = [], attributes = [], parentIndex = [] } = doc.nodes || {};
+  const { nodeIndex = [], styles = [] } = doc.layout || {};
+  const details = strings.indexOf("DETAILS");
+  const summary = strings.indexOf("SUMMARY");
+  const open = strings.indexOf("open");
+  const hidden = strings.indexOf("hidden");
+  const closed = new Set();
+  const opened = (list = []) =>
+    list.some((name, i) => i % 2 === 0 && name === open);
+  nodeName.forEach((name, node) => {
+    if (details >= 0 && name === details && !opened(attributes[node])) {
+      closed.add(node);
+    }
+  });
+  const empty = new Set(
+    nodeIndex.filter(
+      (_node, i) =>
+        hidden >= 0 && styles[i] && styles[i][STYLE_DRAWN] === hidden,
+    ),
+  );
+  const folded = new Set();
+  if (closed.size === 0 && empty.size === 0) {
+    return folded;
+  }
+  // A parent comes before what it holds.
+  parentIndex.forEach((parent, node) => {
+    if (folded.has(parent) || empty.has(parent)) {
+      folded.add(node);
+    } else if (closed.has(parent)) {
+      if (nodeName[node] === summary) {
+        closed.delete(parent);
+        closed.add(-1 - parent);
+      } else {
+        folded.add(node);
+      }
+    } else if (closed.has(-1 - parent)) {
+      folded.add(node); // after the one summary that is shown
+    }
+  });
+  return folded;
+}
+
+// @p snapshot without a place for what is folded away. Chrome gives it none either, until something
+// on the page measures it: from then on it is told as though it were on show.
+export function withoutFolds(snapshot) {
+  const { documents, strings } = snapshot || {};
+  if (!Array.isArray(documents) || !Array.isArray(strings)) {
+    return snapshot;
+  }
+  return {
+    ...snapshot,
+    documents: documents.map((doc) => {
+      const folded = doc && doc.layout ? foldedNodes(doc, strings) : new Set();
+      if (folded.size === 0) {
+        return doc;
+      }
+      const { nodeIndex = [], bounds = [], styles = [] } = doc.layout;
+      const kept = (_entry, i) => !folded.has(nodeIndex[i]);
+      return {
+        ...doc,
+        layout: {
+          nodeIndex: nodeIndex.filter(kept),
+          bounds: bounds.filter(kept),
+          styles: styles.filter(kept),
+        },
+      };
+    }),
+  };
+}
+
 // The frames of @p snapshot whose documents have parts that Chrome puts off drawing until they are
 // scrolled near. Whether it does so now is for the page to say: a part that is put off can have boxes
 // in a capture all the same.

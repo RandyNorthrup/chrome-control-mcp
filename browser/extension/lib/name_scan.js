@@ -442,6 +442,9 @@ export function nameScanFn(phrases, limits, within) {
         ((type === "submit" || type === "reset") && !element.value)
       );
     }
+    if (tag === "details") {
+      return ![...element.children].some((e) => e.localName === "summary");
+    }
     return (
       tag === "video" ||
       tag === "audio" ||
@@ -465,11 +468,6 @@ export function nameScanFn(phrases, limits, within) {
     meter: (element, at) => hear(element.value, at),
     video: (element) => element.controls && giveUp("a player"),
     audio: (element) => element.controls && giveUp("a player"),
-    details: (element) => {
-      if (![...element.children].some((e) => e.localName === "summary")) {
-        giveUp("a fold without a name");
-      }
-    },
     object: () => giveUp("a plug-in"),
     embed: () => giveUp("a plug-in"),
     fencedframe: () => giveUp("a fenced frame"),
@@ -482,17 +480,15 @@ export function nameScanFn(phrases, limits, within) {
       highestStart = Math.max(highestStart, element.value);
     },
   };
-  const useElement = (element, at) => {
+  // The part of the page a <use> draws, or null when it is in another file.
+  const drawnBy = (element) => {
     const href =
       element.getAttribute("href") || element.getAttribute("xlink:href") || "";
     if (href.startsWith("#")) {
-      references.push([
-        at,
-        [element.getRootNode().getElementById(href.slice(1))],
-      ]);
-    } else if (href) {
-      spriteElsewhere = true;
+      return element.getRootNode().getElementById(href.slice(1));
     }
+    spriteElsewhere ||= href !== "";
+    return null;
   };
   // The elements an attribute names, however it was set.
   const named = (element, attribute, property) => {
@@ -578,7 +574,7 @@ export function nameScanFn(phrases, limits, within) {
         tell(at);
       }
     } else if (space === SVG && tag === "use") {
-      useElement(node, at);
+      references.push([at, [drawnBy(node)]]);
     }
     if (display.includes("list-item")) {
       const marker = style.listStyleType;
@@ -700,6 +696,16 @@ export function nameScanFn(phrases, limits, within) {
         taken[way] += text;
       }
     };
+    // What it takes in from elsewhere in the page, once.
+    const followed = new Set([start, null, undefined]);
+    const follow = (others, deep) => {
+      for (const other of others) {
+        if (!followed.has(other)) {
+          followed.add(other);
+          gather(other, deep, WAYS);
+        }
+      }
+    };
     const gatherAll = (list, deep, ways) => {
       for (const node of list) {
         if (node.nodeType === TEXT) {
@@ -717,9 +723,13 @@ export function nameScanFn(phrases, limits, within) {
           said.push(key(value));
           label = name === "aria-label" || name === "alt" ? value : label;
         } else if (name === "aria-labelledby" && deep) {
-          const others = named(element, name, "ariaLabelledByElements");
-          gatherAll(others.filter(Boolean), false, WAYS);
+          follow(named(element, name, "ariaLabelledByElements"), false);
+        } else if (name === "aria-owns") {
+          follow(named(element, name, "ariaOwnsElements"), deep);
         }
+      }
+      if (element.localName === "use") {
+        follow([drawnBy(element)], deep);
       }
       if (onlyChromeTells(element)) {
         tells.push(element);
