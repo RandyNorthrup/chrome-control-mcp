@@ -7,6 +7,10 @@ updates:
     cooldown:
       default-days: 7
     open-pull-requests-limit: 5
+    # One pull request for the routine updates; a major version still comes on its own.
+    groups:
+      npm-routine:
+        update-types: ["minor", "patch"]
     commit-message:
       prefix: "deps(npm)"
 
@@ -26,6 +30,9 @@ updates:
       # Stay on TypeScript 5.x until deliberately migrating to 7.x.
       - dependency-name: "typescript"
         update-types: ["version-update:semver-major"]
+    groups:
+      vscode-routine:
+        update-types: ["minor", "patch"]
     commit-message:
       prefix: "deps(vscode)"
 
@@ -36,5 +43,9 @@ updates:
     cooldown:
       default-days: 7
     open-pull-requests-limit: 5
+    # codeql-action's parts must move together, and came as three pull requests a week.
+    groups:
+      actions:
+        patterns: ["*"]
     commit-message:
       prefix: "deps(ci)"

@@ -211,7 +211,9 @@ jobs:
       # 3.x, and semgrep-core segfaults at start-up under Python 3.15.
       - uses: jurplel/install-qt-action@b344308e4483fc892e0d27b3cd1b173ebdd95f06 # v4.5.0
         with:
-          version: "6.10.0"
+          version: "6.12.1"
+          # Qt 6.12's Windows packages need this fix, which no release of the installer has yet.
+          aqtsource: git+https://github.com/miurahr/aqtinstall@8e4ea786f8a4f9dc578516738a137dec80a0362c
           arch: linux_gcc_64
           cache: true
           setup-python: false
@@ -259,7 +261,7 @@ jobs:
 
       - name: Upload Semgrep SARIF
         if: always() && hashFiles('semgrep.sarif') != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           sarif_file: semgrep.sarif
           category: semgrep
@@ -300,7 +302,9 @@ jobs:
 
       - uses: jurplel/install-qt-action@b344308e4483fc892e0d27b3cd1b173ebdd95f06 # v4.5.0
         with:
-          version: "6.10.0"
+          version: "6.12.1"
+          # Qt 6.12's Windows packages need this fix, which no release of the installer has yet.
+          aqtsource: git+https://github.com/miurahr/aqtinstall@8e4ea786f8a4f9dc578516738a137dec80a0362c
           arch: ${{ matrix.qt-arch }}
           cache: true
 
@@ -386,7 +390,9 @@ jobs:
 
       - uses: jurplel/install-qt-action@b344308e4483fc892e0d27b3cd1b173ebdd95f06 # v4.5.0
         with:
-          version: "6.10.0"
+          version: "6.12.1"
+          # Qt 6.12's Windows packages need this fix, which no release of the installer has yet.
+          aqtsource: git+https://github.com/miurahr/aqtinstall@8e4ea786f8a4f9dc578516738a137dec80a0362c
           arch: linux_gcc_64
           cache: true
 

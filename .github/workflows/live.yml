@@ -17,8 +17,8 @@ concurrency:
 
 env:
   # The browser the live suites measure against, pinned like every other tool in these workflows.
-  CHROME_VERSION: 153.0.8010.52
-  PUPPETEER_BROWSERS_VERSION: 3.3.1
+  CHROME_VERSION: 159.0.8154.112
+  PUPPETEER_BROWSERS_VERSION: 3.3.3
   RELEASE_182_SHA256: 85871eadc0a760b1c9002a290be563ba8dc4303d735f58140f48f0c3eff55aa9
 
 jobs:
@@ -75,7 +75,9 @@ jobs:
 
       - uses: jurplel/install-qt-action@b344308e4483fc892e0d27b3cd1b173ebdd95f06 # v4.5.0
         with:
-          version: "6.10.0"
+          version: "6.12.1"
+          # Qt 6.12's Windows packages need this fix, which no release of the installer has yet.
+          aqtsource: git+https://github.com/miurahr/aqtinstall@8e4ea786f8a4f9dc578516738a137dec80a0362c
           arch: ${{ matrix.qt-arch }}
           cache: true
 
@@ -217,6 +219,87 @@ jobs:
             --executable="$SERVER_EXECUTABLE" \
             "${chrome_args[@]}" tests/e2e/action_changes_e2e.mjs \
             | tee live-reports/action-changes-e2e.json
+
+      # What the agent is shown against what is there: cross-site iframes, a button far down a long
+      # page, words the user cannot see, an armed dialog, and pages the origin policy blocks.
+      - name: Page truth E2E
+        if: ${{ !cancelled() && steps.chrome.outcome == 'success' }}
+        shell: bash
+        env:
+          CHROME_PATH: ${{ steps.chrome.outputs.path }}
+          SERVER_EXECUTABLE: ${{ matrix.executable }}
+          CHROME_ARGS: ${{ matrix.chrome-args }}
+        run: |
+          read -r -a chrome_args <<< "$CHROME_ARGS"
+          node tests/e2e/isolated_run.mjs --chrome="$CHROME_PATH" \
+            --executable="$SERVER_EXECUTABLE" \
+            "${chrome_args[@]}" tests/e2e/page_truth_e2e.mjs \
+            | tee live-reports/page-truth-e2e.json
+
+      # Iframes that share the page's process, nested and scaled: read, clicked, typed in, scrolled
+      # and waited for. Each frame says what reached it. Then a history is gone through, with a page
+      # Chrome kept whole and one of its own.
+      - name: Same-site frames E2E
+        if: ${{ !cancelled() && steps.chrome.outcome == 'success' }}
+        shell: bash
+        env:
+          CHROME_PATH: ${{ steps.chrome.outputs.path }}
+          SERVER_EXECUTABLE: ${{ matrix.executable }}
+          CHROME_ARGS: ${{ matrix.chrome-args }}
+        run: |
+          read -r -a chrome_args <<< "$CHROME_ARGS"
+          node tests/e2e/isolated_run.mjs --chrome="$CHROME_PATH" \
+            --executable="$SERVER_EXECUTABLE" \
+            "${chrome_args[@]}" tests/e2e/same_site_frames_e2e.mjs \
+            | tee live-reports/same-site-frames-e2e.json
+
+      # An element named in words instead of by ref, and several steps in one call; the page says
+      # what reached it.
+      - name: Targets and batch E2E
+        if: ${{ !cancelled() && steps.chrome.outcome == 'success' }}
+        shell: bash
+        env:
+          CHROME_PATH: ${{ steps.chrome.outputs.path }}
+          SERVER_EXECUTABLE: ${{ matrix.executable }}
+          CHROME_ARGS: ${{ matrix.chrome-args }}
+        run: |
+          read -r -a chrome_args <<< "$CHROME_ARGS"
+          node tests/e2e/isolated_run.mjs --chrome="$CHROME_PATH" \
+            --executable="$SERVER_EXECUTABLE" \
+            "${chrome_args[@]}" tests/e2e/targets_batch_e2e.mjs \
+            | tee live-reports/targets-batch-e2e.json
+
+      # Pages that never answer: a server that takes a connection and says nothing, a script that
+      # never ends. The command that met one says so in time, and every other tab goes on.
+      - name: Silent page E2E
+        if: ${{ !cancelled() && steps.chrome.outcome == 'success' }}
+        shell: bash
+        env:
+          CHROME_PATH: ${{ steps.chrome.outputs.path }}
+          SERVER_EXECUTABLE: ${{ matrix.executable }}
+          CHROME_ARGS: ${{ matrix.chrome-args }}
+        run: |
+          read -r -a chrome_args <<< "$CHROME_ARGS"
+          node tests/e2e/isolated_run.mjs --chrome="$CHROME_PATH" \
+            --executable="$SERVER_EXECUTABLE" \
+            "${chrome_args[@]}" tests/e2e/silent_page_e2e.mjs \
+            | tee live-reports/silent-page-e2e.json
+
+      # Requests blocked or answered in the server's place, judged by what reached the server, and
+      # a page's change reported line by line.
+      - name: Request rules and changes E2E
+        if: ${{ !cancelled() && steps.chrome.outcome == 'success' }}
+        shell: bash
+        env:
+          CHROME_PATH: ${{ steps.chrome.outputs.path }}
+          SERVER_EXECUTABLE: ${{ matrix.executable }}
+          CHROME_ARGS: ${{ matrix.chrome-args }}
+        run: |
+          read -r -a chrome_args <<< "$CHROME_ARGS"
+          node tests/e2e/isolated_run.mjs --chrome="$CHROME_PATH" \
+            --executable="$SERVER_EXECUTABLE" \
+            "${chrome_args[@]}" tests/e2e/routes_e2e.mjs \
+            | tee live-reports/routes-e2e.json
 
       # Two servers and two agents in one browser: separate tabs, refs and groups, no reaching
       # into another's tab, file pickers answered without a dialog, and cleanup on release and exit.

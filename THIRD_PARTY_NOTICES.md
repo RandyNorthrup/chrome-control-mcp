@@ -1,7 +1,7 @@
 # Third-party notices
 
 Chrome Control MCP source code is licensed under the MIT License. Official binary release archives
-also contain an unmodified, dynamically linked Qt Core and Qt Network 6.10.0 runtime from the Qt
+also contain an unmodified, dynamically linked Qt Core and Qt Network 6.12.1 runtime from the Qt
 Project, together with the platform's Qt TLS backend plugin under `tls/`. Qt Network and its TLS
 backend are what the in-place updater uses to reach the release host over HTTPS.
 
@@ -17,7 +17,7 @@ and others and is distributed under the Unicode License; its text is included as
 `LICENSES/icu4c-LICENSE.txt`.
 
 The exact QtBase source corresponding to the packaged runtime is available from the
-[QtBase 6.10.0 source tree](https://github.com/qt/qtbase/tree/5a8637e4516bc48a0b3f4b5ec3b18618b92e7222).
+[QtBase 6.12.1 source tree](https://github.com/qt/qtbase/tree/5af1a37e31a869cd6eb8a73d82e2c71a450e6634).
 The runtime remains a separate shared library or framework and may be replaced with a compatible
 build.
 

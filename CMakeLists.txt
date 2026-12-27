@@ -349,7 +349,11 @@ if(BUILD_TESTING)
     target_link_libraries(test_browser_bridge_pipe PRIVATE chrome_control_mcp_core Qt6::Core Qt6::Test Threads::Threads)
     configure_qt_test(test_browser_bridge_pipe)
 
-    add_executable(test_browser_bridge_relay tests/test_browser_bridge_relay.cpp)
+    add_executable(test_browser_bridge_relay
+        tests/test_browser_bridge_relay.cpp
+        src/browser_mcp_tools.cpp
+        src/mcp_dispatch.cpp
+    )
     target_link_libraries(test_browser_bridge_relay PRIVATE chrome_control_mcp_core Qt6::Core Qt6::Test Threads::Threads)
     configure_qt_test(test_browser_bridge_relay)
 
@@ -434,6 +438,58 @@ if(BUILD_TESTING)
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_browser_extension_versions.mjs"
     )
     set_tests_properties(test_browser_extension_versions PROPERTIES TIMEOUT 120)
+
+    # What of a page reaches the agent: nothing of one the origin policy blocks, however the tab
+    # came to be on it; unseen words marked; sign-in secrets only when asked for.
+    add_test(NAME test_browser_extension_exposure
+        COMMAND "${NODE_EXECUTABLE}" --test
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_browser_extension_exposure.mjs"
+    )
+    set_tests_properties(test_browser_extension_exposure PROPERTIES TIMEOUT 120)
+
+    # The content of frames that share the page's process: shown, acted on and waited for.
+    add_test(NAME test_browser_extension_frames
+        COMMAND "${NODE_EXECUTABLE}" --test --test-force-exit
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_browser_extension_frames.mjs"
+    )
+    set_tests_properties(test_browser_extension_frames PROPERTIES TIMEOUT 120)
+
+    # Waits that look in frames, and commands that are given up on before they are done.
+    add_test(NAME test_browser_extension_waits
+        COMMAND "${NODE_EXECUTABLE}" --test --test-force-exit
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_browser_extension_waits.mjs"
+    )
+    set_tests_properties(test_browser_extension_waits PROPERTIES TIMEOUT 120)
+
+    # What a navigation is reported as when it does not simply open its page.
+    add_test(NAME test_browser_extension_navigation
+        COMMAND "${NODE_EXECUTABLE}" --test
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_browser_extension_navigation.mjs"
+    )
+    set_tests_properties(test_browser_extension_navigation PROPERTIES TIMEOUT 120)
+
+    # A page that never answers fails the command that asked, and holds up nothing else.
+    add_test(NAME test_browser_extension_silence
+        COMMAND "${NODE_EXECUTABLE}" --test
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_browser_extension_silence.mjs"
+    )
+    set_tests_properties(test_browser_extension_silence PROPERTIES TIMEOUT 120)
+
+    # Requests blocked or answered in the server's place: which rule decides, what a rule may never
+    # say, and that every request Chrome holds is let go in the session that holds it.
+    add_test(NAME test_browser_extension_routes
+        COMMAND "${NODE_EXECUTABLE}" --test
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_browser_extension_routes.mjs"
+    )
+    set_tests_properties(test_browser_extension_routes PROPERTIES TIMEOUT 120)
+
+    # The benchmark's statistics: an interval is as wide as it says, and two samples of one thing are
+    # not called different.
+    add_test(NAME test_bench_stats
+        COMMAND "${NODE_EXECUTABLE}" --test
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_bench_stats.mjs"
+    )
+    set_tests_properties(test_bench_stats PROPERTIES TIMEOUT 120)
 
     # Each Chrome profile's instance says which profile it is -- its name, else its account email,
     # else a stable generated name -- and answers the server's profileState and findTab.
