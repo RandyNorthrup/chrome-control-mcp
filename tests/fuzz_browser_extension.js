@@ -6,7 +6,7 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import fc from "fast-check";
+import * as fc from "fast-check";
 
 import { loadWorker } from "./extension_harness.mjs";
 
@@ -26,8 +26,8 @@ const EXPORTED = [
 
 const worker = loadWorker(EXPORTED);
 
-test("fuzz: normalizeUrl only ever admits clean http(s) URLs with a host", () => {
-  fc.assert(
+test("fuzz: normalizeUrl only ever admits clean http(s) URLs with a host", async () => {
+  await fc.assert(
     fc.property(fc.string({ maxLength: 256 }), (raw) => {
       const normalized = worker.normalizeUrl(raw);
       if (normalized === null) {
@@ -44,7 +44,7 @@ test("fuzz: normalizeUrl only ever admits clean http(s) URLs with a host", () =>
   );
 });
 
-test("fuzz: originsMatch is symmetric and never matches opaque origins", () => {
+test("fuzz: originsMatch is symmetric and never matches opaque origins", async () => {
   const opaqueArb = fc.constantFrom(
     "about:blank",
     "data:text/html,hi",
@@ -53,7 +53,7 @@ test("fuzz: originsMatch is symmetric and never matches opaque origins", () => {
     "null",
     "",
   );
-  fc.assert(
+  await fc.assert(
     fc.property(opaqueArb, fc.string({ maxLength: 128 }), (opaque, other) => {
       assert.equal(worker.originsMatch(opaque, opaque), false);
       assert.equal(worker.originsMatch(opaque, other), false);
@@ -62,7 +62,7 @@ test("fuzz: originsMatch is symmetric and never matches opaque origins", () => {
     { numRuns: 200 },
   );
 
-  fc.assert(
+  await fc.assert(
     fc.property(
       fc.string({ maxLength: 128 }),
       fc.string({ maxLength: 128 }),
@@ -74,9 +74,9 @@ test("fuzz: originsMatch is symmetric and never matches opaque origins", () => {
   );
 });
 
-test("fuzz: validateRelativeDownloadFilename rejects unsafe paths and control chars", () => {
+test("fuzz: validateRelativeDownloadFilename rejects unsafe paths and control chars", async () => {
   const windowsReserved = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i;
-  fc.assert(
+  await fc.assert(
     fc.property(fc.string({ maxLength: 160 }), (candidate) => {
       let accepted;
       try {
@@ -105,8 +105,8 @@ test("fuzz: validateRelativeDownloadFilename rejects unsafe paths and control ch
   );
 });
 
-test("fuzz: groupUpdateFrom sanitizes titles and enforces color allowlist", () => {
-  fc.assert(
+test("fuzz: groupUpdateFrom sanitizes titles and enforces color allowlist", async () => {
+  await fc.assert(
     fc.property(
       fc.record({
         title: fc.option(fc.string({ maxLength: 128 }), { nil: undefined }),
@@ -133,8 +133,8 @@ test("fuzz: groupUpdateFrom sanitizes titles and enforces color allowlist", () =
   );
 });
 
-test("fuzz: base64ToBytes and bytesToBase64 round-trip arbitrary payloads", () => {
-  fc.assert(
+test("fuzz: base64ToBytes and bytesToBase64 round-trip arbitrary payloads", async () => {
+  await fc.assert(
     fc.property(fc.uint8Array({ maxLength: 512 }), (bytes) => {
       const encoded = worker.bytesToBase64(bytes);
       const decoded = worker.base64ToBytes(encoded);
@@ -144,8 +144,8 @@ test("fuzz: base64ToBytes and bytesToBase64 round-trip arbitrary payloads", () =
   );
 });
 
-test("fuzz: pngSize handles arbitrary byte buffers safely", () => {
-  fc.assert(
+test("fuzz: pngSize handles arbitrary byte buffers safely", async () => {
+  await fc.assert(
     fc.property(fc.uint8Array({ maxLength: 128 }), (bytes) => {
       const size = worker.pngSize(bytes);
       if (size !== null) {

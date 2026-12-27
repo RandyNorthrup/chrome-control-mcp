@@ -8,6 +8,7 @@
 #include "chrome_control_mcp/browser_uploads.h"
 
 #include <QCoreApplication>
+#include <QDir>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonValue>
@@ -17,6 +18,7 @@
 
 #include <algorithm>
 #include <iterator>
+#include <numeric>
 #include <thread>
 #include <utility>
 
@@ -43,6 +45,17 @@ QString protocolMismatchGuidance() {
 // What an extension answers a command its own table does not have -- a command
 // newer than it is, from a newer server.
 constexpr QLatin1StringView kUnknownCommandMarker{"Unknown command: "};
+
+// How long a target the page does not show is waited for, and how often the
+// page is looked at again meanwhile. An agent names a target from what it
+// expects the last action to bring up, which can take a moment to be drawn.
+constexpr std::chrono::milliseconds kTargetWait{3000};
+constexpr std::chrono::milliseconds kTargetPoll{150};
+
+ToolResult errorResult(const QString &message) {
+  return {
+      .text = message, .is_error = true, .image_base64 = {}, .image_mime = {}};
+}
 
 QString serverVersionText() {
   return QString::fromLatin1(kBrowserExtensionVersion);
@@ -492,35 +505,7 @@ quint64 BrowserControl::routeOne(const QString &name,
   qint64 tab_id = 0;
   if (!browser::tabIdFromJson(arguments.value(QStringLiteral("tab_id")),
                               &tab_id)) {
-    const auto tabForRef = [this](const QString &ref, qint64 *out) {
-      if (ref.isEmpty()) {
-        return false;
-      }
-      const qint64 tab = session_.tabForRef(ref);
-      if (tab <= 0) {
-        return false;
-      }
-      if (out != nullptr) {
-        *out = tab;
-      }
-      return true;
-    };
-    for (const QString &key :
-         {QStringLiteral("ref"), QStringLiteral("to_ref")}) {
-      if (tabForRef(arguments.value(key).toString(), &tab_id)) {
-        break;
-      }
-    }
-    if (tab_id == 0 && name == QLatin1String("browser_fill_form")) {
-      const QJsonArray fields =
-          arguments.value(QStringLiteral("fields")).toArray();
-      (void)std::any_of(
-          fields.cbegin(), fields.cend(), [&](const QJsonValue &entry) {
-            return tabForRef(
-                entry.toObject().value(QStringLiteral("ref")).toString(),
-                &tab_id);
-          });
-    }
+    tab_id = session_.tabOfRefs(arguments);
   }
   if (tab_id > 0) {
     const quint64 owner = ownerOfTab(tab_id);
@@ -546,6 +531,14 @@ quint64 BrowserControl::routeOne(const QString &name,
 }
 
 void BrowserControl::learnFromReply(quint64 id, const QJsonObject &reply) {
+  // Taken back by nothing but another connection: the user's setting for it
+  // starts the extension anew.
+  const QJsonValue opens_files =
+      reply.value(QStringLiteral("opensFilesByPath"));
+  if (const auto known = known_.find(id);
+      known != known_.end() && opens_files.isBool()) {
+    known->second.opens_files = opens_files.toBool();
+  }
   qint64 parsed = 0;
   if (browser::tabIdFromJson(reply.value(QStringLiteral("tabId")), &parsed)) {
     tab_owner_.insert(parsed, id);
@@ -745,8 +738,45 @@ ToolResult BrowserControl::fanOut(const QString &name,
           .image_mime = {}};
 }
 
+ToolResult BrowserControl::resolveTargets(quint64 id, const QString &name,
+                                          QJsonObject &arguments,
+                                          QString &note) {
+  const browser::TargetPhrases targets =
+      browser::targetPhrases(name, arguments);
+  if (!targets.error.isEmpty()) {
+    return errorResult(targets.error);
+  }
+  if (targets.phrases.isEmpty()) {
+    return {};
+  }
+  const auto deadline = Clock::now() + kTargetWait;
+  ToolResult located;
+  for (;;) {
+    located = exchange(id, session_.beginLocate(targets.phrases, arguments));
+    if (!located.is_error ||
+        !located.text.startsWith(browser::kNoTargetMatch) || isCancelled() ||
+        Clock::now() >= deadline) {
+      break;
+    }
+    std::this_thread::sleep_for(kTargetPoll);
+  }
+  if (located.is_error) {
+    return located;
+  }
+  const QStringList refs = located.text.split(QLatin1Char('\n'));
+  arguments = browser::withTargetRefs(arguments, refs);
+  QStringList found;
+  for (qsizetype i = 0; i < refs.size(); ++i) {
+    found.append(QStringLiteral("target \"%1\" is %2 [ref=%3]")
+                     .arg(targets.phrases.at(i),
+                          session_.describeRef(refs.at(i)), refs.at(i)));
+  }
+  note = found.join(QLatin1Char('\n'));
+  return {};
+}
+
 ToolResult BrowserControl::dispatch(const QString &name,
-                                    const QJsonObject &arguments) {
+                                    const QJsonObject &given) {
   // A server that stood down at launch (another instance owned the bridge at
   // that instant) tries again on demand: the owner may have been a short-lived
   // tool listing that has long since exited, and a browser tool call is the
@@ -793,9 +823,10 @@ ToolResult BrowserControl::dispatch(const QString &name,
             .image_mime = {}};
   }
   syncConnections();
-  if (fansOut(name, arguments)) {
-    return fanOut(name, arguments);
+  if (fansOut(name, given)) {
+    return fanOut(name, given);
   }
+  QJsonObject arguments = given;
   QString route_error;
   const quint64 target = routeOne(name, arguments, &route_error);
   if (!route_error.isEmpty()) {
@@ -808,12 +839,22 @@ ToolResult BrowserControl::dispatch(const QString &name,
   if (target != 0) {
     current_connection_ = target;
   }
+  QString note;
+  ToolResult unresolved = resolveTargets(target, name, arguments, note);
+  if (unresolved.is_error) {
+    return unresolved;
+  }
   // The calls that are not one command: their files go first, in pieces the
   // bridge can carry, and the command that uses them follows.
   if (name == QLatin1String("browser_upload") ||
       (name == QLatin1String("browser_clipboard") &&
        arguments.contains(QStringLiteral("paths")))) {
-    return invokeWithFiles(target, name, arguments);
+    ToolResult sent = invokeWithFiles(target, name, arguments);
+    if (!note.isEmpty()) {
+      sent.note =
+          sent.note.isEmpty() ? note : note + QLatin1Char('\n') + sent.note;
+    }
+    return sent;
   }
   const browser::BrowserBridgeSession::Outgoing outgoing =
       session_.beginCommand(name, arguments);
@@ -824,17 +865,18 @@ ToolResult BrowserControl::dispatch(const QString &name,
   // one is serving.
   if (!outgoing.ok && !pipe_.clientConnected()) {
     const BrowserExtensionInstaller installer;
-    const QString note =
+    const QString registration =
         nativeHostRegistrationNote(installer.registeredHostExecutable(),
                                    QCoreApplication::applicationFilePath());
-    if (!note.isEmpty()) {
-      return {.text = outgoing.error + QStringLiteral(" ") + note,
+    if (!registration.isEmpty()) {
+      return {.text = outgoing.error + QStringLiteral(" ") + registration,
               .is_error = true,
               .image_base64 = {},
               .image_mime = {}};
     }
   }
-  const ToolResult result = exchange(target, outgoing);
+  ToolResult result = exchange(target, outgoing);
+  result.note = std::move(note);
   if (name == QLatin1String("browser_record_start") && !result.is_error &&
       target != 0) {
     recording_connection_ = target;
@@ -953,7 +995,7 @@ ToolResult BrowserControl::invokeWithFiles(quint64 id, const QString &name,
   const QString roots =
       QString::fromLocal8Bit(qgetenv("CHROME_CONTROL_MCP_UPLOAD_ROOTS"));
   if (name == QLatin1String("browser_upload") && extensionStagesUploads(id)) {
-    return uploadInPieces(id, name, arguments, paths, roots);
+    return deliverUpload(id, name, arguments, paths, roots);
   }
   // Held whole until assigned: a clipboard's files, which the worker keeps
   // until a paste, and every file for an extension older than 1.11.0, which
@@ -1059,10 +1101,30 @@ bool BrowserControl::extensionStagesUploads(quint64 id) const {
          kStagesUploads;
 }
 
-ToolResult BrowserControl::uploadInPieces(quint64 id, const QString &name,
-                                          const QJsonObject &arguments,
-                                          const QStringList &paths,
-                                          const QString &roots) {
+namespace {
+
+// What takes seconds to send in pieces.
+constexpr qint64 kSlowUploadBytes = 8LL * 1024 * 1024;
+
+// What an upload says of one file, @p source naming where its bytes are.
+QJsonObject manifestEntry(const browser::UploadSource &file, const QString &key,
+                          const QString &source) {
+  QJsonObject entry{{key, source},
+                    {QStringLiteral("name"), file.name},
+                    {QStringLiteral("mime"), file.mime},
+                    {QStringLiteral("size"), static_cast<double>(file.size)}};
+  if (!file.rel_path.isEmpty()) {
+    entry.insert(QStringLiteral("rel_path"), file.rel_path);
+  }
+  return entry;
+}
+
+} // namespace
+
+ToolResult BrowserControl::deliverUpload(quint64 id, const QString &name,
+                                         const QJsonObject &arguments,
+                                         const QStringList &paths,
+                                         const QString &roots) {
   const browser::UploadCap cap = browser::uploadCapFromValue(
       QString::fromLocal8Bit(qgetenv("CHROME_CONTROL_MCP_UPLOAD_MAX_MB")));
   const QString over_cap =
@@ -1079,17 +1141,81 @@ ToolResult BrowserControl::uploadInPieces(quint64 id, const QString &name,
             .image_base64 = {},
             .image_mime = {}};
   }
+  // Confined to folders, what is sent is what was checked: the bytes of the
+  // file opened then. A path is looked up again by Chrome, and could by then
+  // lead out of them.
+  const auto known = known_.find(id);
+  const std::optional<bool> opens_files =
+      known == known_.end() ? std::nullopt : known->second.opens_files;
+  if (!roots.isEmpty() || !opens_files.has_value()) {
+    return uploadInPieces(id, name, arguments, plan);
+  }
+  if (*opens_files) {
+    std::optional<ToolResult> done = uploadByPath(id, name, arguments, plan);
+    return done.has_value() ? *std::move(done)
+                            : uploadInPieces(id, name, arguments, plan);
+  }
+  const qint64 bytes =
+      std::accumulate(plan.files.cbegin(), plan.files.cend(), qint64{0},
+                      [](qint64 sum, const browser::UploadSource &file) {
+                        return sum + file.size;
+                      });
+  const bool slow = bytes >= kSlowUploadBytes;
+  ToolResult sent = uploadInPieces(id, name, arguments, plan);
+  // The connection can have gone meanwhile, and with it what is known of it.
+  if (const auto still = known_.find(id); slow && !sent.is_error &&
+                                          still != known_.end() &&
+                                          still->second.upload_tip_due) {
+    still->second.upload_tip_due = false;
+    sent.note = QStringLiteral(
+        "These files had to be copied into the page piece by piece. Tell the "
+        "user that uploads take no time once \"Allow access to file URLs\" is "
+        "on "
+        "for Chrome Control MCP, under Details in chrome://extensions.");
+  }
+  return sent;
+}
+
+std::optional<ToolResult>
+BrowserControl::uploadByPath(quint64 id, const QString &name,
+                             const QJsonObject &arguments,
+                             const browser::UploadPlan &plan) {
+  QJsonArray files;
+  for (const browser::UploadSource &file : plan.files) {
+    files.append(manifestEntry(file, QStringLiteral("path"),
+                               QDir::toNativeSeparators(file.path)));
+  }
+  browser::BrowserBridgeSession::Outgoing apply =
+      session_.beginCommand(name, arguments);
+  if (apply.ok) {
+    apply.frame.insert(QStringLiteral("files"), files);
+  }
+  QJsonObject payload;
+  ToolResult result = exchange(id, apply, &payload);
+  // A Chrome in a sandbox of its own (a Snap or Flatpak package), or one on
+  // another system than this server, does not see this server's disk.
+  if (payload.value(QStringLiteral("needs_bytes")).toBool()) {
+    return std::nullopt;
+  }
+  return result;
+}
+
+ToolResult BrowserControl::uploadInPieces(quint64 id, const QString &name,
+                                          const QJsonObject &arguments,
+                                          const browser::UploadPlan &plan) {
   // Each piece goes where the file will be used, so the page can hold it
   // until the last arrives: the tab the upload names (or the session's own),
-  // and the element its ref names, translated exactly as the upload itself
-  // will be. Without a ref the extension uses the picker the page opened.
+  // and the element its ref names, in the frame that has it, translated
+  // exactly as the upload itself will be. Without a ref the extension uses the
+  // picker the page opened.
   const QJsonObject target = session_.previewCommand(name, arguments);
   QJsonObject address;
   qint64 target_tab_id = 0;
   (void)browser::tabIdFromJson(target.value(QStringLiteral("tab_id")),
                                &target_tab_id);
   for (const QString &key :
-       {QStringLiteral("tab_id"), QStringLiteral("backendNodeId")}) {
+       {QStringLiteral("tab_id"), QStringLiteral("backendNodeId"),
+        QStringLiteral("frame_id")}) {
     if (target.contains(key)) {
       address.insert(key, target.value(key));
     }
@@ -1165,14 +1291,8 @@ ToolResult BrowserControl::uploadInPieces(quint64 id, const QString &name,
                      QString::number(total)));
       }
     }
-    QJsonObject entry{{QStringLiteral("upload_id"), upload_id},
-                      {QStringLiteral("name"), file.name},
-                      {QStringLiteral("mime"), file.mime},
-                      {QStringLiteral("size"), static_cast<double>(file.size)}};
-    if (!file.rel_path.isEmpty()) {
-      entry.insert(QStringLiteral("rel_path"), file.rel_path);
-    }
-    manifest.append(entry);
+    manifest.append(
+        manifestEntry(file, QStringLiteral("upload_id"), upload_id));
   }
   browser::BrowserBridgeSession::Outgoing apply =
       session_.beginCommand(name, arguments);

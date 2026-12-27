@@ -270,6 +270,43 @@ QJsonObject toolEntry(const QString &name, const QString &description) {
                      {QStringLiteral("inputSchema"), emptySchema()}};
 }
 
+// browser_batch: a list of tool calls. A step's arguments are checked by the
+// tool it names, so the schema says only that they are an object.
+QJsonObject batchEntry() {
+  const auto property = [](const char *type) {
+    return QJsonObject{{QStringLiteral("type"), QString::fromLatin1(type)}};
+  };
+  const QJsonObject step{
+      {QStringLiteral("type"), QStringLiteral("object")},
+      {QStringLiteral("properties"),
+       QJsonObject{{QStringLiteral("tool"), property("string")},
+                   {QStringLiteral("arguments"), property("object")}}},
+      {QStringLiteral("required"), QJsonArray{QStringLiteral("tool")}},
+      {QStringLiteral("additionalProperties"), false}};
+  QJsonObject entry = toolEntry(
+      kBatchTool,
+      QStringLiteral(
+          "Run several browser_* calls in order, in one round trip; stops at "
+          "the first that fails. Name elements with target, since refs from a "
+          "step are not known in advance. tab_id applies to every step "
+          "without its own."));
+  entry.insert(
+      QStringLiteral("inputSchema"),
+      QJsonObject{
+          {QStringLiteral("type"), QStringLiteral("object")},
+          {QStringLiteral("properties"),
+           QJsonObject{
+               {QStringLiteral("steps"),
+                QJsonObject{{QStringLiteral("type"), QStringLiteral("array")},
+                            {QStringLiteral("items"), step},
+                            {QStringLiteral("minItems"), 1},
+                            {QStringLiteral("maxItems"), kMaxBatchSteps}}},
+               {QStringLiteral("tab_id"), property("integer")}}},
+          {QStringLiteral("required"), QJsonArray{QStringLiteral("steps")}},
+          {QStringLiteral("additionalProperties"), false}});
+  return entry;
+}
+
 } // namespace
 
 QJsonArray toolCatalog() {
@@ -302,6 +339,7 @@ QJsonArray toolCatalog() {
           QStringLiteral(
               "Download, SHA-256 verify, and stage the newest release behind "
               "the managed install link; active on next server restart.")),
+      batchEntry(),
   };
   return kCatalog;
 }

@@ -64,6 +64,37 @@ export const STRUCTURAL_ROLES = new Set([
 // Hard caps so a hostile or enormous page cannot blow up the worker or the frame.
 export const MAX_CAPTURE_NODES = 2000;
 
+// How many a search may look through. A snapshot is text for a model to read, so it is kept
+// short; a search returns a handful of matches whatever it looked at, and one that stops at the
+// snapshot's cap reports a button that is on the page as not being there.
+export const MAX_SEARCH_NODES = 50000;
+
+// Out-of-process iframes captured along with the page that holds them: how many, how deeply
+// nested, the smallest box worth a capture (tracking frames are 0 or 1 px, and an <iframe> has a
+// border of 2 px a side unless told otherwise), and how long one may
+// take before the page is reported without it.
+export const MAX_INLINE_FRAMES = 20;
+export const MAX_INLINE_FRAME_DEPTH = 4;
+export const MIN_INLINE_FRAME_PX = 10;
+export const INLINE_FRAME_CAPTURE_MS = 1500;
+// The same for one that has not answered since it was last given that long.
+export const SILENT_FRAME_CAPTURE_MS = 100;
+
+// The computed styles a capture asks DOMSnapshot for, in the order every styles array has them:
+// the cursor says what the page wired to the pointer, and the rest say whether a person looking
+// at the page can see its text.
+export const SNAPSHOT_STYLES = [
+  "cursor",
+  "opacity",
+  "font-size",
+  "color",
+  "background-color",
+  "background-image",
+  "clip-path",
+  "overflow-y",
+  "color-scheme",
+];
+
 export const MAX_READ_CHARS = 200000;
 
 // What one read returns when the caller names no size: a page at a time, under the size at
@@ -130,11 +161,9 @@ export const FRAME_FORCING_SCREENCAST = {
 
 // A capture of a tab that IS on screen answers in milliseconds; this is the patience for one
 // before the frame-forcing path is tried instead, long enough that a large full-page raster on a
-// slow machine is not abandoned mid-way. When the Chrome window is NOT focused (e.g. sitting
-// occluded behind an IDE), desktop compositors routinely pause its frames; waiting only
-// UNFOCUSED_CAPTURE_DEADLINE_MS avoids stalling 4 seconds before switching to frame-forcing.
+// slow machine is not abandoned mid-way. Only a window in front is given it: one behind an IDE
+// often gets no frames of its own, so its capture forces them from the start.
 export const ON_SCREEN_CAPTURE_DEADLINE_MS = 4000;
-export const UNFOCUSED_CAPTURE_DEADLINE_MS = 350;
 
 // How long a snapshot remains reusable when a live in-page probe confirms zero DOM mutations,
 // zero visibility-style mutations, same URL, same title, same scroll/visual viewport offset,
@@ -151,6 +180,11 @@ export const SNAPSHOT_CACHE_TTL_MS = 20000;
 // (click completes in ~7-13 ms) with zero 1 s spikes. Tests can still override via
 // setWarmFramesLeaseMs().
 export const WARM_FRAMES_LEASE_MS = 0;
+
+// Chrome draws nothing, and refuses a capture, while its GPU process starts again: after a driver
+// reset, a computer that wakes up, or a crash of it. Measured at 0.2 s; asked again until this is over.
+export const GPU_RESTART_MS = 3000;
+export const GPU_RESTART_POLL_MS = 100;
 
 // The bound on a forced capture. Every path here must end well inside the app's transport
 // deadline so a screenshot that cannot be taken is one failed tool call, not a dead bridge.
@@ -733,9 +767,17 @@ export const MAX_STAGED_UPLOAD_BYTES = 8 * 1024 * 1024 * 1024;
 
 export const MAX_STAGE_PIECE_BASE64 = 512 * 1024;
 
+// The pieces of one file on their way into the page at once. The next one crosses the bridge meanwhile.
+export const MAX_STAGE_PIECES_UNDERWAY = 3;
+
 // How much the page gathers before folding it into a Blob, which Chrome keeps outside the page's
 // heap and spills to disk when large: a large file never sits in the page as arrays of bytes.
 export const STAGE_FOLD_BYTES = 8 * 1024 * 1024;
+
+// Files Chrome opens by their path are copied into the page up to this many bytes a call, so what is
+// done to them on the disk afterwards does not matter. Larger ones the page reads from the disk when
+// it wants them, as it would after a person's own choice.
+export const MAX_COPIED_UPLOAD_BYTES = 32 * 1024 * 1024;
 
 export const UPLOAD_TTL_MS = 10 * 60000;
 

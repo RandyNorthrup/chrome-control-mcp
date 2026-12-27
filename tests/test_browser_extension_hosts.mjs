@@ -10,7 +10,7 @@
 // user's and stops both. For the many users who have only Chrome Control MCP, S.A.K.'s host is
 // not installed, and asking for it must cost nothing they can see: no log line, no tight loop.
 
-import { test } from "node:test";
+import { describe, test as nodeTest } from "node:test";
 import assert from "node:assert/strict";
 
 import { PROTOCOL, command, fakeBrowser } from "./browser_model.mjs";
@@ -43,6 +43,11 @@ const EXPORTED = [
   "ensureAttached",
 ];
 const LIVE = "sessions";
+
+// Every test here has a browser and a worker of its own and spends nearly all of its time waiting
+// on timers, so they are run side by side (below, at the end of the file).
+const cases = [];
+const test = (name, run) => cases.push([name, run]);
 
 const MINUTE_MS = 60000;
 
@@ -1671,5 +1676,11 @@ test("while the policy is still being read, nothing asks for S.A.K.'s host", asy
       policy.sakHostEnabled ? 1 : 0,
       `${JSON.stringify(policy)}: once read`,
     );
+  }
+});
+
+describe("two hosts, one extension", { concurrency: true }, () => {
+  for (const [name, run] of cases) {
+    nodeTest(name, run);
   }
 });

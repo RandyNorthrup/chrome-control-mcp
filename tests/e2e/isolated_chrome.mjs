@@ -45,6 +45,26 @@ const STORE_PUBLIC_KEY_FILE = path.resolve(
   "../../browser/store-public-key.txt",
 );
 
+// Make @p folder, a user data folder no browser has used yet. On Windows Chrome tries to sign in to the
+// user's account with an empty password 40 s after it first starts in one, to learn whether there is a
+// password, and Windows counts that as a wrong one: ten such browsers within ten minutes locked the
+// account of a test machine, for every program on it. A folder that says it has been tried is not
+// tried again until the password is changed.
+export async function makeUserDataFolder(folder) {
+  await mkdir(folder, { recursive: true });
+  if (process.platform === "win32") {
+    const tried = {
+      os_password_blank: false,
+      // In microseconds since 1601, and far from now.
+      os_password_last_changed: "99999999999999999",
+    };
+    await writeFile(
+      path.join(folder, "Local State"),
+      JSON.stringify({ password_manager: tried }),
+    );
+  }
+}
+
 // The ID Chrome gives an extension whose manifest names @p key (base64 DER): the first 128 bits
 // of the key's SHA-256, as the letters a to p.
 export function extensionIdForKey(key) {
@@ -192,7 +212,8 @@ export async function prepareIsolatedChrome({
   const runtime = path.join(root, "run");
   await mkdir(runtime, { mode: 0o700 });
   await mkdir(path.join(root, "installer-run"), { mode: 0o700 });
-  await mkdir(path.join(profile, "Default"), { recursive: true });
+  await makeUserDataFolder(profile);
+  await mkdir(path.join(profile, "Default"));
   const env = {
     ...process.env,
     CHROME_CONTROL_MCP_RUNTIME_DIR: runtime,

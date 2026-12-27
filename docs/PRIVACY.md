@@ -18,7 +18,7 @@ Only when an agent connected to your local server asks for it:
 
 - **Your open tabs' titles and addresses**, so an agent can list them and pick one to work in.
 
-Everything below only in the tabs the agent opened or was handed, which are marked with a coloured
+Everything below only in the tabs the agent opened or was handed, which are marked with a colored
 tab group and a frame:
 
 - **Page content**: the page's text, its accessibility tree (roles and names of elements),

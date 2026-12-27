@@ -65,7 +65,7 @@ const requests = [
     id: 1,
     method: "initialize",
     params: {
-      protocolVersion: "2025-06-18",
+      protocolVersion: "2025-11-25",
       capabilities: {},
       clientInfo: { name: "chrome-control-mcp-smoke", version: "1" },
     },
@@ -127,13 +127,13 @@ assert.equal(responses.length, 3, "Expected three MCP responses");
 
 const initialize = responses.find(({ id }) => id === 1);
 assert.equal(initialize.result.serverInfo.name, "chrome-control-mcp");
-assert.equal(initialize.result.protocolVersion, "2025-06-18");
+assert.equal(initialize.result.protocolVersion, "2025-11-25");
 const catalog = responses.find(({ id }) => id === 2);
 // Pinned like the catalog tests, and for the same reason: a build that shipped a different set
 // of tools than the one that was reviewed is exactly what this check is here to stop. These two
 // numbers move with tests/test_browser_mcp_server.cpp, which asserts the same thing against the
 // library rather than against a packaged binary.
-assert.equal(catalog.result.tools.length, readOnly ? 16 : 56);
+assert.equal(catalog.result.tools.length, readOnly ? 16 : 58);
 for (const tool of catalog.result.tools) {
   assert.equal(typeof tool.annotations?.title, "string", tool.name);
   assert.equal(typeof tool.annotations?.readOnlyHint, "boolean", tool.name);

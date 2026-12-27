@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <optional>
 
 namespace chrome_control_mcp::browser {
 
@@ -54,6 +55,17 @@ constexpr int kMaxReplyTextChars = 8 * 1024 * 1024;
 // than truncating blindly) so giant pages never flood model context. Callers
 // can still pass an explicit max_chars up to 200,000 on browser_snapshot.
 constexpr int kDefaultSnapshotChars = 30'000;
+
+// The argument that marks a search as one for targets (beginLocate). It never
+// leaves this session: what is sent is the search itself.
+constexpr QLatin1StringView kLocateKey{"locate"};
+
+// How many refs one tab may hold: those of its last capture, and those kept
+// from before it when it was cut short.
+constexpr qsizetype kMaxTabRefs = qsizetype{2} * kMaxSearchNodes;
+
+// The most lines of a capture kept for a later one to be compared with.
+constexpr qsizetype kMaxLookLines = 10'000;
 
 // Upper bound for a trustworthy domEpoch: within IEEE-754 double exact integer
 // range (2^53). Anything negative, NaN/Inf, fractional, or larger is rejected.
@@ -453,6 +465,24 @@ qint64 BrowserBridgeSession::tabForRef(const QString &ref) const {
   return refTabId(ref_map_, ref);
 }
 
+qint64 BrowserBridgeSession::tabOfRefs(const QJsonObject &arguments) const {
+  QStringList refs;
+  for (const QString &key : {QStringLiteral("ref"), QStringLiteral("to_ref"),
+                             QStringLiteral("submit_ref")}) {
+    refs.append(arguments.value(key).toString());
+  }
+  for (const QJsonValue field :
+       arguments.value(QStringLiteral("fields")).toArray()) {
+    refs.append(field.toObject().value(QStringLiteral("ref")).toString());
+  }
+  for (const QString &ref : std::as_const(refs)) {
+    if (const qint64 tab = ref.isEmpty() ? 0 : tabForRef(ref); tab > 0) {
+      return tab;
+    }
+  }
+  return 0;
+}
+
 void BrowserBridgeSession::onHostConnected() {
   connected_ = true;
   clearRefs();
@@ -531,6 +561,17 @@ void BrowserBridgeSession::markTabStale(qint64 tab_id) {
   if (it != tabs_.end()) {
     it->stale = true;
     it->last_shown_refs.clear();
+  }
+}
+
+void BrowserBridgeSession::markStaleIfReplaced(qint64 tab_id,
+                                               const QJsonObject &frame) {
+  const auto it = tabs_.constFind(tab_id);
+  quint64 epoch = 0;
+  if (it != tabs_.constEnd() && it->have_dom_epoch &&
+      domEpochFromJson(frame.value(QStringLiteral("domEpoch")), &epoch) &&
+      epoch != it->dom_epoch) {
+    markTabStale(tab_id);
   }
 }
 
@@ -678,6 +719,17 @@ BrowserBridgeSession::beginCommand(const QString &tool,
   Outgoing out;
   out.ok = true;
   out.frame = command.command;
+  // A capture brings the cross-site iframes of the page with it, each shown
+  // where it stands; a search looks through more of the page than a snapshot
+  // shows. An extension older than 1.19.0 ignores both.
+  const bool searches = tool == QLatin1String("browser_find");
+  if (searches || tool == QLatin1String("browser_snapshot") ||
+      arguments.value(QStringLiteral("snapshot")).toBool()) {
+    out.frame.insert(QStringLiteral("include_frames"), true);
+  }
+  if (searches) {
+    out.frame.insert(QStringLiteral("max_nodes"), kMaxSearchNodes);
+  }
   out.frame.insert(QStringLiteral("type"), QStringLiteral("command"));
   out.frame.insert(QStringLiteral("id"), id);
   if (!client_name_.isEmpty()) {
@@ -709,6 +761,40 @@ BrowserBridgeSession::beginCommand(const QString &tool,
   outstanding_mutates_ = true;
   outstanding_epoch_ = session_epoch_;
   return out;
+}
+
+BrowserBridgeSession::Outgoing
+BrowserBridgeSession::beginLocate(const QStringList &phrases,
+                                  const QJsonObject &arguments) {
+  // The search browser_find makes, answered another way.
+  QJsonObject search{{QStringLiteral("query"), phrases.value(0)}};
+  for (const QString &key :
+       {QStringLiteral("tab_id"), QStringLiteral("frame_id")}) {
+    if (arguments.contains(key)) {
+      search.insert(key, arguments.value(key));
+    }
+  }
+  // A call that gives one element by its ref means the tab of that one.
+  if (const qint64 tab = tabOfRefs(arguments);
+      tab != 0 && !search.contains(QStringLiteral("tab_id"))) {
+    search.insert(QStringLiteral("tab_id"), tab);
+  }
+  Outgoing out = beginCommand(QStringLiteral("browser_find"), search);
+  if (out.ok) {
+    outstanding_args_ =
+        QJsonObject{{kLocateKey, QJsonArray::fromStringList(phrases)}};
+  }
+  return out;
+}
+
+QString BrowserBridgeSession::describeRef(const QString &ref) const {
+  const auto it = ref_map_.constFind(ref);
+  if (it == ref_map_.cend()) {
+    return ref;
+  }
+  return it->name.isEmpty()
+             ? it->role
+             : it->role + QStringLiteral(" \"") + it->name + QLatin1Char('"');
 }
 
 BrowserBridgeSession::Outgoing
@@ -824,6 +910,7 @@ qint64 BrowserBridgeSession::fillActionSnapshotResult(
         "call browser_snapshot for its refs.");
     return 0;
   }
+  markStaleIfReplaced(tab, frame);
   QSet<QString> known;
   bool had_baseline = false;
   SnapshotView view =
@@ -831,6 +918,9 @@ qint64 BrowserBridgeSession::fillActionSnapshotResult(
   OutlineOptions options;
   const QString requested_filter =
       sent_args.value(QStringLiteral("snapshot_filter")).toString();
+  const QString changes = requested_filter == QLatin1String("changes")
+                              ? changesReply(view, tab)
+                              : QString();
   if (requested_filter == QLatin1String("interactive") ||
       requested_filter == QLatin1String("viewport")) {
     options.filter = requested_filter;
@@ -843,7 +933,10 @@ qint64 BrowserBridgeSession::fillActionSnapshotResult(
   }
   QString rendered;
   QString shown;
-  if (options.any()) {
+  if (!changes.isEmpty()) {
+    rendered = changes;
+    shown = QStringLiteral("filter=changes\n") + changes;
+  } else if (options.any()) {
     const Outline outline = renderOutline(view, options);
     if (outline.error.isEmpty()) {
       rendered = formatOutline(view, tab, outline);
@@ -874,11 +967,10 @@ qint64 BrowserBridgeSession::fillActionSnapshotResult(
   return tab;
 }
 
-SnapshotView BrowserBridgeSession::installSnapshot(const QJsonObject &capture,
-                                                   qint64 tab,
-                                                   QSet<QString> *known,
-                                                   bool *had_baseline,
-                                                   bool build_outline) {
+SnapshotView
+BrowserBridgeSession::installSnapshot(const QJsonObject &capture, qint64 tab,
+                                      QSet<QString> *known, bool *had_baseline,
+                                      bool build_outline, int max_nodes) {
   // Carry THIS tab's previous refs so a node keeps the ref it was already
   // issued: a model holding e29 from an earlier snapshot must not have it
   // silently become a different element because something above it gained a
@@ -888,31 +980,71 @@ SnapshotView BrowserBridgeSession::installSnapshot(const QJsonObject &capture,
   // backendNodeId from the old document does not name the same node in the
   // new one.
   const bool stale = tabStale(tab);
+  previous_look_ = std::exchange(trackTab(tab).look, CapturedLines{});
+  if (stale) {
+    previous_look_ = {};
+  }
   const QString target_frame =
       capture.value(QStringLiteral("frameId")).toString().trimmed();
+  // The documents this capture holds: its own, and the frames shown inside it.
+  SnapshotRenderOptions render{.build_outline = build_outline,
+                               .build_json_ref_index = false,
+                               .max_nodes = max_nodes};
+  // And which one each is now: a ref into the one a frame showed before is
+  // dead.
+  QHash<QString, QString> documents;
+  const auto holds = [&render, &documents](const QString &frame_id,
+                                           const QJsonObject &shown) {
+    render.frame_refs.insert(frame_id, {});
+    documents.insert(frame_id,
+                     shown.value(QStringLiteral("frameDocument")).toString());
+  };
+  holds(target_frame, capture);
+  for (const QJsonValue value :
+       capture.value(QStringLiteral("frames")).toArray()) {
+    const QJsonObject frame = value.toObject();
+    holds(frame.value(QStringLiteral("frameId")).toString().trimmed(), frame);
+  }
+  // The frames the tab still has. A page that keeps swapping its frames would
+  // otherwise leave the refs of every one it ever had behind it.
+  std::optional<QSet<QString>> live_frames;
+  if (const QJsonValue live = capture.value(QStringLiteral("liveFrameIds"));
+      live.isArray()) {
+    live_frames.emplace();
+    for (const QJsonValue id : live.toArray()) {
+      live_frames->insert(id.toString().trimmed());
+    }
+  }
   const QVector<QString> previous_refs = tab_refs_.take(tab);
-  QVector<QString> kept_other_frame_refs;
-  QHash<qint64, QString> carried;
+  QVector<QString> kept_refs;
+  QHash<QString, RefEntry> prior;
   if (!stale) {
-    carried.reserve(previous_refs.size());
     known->reserve(previous_refs.size());
   }
   for (const QString &ref : previous_refs) {
     const auto it = ref_map_.find(ref);
-    if (it != ref_map_.end()) {
-      if (!stale && it->frame_id != target_frame) {
+    if (it == ref_map_.end()) {
+      continue;
+    }
+    if (!stale) {
+      const auto held = render.frame_refs.find(it->frame_id);
+      if (held != render.frame_refs.end()) {
+        if (it->frame_document == documents.value(it->frame_id)) {
+          held->insert(it->backend_node_id, ref);
+          known->insert(ref);
+          prior.insert(ref, *it);
+        }
+      } else if (it->frame_id.isEmpty() || !live_frames.has_value() ||
+                 live_frames->contains(it->frame_id)) {
         // Keep refs from other frames on this tab alive so peeking into an
         // OOPIF does not wipe main-frame refs (or sibling frame refs).
-        kept_other_frame_refs.append(ref);
+        kept_refs.append(ref);
         continue;
       }
-      if (!stale) {
-        carried.insert(it->backend_node_id, ref);
-        known->insert(ref);
-      }
-      ref_map_.erase(it);
     }
+    ref_map_.erase(it);
   }
+  const QHash<qint64, QString> carried = render.frame_refs.take(target_frame);
   const auto state = tabs_.constFind(tab);
   *had_baseline =
       !stale && state != tabs_.constEnd() && state->snapshot_seq > 0;
@@ -920,21 +1052,30 @@ SnapshotView BrowserBridgeSession::installSnapshot(const QJsonObject &capture,
   // any tab: a ref that left the index must answer "Unknown element ref", not
   // come back naming a different node.
   SnapshotView view =
-      renderSnapshot(capture, carried, ref_high_water_ + 1,
-                     SnapshotRenderOptions{.build_outline = build_outline,
-                                           .build_json_ref_index = false});
+      renderSnapshot(capture, carried, ref_high_water_ + 1, render);
   // Install this tab's new refs in O(N) into the hash map and per-tab ref
   // list; other tabs' refs and other frames' refs on this tab remain untouched.
-  QVector<QString> new_tab_refs = std::move(kept_other_frame_refs);
+  QVector<QString> new_tab_refs = std::move(kept_refs);
   new_tab_refs.reserve(new_tab_refs.size() + view.ref_entries.size());
   for (const auto &[ref, raw_entry] : view.ref_entries) {
     RefEntry entry = raw_entry;
     entry.tab_id = tab;
-    entry.frame_id = target_frame;
     entry.has_tab_id = true;
     entry.tab_id_valid = true;
+    entry.frame_document = documents.value(entry.frame_id);
     ref_map_[ref] = std::move(entry);
     new_tab_refs.append(ref);
+    prior.remove(ref);
+  }
+  // A capture cut short says nothing about the elements past the cut: one found
+  // by a search that looked further is still where it was, and its ref still
+  // names it.
+  if (view.truncated) {
+    for (auto it = prior.cbegin();
+         it != prior.cend() && new_tab_refs.size() < kMaxTabRefs; ++it) {
+      ref_map_[it.key()] = it.value();
+      new_tab_refs.append(it.key());
+    }
   }
   if (!new_tab_refs.isEmpty()) {
     tab_refs_[tab] = std::move(new_tab_refs);
@@ -942,7 +1083,26 @@ SnapshotView BrowserBridgeSession::installSnapshot(const QJsonObject &capture,
   ref_index_dirty_ = true;
   ref_high_water_ = std::max(ref_high_water_, view.highest_ref);
   trackTab(tab).stale = false;
+  if (view.lines.size() <= kMaxLookLines) {
+    trackTab(tab).look = {.lines = view.lines,
+                          .frame_id = view.frame_id,
+                          .truncated = view.truncated};
+  }
   return view;
+}
+
+QString BrowserBridgeSession::changesReply(const SnapshotView &view,
+                                           qint64 tab) const {
+  if (previous_look_.lines.isEmpty() ||
+      previous_look_.frame_id != view.frame_id) {
+    return {};
+  }
+  const std::optional<QString> changes =
+      outlineChanges(previous_look_, {.lines = view.lines,
+                                      .frame_id = view.frame_id,
+                                      .truncated = view.truncated});
+  return changes.has_value() ? formatFind(view, tab, *changes + view.notes)
+                             : QString();
 }
 
 int BrowserBridgeSession::recordSnapshot(qint64 tab, const QString &shown,
@@ -972,6 +1132,10 @@ qint64 BrowserBridgeSession::fillSnapshotResult(quint64 sent_epoch,
     incoming.text = QStringLiteral("The page changed while the snapshot was "
                                    "being taken; call browser_snapshot "
                                    "again.");
+    if (sent_args.contains(kLocateKey)) {
+      incoming.is_error = true; // its text would be taken for refs
+      incoming.error = std::exchange(incoming.text, QString());
+    }
     return 0;
   }
   const qint64 tab = replyTabId(frame);
@@ -985,15 +1149,32 @@ qint64 BrowserBridgeSession::fillSnapshotResult(quint64 sent_epoch,
     }
     return 0;
   }
+  markStaleIfReplaced(tab, frame);
   QSet<QString> known;
   bool had_baseline = false;
-  SnapshotView view =
-      installSnapshot(frame.value(QStringLiteral("payload")).toObject(), tab,
-                      &known, &had_baseline, /*build_outline=*/false);
+  const bool searching = sent_tool == QLatin1String("browser_find");
+  SnapshotView view = installSnapshot(
+      frame.value(QStringLiteral("payload")).toObject(), tab, &known,
+      &had_baseline, /*build_outline=*/false, searching ? kMaxSearchNodes : 0);
   // The capture is installed whatever the tool shows of it: a find and a
   // snapshot leave the tab's refs the same, so either serves every later call.
   // browser_find reads view.lines directly and never needs view.outline.
-  if (sent_tool == QLatin1String("browser_find")) {
+  if (sent_args.contains(kLocateKey)) {
+    QStringList refs;
+    for (const QJsonValue phrase : sent_args.value(kLocateKey).toArray()) {
+      const QString ref =
+          resolveTarget(view, phrase.toString(), &incoming.error);
+      if (ref.isEmpty()) {
+        incoming.is_error = true;
+        incoming.error += view.notes;
+        return tab;
+      }
+      refs.append(ref);
+    }
+    incoming.text = refs.join(QLatin1Char('\n'));
+    return tab;
+  }
+  if (searching) {
     FindQuery query;
     (void)findQueryFrom(sent_args, &query); // checked when it was sent
     incoming.text = formatFind(view, tab, renderFind(view, query));
@@ -1011,6 +1192,7 @@ qint64 BrowserBridgeSession::fillSnapshotResult(quint64 sent_epoch,
     options.max_chars = kDefaultSnapshotChars;
   }
   Outline outline;
+  const QString changes = options.changes ? changesReply(view, tab) : QString();
   if (options.any()) {
     outline = renderOutline(view, options);
     if (!outline.error.isEmpty()) {
@@ -1038,7 +1220,8 @@ qint64 BrowserBridgeSession::fillSnapshotResult(quint64 sent_epoch,
                      .arg(options.filter)
                      .arg(options.max_chars) +
                  outline.text
-           : view.outline);
+           : view.outline) +
+      changes; // another way of showing the page, never the same as a whole one
   const QSet<QString> previously_shown =
       had_baseline ? trackTab(tab).last_shown_refs : QSet<QString>{};
   const int repeats = recordSnapshot(tab, shown, view.element_count);
@@ -1050,6 +1233,10 @@ qint64 BrowserBridgeSession::fillSnapshotResult(quint64 sent_epoch,
   }
   const bool if_changed =
       sent_args.value(QStringLiteral("if_changed")).toBool();
+  if (!changes.isEmpty()) {
+    incoming.text = changes;
+    return tab;
+  }
   if (if_changed && had_baseline && repeats > 0) {
     const QString title_line =
         view.title.isEmpty() ? QString()

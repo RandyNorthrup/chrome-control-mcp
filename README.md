@@ -12,7 +12,7 @@
   <a href="https://github.com/RandyNorthrup/chrome-control-mcp/stargazers"><img alt="GitHub stars" src="https://img.shields.io/github/stars/RandyNorthrup/chrome-control-mcp?style=flat&color=f59e0b&logo=github"></a>
   <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-14b8a6.svg"></a>
   <img alt="Windows, Linux, macOS" src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-2563eb.svg">
-  <img alt="54 MCP tools" src="https://img.shields.io/badge/MCP%20tools-54-ff2d95.svg">
+  <img alt="58 MCP tools" src="https://img.shields.io/badge/MCP%20tools-58-ff2d95.svg">
 </p>
 
 <p align="center">
@@ -31,9 +31,9 @@
   <a href="docs/VERIFICATION.md">Verification</a>
 </p>
 
-![Three agents from two MCP clients working in one Chrome window: the user's own tab stays ungrouped, while "AI · research" (pink), "AI · writer" (cyan) and "AI · codex" (orange) each have their own coloured tab group, and the page in front carries the writer's matching cyan frame, badge and cursor](docs/assets/agents-window.png)
+![Three agents from two MCP clients working in one Chrome window: the user's own tab stays ungrouped, while "AI · research" (pink), "AI · writer" (cyan) and "AI · codex" (orange) each have their own colored tab group, and the page in front carries the writer's matching cyan frame, badge and cursor](docs/assets/agents-window.png)
 
-<p align="center"><sub>One Chrome window, two MCP clients, three agents. Your own tab (left) stays yours; every agent's tabs sit in a group of their own colour, and the page carries the same colour, name and cursor. Captured from a live run of 1.8.1.</sub></p>
+<p align="center"><sub>One Chrome window, two MCP clients, three agents. Your own tab (left) stays yours; every agent's tabs sit in a group of their own color, and the page carries the same color, name and cursor. Captured from a live run of 1.8.1.</sub></p>
 
 ## What's new
 
@@ -56,10 +56,10 @@ check for you with `browser_update_check`, and install one with `browser_update_
 
 |                                                                                                                                                                                                                  |                                                                                                                                                                                                             |
 | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Many agents, one browser.** Several editors, and several agents inside one, work at the same time. Each gets its own tabs and its own coloured group, and none can touch another's.                            | **Your tabs stay yours.** A tab you open -- even with Ctrl+T from an AI tab -- never joins an AI group. Drag a tab into a group to hand it over; drag it out to take it back.                               |
+| **Many agents, one browser.** Several editors, and several agents inside one, work at the same time. Each gets its own tabs and its own colored group, and none can touch another's.                             | **Your tabs stay yours.** A tab you open -- even with Ctrl+T from an AI tab -- never joins an AI group. Drag a tab into a group to hand it over; drag it out to take it back.                               |
 | **Works beside you.** Agents drive background tabs over the DevTools protocol and never bring them to the front; a tab an agent's click opens goes behind the one you are looking at. Your keyboard stays yours. | **Cleans up after itself.** `browser_release`, or the agent's editor exiting, closes the tabs it opened and removes its group. Tabs it borrowed are handed back, never closed.                              |
 | **Uploads without dialogs.** File inputs, inputs a script creates, drop zones and `showOpenFilePicker` are all filled directly -- in background tabs, where Chrome would cancel a native dialog anyway.          | **Precise and semantic.** Accessibility snapshots with refs bound to their tab, real mouse and keyboard input, guarded coordinate clicks, and checks that refuse to act on a page that changed underneath.  |
-| **Always visible.** Every tab an agent holds shows a frame, a named badge and a cursor in its group's colour. After ten idle minutes an agent's highlight and debugger come off its tabs until its next command. | **Any MCP client.** Claude Code, Codex, VS Code, Cursor, Claude Desktop -- anything that speaks MCP over stdio. The server tells every client how to share the browser through the standard `instructions`. |
+| **Always visible.** Every tab an agent holds shows a frame, a named badge and a cursor in its group's color. After ten idle minutes an agent's highlight and debugger come off its tabs until its next command.  | **Any MCP client.** Claude Code, Codex, VS Code, Cursor, Claude Desktop -- anything that speaks MCP over stdio. The server tells every client how to share the browser through the standard `instructions`. |
 | **A clipboard each.** Copy, cut and paste -- by key, by tool, or through a page's own copy buttons -- use the agent's own clipboard. Never yours, never another agent's, never the system's.                     | **Pastes like a person.** Any editor gets a real paste: text, formatting and images, through the same events your own Ctrl+V fires, with typed text as the fallback.                                        |
 
 ## Many agents, one browser
@@ -87,7 +87,7 @@ How it keeps agents apart, in the order they meet it:
    snapshot are bound to the tab they came from, so one agent's snapshot never retargets another's
    click.
 2. **Its own group.** Each agent's tabs share a tab group titled for it (or for its MCP client), in
-   a colour no other live group has. A tab its own click opens joins the same group.
+   a color no other live group has. A tab its own click opens joins the same group.
 3. **Nobody else's tab.** A tab another session holds is refused by name, and `browser_tabs` marks
    it `controlled_by_other_session` rather than hiding it.
 4. **Its own clipboard.** Copy, cut and paste keys, `browser_clipboard`, and a page's copy and paste
@@ -114,8 +114,8 @@ one-click release controls. Pausing leaves opened tabs open for you, hands borro
 keeps the extension off -- even after a browser restart -- until you resume it.
 
 File pickers are caught only while an agent's own command runs (and for 2 s after), so your own
-clicks on an upload button still open the normal dialog. Folder uploads are supported via
-`browser_upload` with `directory: true`.
+clicks on an upload button still open the normal dialog. A folder is uploaded by naming it in
+`browser_upload`'s `paths`.
 
 ## Install
 
@@ -223,17 +223,17 @@ runs the new build.
 
 ## Tools at a glance
 
-All **56 tools** have strict JSON Schemas and MCP `2025-06-18` annotations; the [tool reference](docs/TOOLS.md) documents each one.
+All **58 tools** have strict JSON Schemas and MCP annotations; the [tool reference](docs/TOOLS.md) documents each one.
 
-| Group                  | Tools                                                                                                                                                                                                                                                                                                    |
-| ---------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Look and read          | `browser_snapshot` `browser_find` `browser_read` `browser_frames` `browser_screenshot` `browser_get_value` `browser_get_attribute` `browser_box` `browser_console` `browser_network` `browser_wait_for`                                                                                                  |
-| Act on the page        | `browser_click` `browser_click_at` `browser_js_click` `browser_hover` `browser_drag` `browser_type` `browser_press_key` `browser_select` `browser_set_value` `browser_fill_form` `browser_scroll` `browser_focus` `browser_reveal` `browser_media` `browser_dialog` `browser_upload` `browser_clipboard` |
-| Navigate               | `browser_navigate` `browser_back` `browser_forward` `browser_reload`                                                                                                                                                                                                                                     |
-| Tabs and windows       | `browser_tabs` `browser_new_tab` `browser_select_tab` `browser_close_tab` `browser_group_tabs` `browser_ungroup_tabs` `browser_windows` `browser_window` `browser_release`                                                                                                                               |
-| Browser state, devices | `browser_cookies` `browser_storage` `browser_permission` `browser_http_auth` `browser_emulate` `browser_download` `browser_print`                                                                                                                                                                        |
-| Recording              | `browser_record_start` `browser_record_stop` -- a `.webm` of the agent's tab plus a `.timeline.json` of the commands that drove it                                                                                                                                                                       |
-| Setup and updates      | `browser_extension_install` `browser_extension_status` `browser_extension_uninstall` `browser_update_status` `browser_update_check` `browser_update_apply`                                                                                                                                               |
+| Group                  | Tools                                                                                                                                                                                                                                                                                                                    |
+| ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Look and read          | `browser_snapshot` `browser_find` `browser_read` `browser_frames` `browser_screenshot` `browser_get_value` `browser_get_attribute` `browser_box` `browser_console` `browser_network` `browser_wait_for`                                                                                                                  |
+| Act on the page        | `browser_batch` `browser_click` `browser_click_at` `browser_js_click` `browser_hover` `browser_drag` `browser_type` `browser_press_key` `browser_select` `browser_set_value` `browser_fill_form` `browser_scroll` `browser_focus` `browser_reveal` `browser_media` `browser_dialog` `browser_upload` `browser_clipboard` |
+| Navigate               | `browser_navigate` `browser_back` `browser_forward` `browser_reload`                                                                                                                                                                                                                                                     |
+| Tabs and windows       | `browser_tabs` `browser_new_tab` `browser_select_tab` `browser_close_tab` `browser_group_tabs` `browser_ungroup_tabs` `browser_windows` `browser_window` `browser_release`                                                                                                                                               |
+| Browser state, devices | `browser_cookies` `browser_storage` `browser_permission` `browser_http_auth` `browser_route` `browser_emulate` `browser_download` `browser_print`                                                                                                                                                                        |
+| Recording              | `browser_record_start` `browser_record_stop` -- a `.webm` of the agent's tab plus a `.timeline.json` of the commands that drove it                                                                                                                                                                                       |
+| Setup and updates      | `browser_extension_install` `browser_extension_status` `browser_extension_uninstall` `browser_update_status` `browser_update_check` `browser_update_apply`                                                                                                                                                               |
 
 ## Staying up to date
 
@@ -330,32 +330,38 @@ call. The extension's permissions, managed policies, and why each is needed are 
 
 ## Verification
 
-Measured for 1.9.0 on 2026-10-31, except the two rows marked 1.8.0, whose code later releases leave alone:
+Measured on 2026-12-27 on Windows 11 and Ubuntu 26.04, except the two rows marked 1.8.0, whose code later
+releases leave alone. The live suites drive an isolated Chrome for Testing 159:
 
-| Check                                                                                                                | Result                          |
-| -------------------------------------------------------------------------------------------------------------------- | ------------------------------- |
-| ctest suites -- MSVC, GCC and Clang, warnings as errors                                                              | Windows 24/24, Linux 23/23      |
-| `clang-tidy`, exhaustive `cppcheck`, Semgrep, ASan + UBSan, TSan                                                     | clean                           |
-| Extension and tooling unit tests                                                                                     | 210/210                         |
-| Full live browser suite (isolated Chrome for Testing 153)                                                            | 48 tools, 177 cases, all pass   |
-| Multi-agent live suite: two servers, two agents behind one of them                                                   | 25/25                           |
-| Per-agent clipboard live suite: a sentinel on the user's clipboard survives every agent copy, cut and paste          | 24/24                           |
-| Extension version live suite: same version; an older one (told, reloads itself once, no loop); released 1.8.2        | 6/6, 12/12, 8/8                 |
-| Live suites in CI on Windows, Linux and macOS                                                                        | pass                            |
-| (1.8.0) Real-world run in an everyday Chrome profile: real sites, real uploads, popups, Trusted Types pages, cleanup | 23/23                           |
-| (1.8.0) Reconnect attempts with no server running (process-spawn regression check)                                   | 6 in 75 s, unchanged from 1.7.0 |
+| Check                                                                                                                         | Result                          |
+| ----------------------------------------------------------------------------------------------------------------------------- | ------------------------------- |
+| ctest suites -- MSVC, GCC and Clang, warnings as errors                                                                       | Windows 37/37, Linux 36/36      |
+| `clang-tidy`, exhaustive `cppcheck`, Semgrep, ASan + UBSan, TSan                                                              | clean                           |
+| Extension and tooling unit tests                                                                                              | 619/619                         |
+| Full live browser suite: 53 of the 58 tools; clipboard, release and updates have suites of their own                          | 213/213                         |
+| Page truth: what a reply says against what the page received                                                                  | 42/42                           |
+| Frames: content, input, waits, console and network of same-site and cross-site iframes, and what the origin policy keeps back | 140/140                         |
+| Pages and servers that never answer                                                                                           | 16/16                           |
+| Request rules; elements named in words and batches                                                                            | 24/24, 13/13                    |
+| Multi-agent: two servers, two agents behind one of them                                                                       | 25/25                           |
+| Per-agent clipboard: a sentinel on the user's clipboard survives every agent copy, cut and paste                              | 24/24                           |
+| Extension version: same version; an older one (told, reloads itself once, no loop); the Web Store's key                       | 9/9, 12/12, 9/9                 |
+| (1.8.0) Real-world run in an everyday Chrome profile: real sites, real uploads, popups, Trusted Types pages, cleanup          | 23/23                           |
+| (1.8.0) Reconnect attempts with no server running (process-spawn regression check)                                            | 6 in 75 s, unchanged from 1.7.0 |
 
 ```shell
 npm run smoke
 node tests/e2e/isolated_run.mjs --chrome=<Chrome for Testing> tests/e2e/multi_agent_e2e.mjs
 ```
 
-Exact evidence and its limits are in [docs/VERIFICATION.md](docs/VERIFICATION.md).
+Every gate and its last result is in [docs/QUALITY.md](docs/QUALITY.md), the evidence of earlier releases and its
+limits in [docs/VERIFICATION.md](docs/VERIFICATION.md), and how this server compares with others in
+[docs/BENCHMARK.md](docs/BENCHMARK.md).
 
 ## Build from source
 
-Requirements: Windows 10/11 x64, Linux x64 or macOS; Google Chrome 116+; CMake 3.25+; Qt 6.5+
-(Core, Network, Test); a C++20 compiler (Visual Studio 2022, GCC or Clang); Node.js 20.19+.
+Requirements: Windows 10/11 x64, Linux x64 or macOS; Google Chrome 125+; CMake 3.25+; Qt 6.5+
+(Core, Network, Test); a C++20 compiler (Visual Studio 2022, GCC or Clang); Node.js 22.12+.
 
 ```shell
 npm ci

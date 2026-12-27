@@ -39,10 +39,10 @@ struct McpServerPolicy {
   // does not model pass through, so this reduces exposure rather than
   // guaranteeing no credential reaches the model.
   bool redact_sensitive_output{false};
-  // CHROME_CONTROL_MCP_TOOLSET == "core": advertise and allow only the 22 core
+  // CHROME_CONTROL_MCP_TOOLSET == "core": advertise and allow only the 23 core
   // browsing tools (cutting upfront tool-schema tokens ~70% and keeping tool
   // count below the 30-50 tool-selection degradation threshold for smaller or
-  // non-deferring clients). Unset or "full" keeps all 56 tools.
+  // non-deferring clients). Unset or "full" keeps all 58 tools.
   bool core_toolset{false};
   // CHROME_CONTROL_MCP_DISABLE_UPDATES == "true": hide and refuse
   // browser_update_check and browser_update_apply (fail closed on typos).
@@ -69,7 +69,7 @@ struct McpServerPolicy {
 /// client.
 [[nodiscard]] bool mcpToolIsReadOnly(const QString &tool_name);
 
-/// Whether a tool belongs to the compact 22-tool core toolset enabled by
+/// Whether a tool belongs to the compact 23-tool core toolset enabled by
 /// CHROME_CONTROL_MCP_TOOLSET=core.
 [[nodiscard]] bool mcpToolIsCore(const QString &tool_name);
 

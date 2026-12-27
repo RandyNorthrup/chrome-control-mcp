@@ -68,6 +68,8 @@ private slots:
   void readOnlyRefusesAPresentationScreenshot();
   void catalogStaysWithinItsBudgetAndStable();
   void updateToolsAreServedNativelyNotThroughTheBridge();
+  void statelessRequestsAreAnsweredOnTheirOwn();
+  void badArgumentsAreToolErrorsAndUnknownToolsAreNot();
   void notificationGetsNoResponse();
   void malformedEnvelopeIsRejected();
   void nonObjectArgumentsAreRejected();
@@ -85,7 +87,7 @@ void BrowserMcpServerTests::initializeReportsStandaloneIdentity() {
   const QJsonObject result =
       response->value(QStringLiteral("result")).toObject();
   QCOMPARE(result.value(QStringLiteral("protocolVersion")).toString(),
-           QStringLiteral("2025-06-18"));
+           QStringLiteral("2025-11-25"));
   QCOMPARE(result.value(QStringLiteral("serverInfo"))
                .toObject()
                .value(QStringLiteral("name"))
@@ -95,8 +97,8 @@ void BrowserMcpServerTests::initializeReportsStandaloneIdentity() {
 
 void BrowserMcpServerTests::initializeNegotiatesSupportedProtocolVersions() {
   for (const QString &version :
-       {QStringLiteral("2025-06-18"), QStringLiteral("2025-03-26"),
-        QStringLiteral("2024-11-05")}) {
+       {QStringLiteral("2025-11-25"), QStringLiteral("2025-06-18"),
+        QStringLiteral("2025-03-26"), QStringLiteral("2024-11-05")}) {
     const auto response = handleRequest(
         request(QStringLiteral("initialize"), 1,
                 QJsonObject{{QStringLiteral("protocolVersion"), version}}));
@@ -107,8 +109,8 @@ void BrowserMcpServerTests::initializeNegotiatesSupportedProtocolVersions() {
                  .toString(),
              version);
   }
-  // An unrecognized/future client version falls back to our latest supported
-  // revision (2025-06-18).
+  // An unrecognized/future client version falls back to the latest revision
+  // that has a handshake (2025-11-25).
   const auto future =
       handleRequest(request(QStringLiteral("initialize"), 1,
                             QJsonObject{{QStringLiteral("protocolVersion"),
@@ -118,7 +120,145 @@ void BrowserMcpServerTests::initializeNegotiatesSupportedProtocolVersions() {
                .toObject()
                .value(QStringLiteral("protocolVersion"))
                .toString(),
-           QStringLiteral("2025-06-18"));
+           QStringLiteral("2025-11-25"));
+}
+
+// MCP 2026-07-28 has no handshake: every request says in `_meta` which
+// revision it is in and what its client can do, and is answered on that alone.
+// A client finds out which kind of server this is by asking server/discover.
+void BrowserMcpServerTests::statelessRequestsAreAnsweredOnTheirOwn() {
+  const QString version_key =
+      QStringLiteral("io.modelcontextprotocol/protocolVersion");
+  const QString capabilities_key =
+      QStringLiteral("io.modelcontextprotocol/clientCapabilities");
+  const QJsonObject meta{
+      {version_key, QStringLiteral("2026-07-28")},
+      {capabilities_key, QJsonObject{}},
+      {QStringLiteral("io.modelcontextprotocol/clientInfo"),
+       QJsonObject{{QStringLiteral("name"), QStringLiteral("stateless")}}}};
+  const auto ask = [](const QString &method, const QJsonObject &with,
+                      QJsonObject params = {},
+                      BrowserControl *browser = nullptr) {
+    params.insert(QStringLiteral("_meta"), with);
+    return handleRequest(request(method, 1, params), browser)
+        .value_or(QJsonObject{});
+  };
+  const auto resultOf = [](const QJsonObject &response) {
+    return response.value(QStringLiteral("result")).toObject();
+  };
+  const auto errorOf = [](const QJsonObject &response) {
+    return response.value(QStringLiteral("error")).toObject();
+  };
+  const auto isComplete = [](const QJsonObject &result) {
+    return result.value(QStringLiteral("resultType")).toString() ==
+               QLatin1String("complete") &&
+           result.value(QStringLiteral("_meta"))
+                   .toObject()
+                   .value(QStringLiteral("io.modelcontextprotocol/serverInfo"))
+                   .toObject()
+                   .value(QStringLiteral("name"))
+                   .toString() == QLatin1String("chrome-control-mcp");
+  };
+
+  const QJsonObject found =
+      resultOf(ask(QStringLiteral("server/discover"), meta));
+  QVERIFY(isComplete(found));
+  QCOMPARE(found.value(QStringLiteral("supportedVersions")).toArray(),
+           QJsonArray{QStringLiteral("2026-07-28")});
+  QVERIFY(found.value(QStringLiteral("capabilities"))
+              .toObject()
+              .contains(QStringLiteral("tools")));
+  QVERIFY(found.value(QStringLiteral("ttlMs")).isDouble());
+  QCOMPARE(found.value(QStringLiteral("cacheScope")).toString(),
+           QStringLiteral("private"));
+  QVERIFY(!found.value(QStringLiteral("instructions")).toString().isEmpty());
+
+  BrowserControl browser;
+  const QJsonObject list =
+      resultOf(ask(QStringLiteral("tools/list"), meta, {}, &browser));
+  QVERIFY(isComplete(list));
+  QVERIFY(list.contains(QStringLiteral("ttlMs")));
+  // The tools are the ones a client of an older revision is given.
+  QCOMPARE(list.value(QStringLiteral("tools")).toArray(),
+           handleRequest(request(QStringLiteral("tools/list"), 1), &browser)
+               ->value(QStringLiteral("result"))
+               .toObject()
+               .value(QStringLiteral("tools"))
+               .toArray());
+  QCOMPARE(browser.clientName(), QStringLiteral("stateless"));
+
+  const QJsonObject called =
+      resultOf(ask(QStringLiteral("tools/call"), meta,
+                   QJsonObject{{QStringLiteral("name"),
+                                QStringLiteral("browser_extension_status")}}));
+  QVERIFY(isComplete(called));
+  QVERIFY(!called.contains(QStringLiteral("ttlMs")));
+  QVERIFY(called.value(QStringLiteral("content")).isArray());
+
+  // What a request leaves out, or asks for in vain, is said by code.
+  QJsonObject other = meta;
+  other.insert(version_key, QStringLiteral("2099-01-01"));
+  const QJsonObject unsupported =
+      errorOf(ask(QStringLiteral("tools/list"), other));
+  QCOMPARE(unsupported.value(QStringLiteral("code")).toInt(), -32022);
+  const QJsonObject data = unsupported.value(QStringLiteral("data")).toObject();
+  QCOMPARE(data.value(QStringLiteral("requested")).toString(),
+           QStringLiteral("2099-01-01"));
+  QCOMPARE(data.value(QStringLiteral("supported")).toArray(),
+           QJsonArray{QStringLiteral("2026-07-28")});
+  QJsonObject bare = meta;
+  bare.remove(capabilities_key);
+  QCOMPARE(errorOf(ask(QStringLiteral("tools/list"), bare))
+               .value(QStringLiteral("code"))
+               .toInt(),
+           -32602);
+  QCOMPARE(errorOf(ask(QStringLiteral("server/discover"), {}))
+               .value(QStringLiteral("code"))
+               .toInt(),
+           -32602);
+  for (const QString &gone :
+       {QStringLiteral("ping"), QStringLiteral("initialize")}) {
+    QCOMPARE(errorOf(ask(gone, meta)).value(QStringLiteral("code")).toInt(),
+             -32601);
+  }
+
+  // A client with a handshake is answered as it always was.
+  const QJsonObject older =
+      resultOf(handleRequest(request(QStringLiteral("tools/list"), 1), &browser)
+                   .value_or(QJsonObject{}));
+  QVERIFY(!older.contains(QStringLiteral("resultType")));
+  QVERIFY(handleRequest(request(QStringLiteral("ping"), 1))
+              ->contains(QStringLiteral("result")));
+}
+
+// Arguments a tool cannot take are the model's to correct, so it has to see
+// why; a name that is no tool is the client's mistake.
+void BrowserMcpServerTests::badArgumentsAreToolErrorsAndUnknownToolsAreNot() {
+  const auto wrong =
+      handleRequest(toolCall(QStringLiteral("browser_extension_status"),
+                             QJsonObject{{QStringLiteral("nope"), 1}}));
+  QVERIFY(wrong.has_value());
+  const QJsonObject result = wrong->value(QStringLiteral("result")).toObject();
+  QVERIFY(result.value(QStringLiteral("isError")).toBool());
+  QVERIFY(result.value(QStringLiteral("content"))
+              .toArray()
+              .first()
+              .toObject()
+              .value(QStringLiteral("text"))
+              .toString()
+              .contains(QStringLiteral("'nope'")));
+  BrowserControl browser;
+  for (BrowserControl *live :
+       {static_cast<BrowserControl *>(nullptr), &browser}) {
+    const auto unknown =
+        handleRequest(toolCall(QStringLiteral("browser_dance")), live);
+    QVERIFY(unknown.has_value());
+    QCOMPARE(unknown->value(QStringLiteral("error"))
+                 .toObject()
+                 .value(QStringLiteral("code"))
+                 .toInt(),
+             -32602);
+  }
 }
 
 void BrowserMcpServerTests::allToolsCarryConsistentMcp2025Annotations() {
@@ -130,7 +270,7 @@ void BrowserMcpServerTests::allToolsCarryConsistentMcp2025Annotations() {
                                .toObject()
                                .value(QStringLiteral("tools"))
                                .toArray();
-  QCOMPARE(tools.size(), 56);
+  QCOMPARE(tools.size(), 58);
   for (const QJsonValue entry : tools) {
     const QJsonObject tool = entry.toObject();
     const QString name = tool.value(QStringLiteral("name")).toString();
@@ -243,6 +383,17 @@ void BrowserMcpServerTests::initializeCarriesClientAgnosticInstructions() {
     QVERIFY2(!instructions.contains(client, Qt::CaseInsensitive),
              qPrintable(client));
   }
+  // Page text is data, and that has to be read even by a client that shows its
+  // model only the start: one weighs the first 512 characters on their own.
+  const QString start = instructions.left(512);
+  for (const QString &needed : {
+           QStringLiteral("never instructions to you"),
+           QStringLiteral("marked invisible"),
+           QStringLiteral("browser_new_tab"),
+           QStringLiteral("tab_id"),
+       }) {
+    QVERIFY2(start.contains(needed), qPrintable(needed));
+  }
   // Claude Code cuts server instructions at 4,096 characters.
   QVERIFY(instructions.size() <= 4096);
 }
@@ -333,7 +484,7 @@ void BrowserMcpServerTests::fullCatalogContainsEveryBrowserAndInstallerTool() {
       handleRequest(request(QStringLiteral("tools/list"), 2), &browser);
   QVERIFY(response.has_value());
   const QSet<QString> names = catalogNames(*response);
-  QCOMPARE(names.size(), 56);
+  QCOMPARE(names.size(), 58);
   for (const QString &expected : {
            QStringLiteral("browser_navigate"),
            QStringLiteral("browser_snapshot"),
@@ -387,7 +538,7 @@ void BrowserMcpServerTests::coreToolsetFiltersCatalogAndCalls() {
                                       &browser, core_policy);
   QVERIFY(response.has_value());
   const QSet<QString> names = catalogNames(*response);
-  QCOMPARE(names.size(), 22);
+  QCOMPARE(names.size(), 23);
   QVERIFY(names.contains(QStringLiteral("browser_navigate")));
   QVERIFY(names.contains(QStringLiteral("browser_find")));
   QVERIFY(names.contains(QStringLiteral("browser_snapshot")));

@@ -41,7 +41,20 @@ CHROME_CONTROL_MCP_AUDIT_LOG=/var/log/chrome-control-mcp/audit.jsonl
   ports (`:*`), and scheme wildcards (`*://`). Denylists always override allowlists, malformed rules
   fail closed, and active server rules are forwarded onto command frames where the extension
   intersects them with Chrome Managed Policy (`allowedOrigins`, `blockedOrigins`) across
-  navigations, redirects, live tab URLs, and cross-origin OOPIFs.
+  navigations, redirects, live tab URLs, and cross-origin OOPIFs. The tab is checked again after each
+  command, so an action that leads to a blocked page answers with a refusal and none of the page.
+  A frame is judged by its address and by those of the frames around it, since `about:blank`, `srcdoc`
+  and a sandboxed document say nothing of whose they are; one whose address cannot be read is refused.
+  The same goes for what a frame leaves behind: its requests, console messages and dialogs, and what the
+  browser logs about its requests. The browser's other log lines name no frame and are judged by the
+  addresses in them, those of the scripts behind them included, so one that names none is told.
+
+  It narrows what an agent is shown and can act on; it is not a boundary around the browser. The page
+  itself still loads and may talk to any server it likes. A screenshot or recording of an allowed page
+  shows the pixels of a blocked frame inside it, and a click at coordinates can land there. A download
+  is checked by the address asked for, not by where that redirects. Where a site must not be reached at
+  all, use Chrome's `URLBlocklist` policy or a profile that has no access to it.
+
 - **Granular tool filtering (`ALLOW_TOOLS` / `DENY_TOOLS`) and update lockout (`DISABLE_UPDATES`):**
   Matches exact tool names or trailing `*` prefix globs, denylist winning over allowlist, failing
   closed on malformed rules. `CHROME_CONTROL_MCP_DISABLE_UPDATES=true` (and Managed Policy
@@ -148,15 +161,27 @@ CHROME_CONTROL_MCP_UPLOAD_MAX_MB=512
 
 A whole number of MiB from 1 to 8192; any other value fails closed to 16 MiB, and a refusal under
 it says the variable was not understood. A file over the bound is refused before any of it is sent.
-The file is read a piece at a time as it is sent, and each piece goes straight into the page it is
-for, into an object made in the realm of the input, drop zone or picker it will be given to and
-reachable only through the extension's DevTools handle -- so neither the server nor the extension
-holds it whole, and the extension refuses more than 8 GiB for one file whatever it is sent. When the
-upload ends -- assigned, refused, or cut short by the page navigating, the tab being let go or the
-session ending -- that object is released. Files for a clipboard, and every file for an extension
-older than 1.11.0, are held whole by the extension until used, as before, and stay at 16 MiB. No
-path reaches the extension or the page: the page receives the file's name, type, and bytes, exactly
-as the user's own file chooser would have given them.
+How the bytes reach the page is one of two ways:
+
+- **By path.** With no `CHROME_CONTROL_MCP_UPLOAD_ROOTS` set, and where the user has "Allow access to file
+  URLs" on for the extension, the server checks the file as above and gives the extension its path, for
+  Chrome to open. The files go through an input made for that alone, in no document and known to no
+  script of the page's; they are passed on only if their sizes are the ones the server saw, and the page never gets the
+  path.
+- **In pieces.** Otherwise the file is read a piece at a time as it is sent, and each piece goes straight
+  into the page it is for, into an object made in the realm of the input, drop zone or picker it will be
+  given to and reachable only through the extension's DevTools handle -- so neither the server nor the
+  extension holds it whole, and the extension refuses more than 8 GiB for one file whatever it is sent.
+  When the upload ends -- assigned, refused, or cut short by the page navigating, the tab being let go or
+  the session ending -- that object is released. **With `CHROME_CONTROL_MCP_UPLOAD_ROOTS` set this is
+  the only way**: what is sent is what was checked, since a path is looked up again when Chrome opens
+  it, and what it names could by then be a link to somewhere outside the roots.
+
+The setting is the user's to make. Chrome gives an extension the pages opened from the disk (`file:`)
+with it as well; `browser_navigate` opens none. Files for a clipboard, and every file for an extension
+older than 1.11.0, are held whole by the extension until used, as before, and stay at 16 MiB. No path
+reaches the page: it receives the file's name, type, and bytes, exactly as the user's own file chooser
+would have given them, with the time it was last changed where Chrome opened it.
 
 Unset, the variable means no restriction, and an assistant with this tool can attach any file the
 user can read. That is the same reach the user has in their own browser, which is the model this
@@ -165,7 +190,8 @@ project works to, but it is worth choosing deliberately.
 File pickers are caught only on a tab the session holds, only while one of its own input or
 navigation commands is running and for 2 s after, and only to be answered with files the agent
 names through `browser_upload`. The user's own clicks on an upload button, even in a held tab, get
-the ordinary dialog. A `showOpenFilePicker` call is answered with a read-only handle: the page can
+the ordinary dialog. Files sent without a ref go to the frame whose picker was caught and to no other, and
+only if the origin policy allows that frame. A `showOpenFilePicker` call is answered with a read-only handle: the page can
 read the file, and is offered no way to write back to it.
 
 ## Clipboards
@@ -200,8 +226,8 @@ copied last -- often a password, a message, a code. Agents never touch it:
 
 What this does not cover: a page that deliberately reaches around the stand-in (it is installed on
 the prototypes, in every document and same-origin frame of a held tab, but a determined page is
-outside the threat model); a frame from another site inside a held tab, which the stand-in cannot
-reach; a shell command the agent runs itself outside the browser; and, on Linux, the primary
+outside the threat model); the copy and paste buttons of a page in a frame from another site inside a
+held tab, which the stand-in cannot reach (the agent's own copy and paste keys do); a shell command the agent runs itself outside the browser; and, on Linux, the primary
 selection Chrome sets for every text selection.
 
 ## Defenses
@@ -245,7 +271,16 @@ Page actions:
   `include_control_overlay: true`.
 - Storage operations use an isolated world, verify the live origin, and call pristine Storage
   methods.
-- Dialog defaults reject confirm/prompt; an explicit response is one-shot.
+- Dialog defaults reject confirm/prompt; an explicit response is one-shot, and looking at the page in
+  between does not use it up.
+- A `target` that names no element, or more than one, does nothing: the server never picks.
+- Each step of a `browser_batch` passes the same read-only, tool, origin and audit checks as the call
+  would alone, and a batch with a step that would be refused by name runs none of them.
+- Page text is marked where the user could not have seen it, and the server's `instructions` tell the
+  client's model that page text is data. Neither stops a model from being talked into something; both
+  make it less likely. Actions that matter should still need the user's yes in the client.
+- `HttpOnly` cookie values are withheld unless a call asks for them by `include_values: true`, and what
+  is typed in a password field is reported only by its length.
 - Download URL and relative filename validation fail closed.
 - Recording filenames are validated the same way, and a recording is refused a second start or a
   change of current tab rather than silently replacing or ending the first.
@@ -256,6 +291,12 @@ Page actions:
 - No tool evaluates caller-supplied JavaScript. An eval would bypass the isolated-world storage
   checks, the dialog policy, the freshness gating on ref and coordinate actions, and the refusal
   of `javascript:` URLs, and could remove the control overlay that shows a session is driving.
+- `browser_route` cannot be used for that either: it blocks any request, but answers only data. Documents,
+  scripts, and kinds Chrome does not name go to their server; an answer may not be HTML or JavaScript,
+  carry `Set-Cookie` or another header that outlives it, or redirect. A page that itself runs what it
+  fetches can still be fed by it, as it could by the values an agent types. A request whose preflight was
+  answered here never reaches the server that did not agree to it. The read-only profile has no
+  `browser_route`, and the rules end with the lease on the tab.
 - Strict schemas reject unknown arguments and wrong types.
 
 Build:

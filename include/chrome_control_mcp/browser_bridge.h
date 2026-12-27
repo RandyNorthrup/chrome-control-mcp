@@ -141,6 +141,15 @@ public:
   [[nodiscard]] QJsonObject previewCommand(const QString &tool,
                                            const QJsonObject &arguments) const;
 
+  /// Begin a search for the elements @p phrases describe (resolveTarget), in
+  /// the tab and frame @p arguments name. The reply's text is their refs, one a
+  /// line in that order, or its error says which phrase named none, or several.
+  [[nodiscard]] Outgoing beginLocate(const QStringList &phrases,
+                                     const QJsonObject &arguments);
+
+  /// The element @p ref names, for a person: `button "Save"`.
+  [[nodiscard]] QString describeRef(const QString &ref) const;
+
   /// Build a command frame for an internal command the model never calls:
   /// today, the upload chunks that carry a file's bytes to the extension
   /// before the upload itself names the element to assign them to. It takes
@@ -182,6 +191,9 @@ public:
   [[nodiscard]] const QJsonObject &refIndex() const;
   /// O(1) lookup of the tab id a live ref is bound to, or 0 when unknown.
   [[nodiscard]] qint64 tabForRef(const QString &ref) const;
+  /// The tab the refs in a call's arguments are bound to (ref, to_ref,
+  /// submit_ref and those of fields), 0 when they name none.
+  [[nodiscard]] qint64 tabOfRefs(const QJsonObject &arguments) const;
   /// True iff any tab's refs are stale.
   [[nodiscard]] bool refIndexStale() const;
   /// True iff @p tab_id has refs that are stale.
@@ -204,6 +216,9 @@ private:
     QByteArray outline_digest;
     int element_count{0};
     QSet<QString> last_shown_refs;
+    // The tab's last capture, whatever tool took it: what a later one is
+    // compared with to say what has changed.
+    CapturedLines look;
   };
 
   static Outgoing refuse(const QString &reason);
@@ -226,10 +241,15 @@ private:
                                   const QJsonObject &frame, Incoming &incoming);
   // Install @p capture as @p tab's refs, carrying the refs its nodes already
   // had. @p known receives the refs carried, @p had_baseline whether the tab
-  // had a snapshot of this same document to compare with.
+  // had a snapshot of this same document to compare with, and @p max_nodes
+  // caps the records read (0 for a snapshot's own cap).
   SnapshotView installSnapshot(const QJsonObject &capture, qint64 tab,
                                QSet<QString> *known, bool *had_baseline,
-                               bool build_outline = false);
+                               bool build_outline = false, int max_nodes = 0);
+  // What @p view shows that the capture before it did not, as a reply; empty
+  // when there is none to compare with, or too much has changed to list.
+  [[nodiscard]] QString changesReply(const SnapshotView &view,
+                                     qint64 tab) const;
   // Record @p shown as the tab's latest snapshot; returns the number of the
   // snapshot it repeats exactly, or 0.
   int recordSnapshot(qint64 tab, const QString &shown, int element_count);
@@ -262,6 +282,10 @@ private:
   // longer holds.
   void dropGoneTabs(const QJsonObject &frame);
   void markTabStale(qint64 tab_id);
+  /// Marks the tab a snapshot reply is about when the reply names another
+  /// document generation than the tab's baseline: what came before it is of
+  /// another page.
+  void markStaleIfReplaced(qint64 tab_id, const QJsonObject &frame);
   void markAllStale();
   // The state for @p tab_id, created clean on first use -- the one place a tab
   // starts being tracked, so no lookup elsewhere has to default-construct one.
@@ -307,6 +331,9 @@ private:
   QString outstanding_tool_;
   QJsonObject outstanding_args_;
   RefIndexMap ref_map_;
+  // The tab's capture before the one just installed; empty when there was none
+  // of the same document.
+  CapturedLines previous_look_;
   QHash<qint64, QVector<QString>> tab_refs_;
   mutable QJsonObject ref_index_cache_;
   mutable bool ref_index_dirty_{false};

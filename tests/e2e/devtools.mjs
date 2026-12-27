@@ -55,9 +55,9 @@ export async function extensionWorker(endpoint) {
   );
 }
 
-// Evaluate @p expression (awaited, returned by value) in the target at @p webSocketDebuggerUrl,
-// over a socket opened for this one call.
-export async function evaluateIn(webSocketDebuggerUrl, expression) {
+// Send one DevTools command to the target at @p webSocketDebuggerUrl, over a socket opened for this
+// one call, and return its result.
+export async function commandIn(webSocketDebuggerUrl, method, params = {}) {
   const socket = new WebSocket(webSocketDebuggerUrl);
   await new Promise((resolve, reject) => {
     socket.onopen = resolve;
@@ -66,7 +66,7 @@ export async function evaluateIn(webSocketDebuggerUrl, expression) {
   try {
     const reply = await new Promise((resolve, reject) => {
       const timer = setTimeout(
-        () => reject(new Error("DevTools evaluate timed out")),
+        () => reject(new Error(`DevTools ${method} timed out`)),
         15000,
       );
       socket.onmessage = (event) => {
@@ -76,25 +76,29 @@ export async function evaluateIn(webSocketDebuggerUrl, expression) {
           resolve(message);
         }
       };
-      socket.send(
-        JSON.stringify({
-          id: 1,
-          method: "Runtime.evaluate",
-          params: { expression, awaitPromise: true, returnByValue: true },
-        }),
-      );
+      socket.send(JSON.stringify({ id: 1, method, params }));
     });
     if (reply.error) {
       throw new Error(reply.error.message);
     }
-    if (reply.result.exceptionDetails) {
-      throw new Error(
-        reply.result.exceptionDetails.exception?.description ||
-          reply.result.exceptionDetails.text,
-      );
-    }
-    return reply.result.result.value;
+    return reply.result;
   } finally {
     socket.close();
   }
+}
+
+// Evaluate @p expression (awaited, returned by value) in the target at @p webSocketDebuggerUrl.
+export async function evaluateIn(webSocketDebuggerUrl, expression) {
+  const result = await commandIn(webSocketDebuggerUrl, "Runtime.evaluate", {
+    expression,
+    awaitPromise: true,
+    returnByValue: true,
+  });
+  if (result.exceptionDetails) {
+    throw new Error(
+      result.exceptionDetails.exception?.description ||
+        result.exceptionDetails.text,
+    );
+  }
+  return result.result.value;
 }

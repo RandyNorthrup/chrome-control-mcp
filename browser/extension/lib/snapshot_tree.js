@@ -12,7 +12,9 @@ import {
   MAX_MEDIA_NODES,
   MAX_OMITTED_FRAMES,
   MAX_TAB_URL_CHARS,
+  MIN_INLINE_FRAME_PX,
   POINTER_HANDLER_ATTRS,
+  SNAPSHOT_STYLES,
   STRUCTURAL_ROLES,
 } from "./constants.js";
 
@@ -43,14 +45,18 @@ export function indexProps(properties) {
 
 // One DOMSnapshot gives every node's backendNodeId + layout bounds in a single call,
 // so geometry is a map lookup instead of an N-round-trip DOM.getBoxModel per node.
-// captureSnapshot returns ONE document per same-process frame (main at [0], same-origin
-// iframes at [1..]); getFullAXTree stitches those same-process subframes into one tree,
-// so their nodes need geometry too. Merge EVERY document -- backendNodeId is unique
-// tab-wide, so a single map keyed by it has no cross-document collisions.
-// Insert the rounded layout box of every node in one document into `map`, keyed by backend node id.
-// Split out of buildBoundsMap so the per-document guards and the per-node loop stay individually
-// under the complexity limit; behavior is identical to the previous single nested loop.
-export function addNodeBounds(map, backendIds, nodeIndex, bounds) {
+// captureSnapshot returns ONE document per same-process frame (main at [0], the frames of its
+// site at [1..]), and their nodes need geometry too. Merge EVERY document -- backendNodeId is
+// unique to the process, so a single map keyed by it has no cross-document collisions.
+// Insert the rounded layout box of every node in one document into `map`, keyed by backend node id
+// and put where @p place says, which takes the document's own coordinates to the first document's.
+export function addNodeBounds(
+  map,
+  backendIds,
+  nodeIndex,
+  bounds,
+  place = AS_IT_IS,
+) {
   for (let i = 0; i < nodeIndex.length; i++) {
     const backend = backendIds[nodeIndex[i]];
     const b = bounds[i];
@@ -58,12 +64,193 @@ export function addNodeBounds(map, backendIds, nodeIndex, bounds) {
       continue;
     }
     map.set(backend, {
-      x: Math.round(b[0]),
-      y: Math.round(b[1]),
-      width: Math.round(b[2]),
-      height: Math.round(b[3]),
+      x: Math.round(b[0] * place.across + place.x),
+      y: Math.round(b[1] * place.down + place.y),
+      width: Math.round(b[2] * place.across),
+      height: Math.round(b[3] * place.down),
     });
   }
+}
+
+// -- frames in the page's own process ----------------------------------------
+//
+// A frame of the page's site shares its process. Its document comes back with the page's in one
+// DOMSnapshot, in coordinates of its own, and its accessibility tree not at all unless it is asked
+// for by the frame's id: getFullAXTree answers for one document.
+
+function layoutBoxOf(doc, nodeIndex) {
+  const layout = (doc && doc.layout) || {};
+  const at = (layout.nodeIndex || []).indexOf(nodeIndex);
+  const box = at < 0 ? null : (layout.bounds || [])[at];
+  return box || null;
+}
+
+function intersection(a, b) {
+  const x = Math.max(a.x, b.x);
+  const y = Math.max(a.y, b.y);
+  return {
+    x,
+    y,
+    width: Math.max(0, Math.min(a.x + a.width, b.x + b.width) - x),
+    height: Math.max(0, Math.min(a.y + a.height, b.y + b.height) - y),
+  };
+}
+
+// How a document's coordinates are taken to another's: how much larger it is drawn there, across and
+// down, and where its corner is.
+const AS_IT_IS = { x: 0, y: 0, across: 1, down: 1 };
+
+// An <iframe>'s borders and padding are taken for no more than this, both sides together. One whose
+// box is further from the size of what is in it is drawn larger or smaller than that is.
+const FRAME_EDGES_PX = 64;
+
+const DOCUMENT_NODE = 9;
+
+// Where the document of a frame stands: @p box is the <iframe>'s in the document around it, which
+// itself stands at @p around.
+function placeInFrame(doc, box, around) {
+  const [type] = (doc.nodes && doc.nodes.nodeType) || [];
+  const view = type === DOCUMENT_NODE ? layoutBoxOf(doc, 0) : null;
+  const known = view !== null && view[2] > 0 && view[3] > 0;
+  const [width, height] = known ? [view[2], view[3]] : [box[2], box[3]];
+  // Both sizes are rounded, each in its own way.
+  const edges = [box[2] - width, box[3] - height];
+  const scaled = edges.some((each) => each < -1 || each > FRAME_EDGES_PX);
+  const [left, top] = scaled ? [0, 0] : edges.map((each) => each / 2);
+  const across = around.across * (scaled ? box[2] / width : 1);
+  const down = around.down * (scaled ? box[3] / height : 1);
+  const scrolled = [doc.scrollOffsetX || 0, doc.scrollOffsetY || 0];
+  return {
+    x: around.x + (box[0] + left) * around.across - scrolled[0] * across,
+    y: around.y + (box[1] + top) * around.down - scrolled[1] * down,
+    across,
+    down,
+  };
+}
+
+// Whether an <iframe> has a box worth looking into.
+function hasRoom(box) {
+  return (
+    Boolean(box) &&
+    box[2] >= MIN_INLINE_FRAME_PX &&
+    box[3] >= MIN_INLINE_FRAME_PX
+  );
+}
+
+// The documents a capture holds besides its first, each after the one it is in:
+// { at, frameId, url, owner, shown, place, clip }. `owner` is the backendNodeId of the <iframe>.
+// `shown` says whether that has a box worth looking into; the content of one that does stands where
+// `place` puts it, and can be seen through `clip` and nowhere else.
+export function heldDocuments(snapshot) {
+  const docs = (snapshot && snapshot.documents) || [];
+  const strings = (snapshot && snapshot.strings) || [];
+  const held = [];
+  const reached = new Map([[0, { shown: true, place: AS_IT_IS, clip: null }]]);
+  // Grows as it is walked: a document's own frames follow it.
+  for (const [at, around] of reached) {
+    const nodes = (docs[at] && docs[at].nodes) || {};
+    const inside = nodes.contentDocumentIndex || {};
+    (inside.index || []).forEach((node, i) => {
+      const child = (inside.value || [])[i];
+      if (!docs[child] || reached.has(child)) {
+        return;
+      }
+      const box = around.shown ? layoutBoxOf(docs[at], node) : null;
+      const shown = hasRoom(box);
+      const entry = { shown, place: AS_IT_IS, clip: null };
+      if (shown) {
+        const { x, y, across, down } = around.place;
+        const outer = {
+          x: x + box[0] * across,
+          y: y + box[1] * down,
+          width: box[2] * across,
+          height: box[3] * down,
+        };
+        entry.place = placeInFrame(docs[child], box, around.place);
+        entry.clip = around.clip ? intersection(around.clip, outer) : outer;
+      }
+      reached.set(child, entry);
+      held.push({
+        at: child,
+        frameId: String(strings[docs[child].frameId] || ""),
+        url: String(strings[docs[child].documentURL] || ""),
+        owner: (nodes.backendNodeId || [])[node],
+        ...entry,
+      });
+    });
+  }
+  return held;
+}
+
+// @p snapshot with only the documents at @p kept, in that order, each still naming the ones inside
+// it that were kept.
+function keepDocuments(snapshot, kept) {
+  const place = new Map(kept.map((at, i) => [at, i]));
+  return {
+    ...snapshot,
+    documents: kept.map((at) => {
+      const doc = snapshot.documents[at];
+      const inside = doc && doc.nodes && doc.nodes.contentDocumentIndex;
+      if (!inside || !inside.value || inside.value.length === 0) {
+        return doc;
+      }
+      const index = [];
+      const value = [];
+      inside.value.forEach((child, i) => {
+        if (place.has(child)) {
+          index.push(inside.index[i]);
+          value.push(place.get(child));
+        }
+      });
+      return {
+        ...doc,
+        nodes: { ...doc.nodes, contentDocumentIndex: { index, value } },
+      };
+    }),
+  };
+}
+
+// @p axTree with the trees of the frames inside it hung under the nodes of the <iframe>s that hold
+// them. @p frames is [{ owner, tree }], a frame after the one it is in. Node ids are numbered per
+// document, so each tree's are made its own first. One whose <iframe> has no node is left out.
+export function withFrameTrees(axTree, frames) {
+  if (frames.length === 0) {
+    return axTree;
+  }
+  const nodes = [...((axTree && axTree.nodes) || [])];
+  const byElement = new Map();
+  const index = (from) => {
+    for (let i = from; i < nodes.length; i += 1) {
+      const backend = nodes[i].backendDOMNodeId;
+      if (typeof backend === "number" && !byElement.has(backend)) {
+        byElement.set(backend, i);
+      }
+    }
+  };
+  index(0);
+  frames.forEach(({ owner, tree }, n) => {
+    const holder = byElement.get(owner);
+    const [root] = axRootsOf(tree.nodes);
+    if (holder === undefined || !root) {
+      return;
+    }
+    const own = (id) => n + ":" + id;
+    const from = nodes.length;
+    for (const node of tree.nodes) {
+      nodes.push({
+        ...node,
+        nodeId: own(node.nodeId),
+        parentId: node === root ? nodes[holder].nodeId : own(node.parentId),
+        childIds: (node.childIds || []).map(own),
+      });
+    }
+    nodes[holder] = {
+      ...nodes[holder],
+      childIds: [...(nodes[holder].childIds || []), own(root.nodeId)],
+    };
+    index(from);
+  });
+  return { ...axTree, nodes };
 }
 
 // Whether a node carries one of the pointer handler attributes above. Attributes arrive as a
@@ -95,8 +282,8 @@ export function hasPointerHandlerAttr(attributes, strings, handlerAttrIndices) {
 }
 
 // The node indices in one document whose computed cursor is "pointer". Styles arrive parallel
-// to layout.nodeIndex, one array per node in the order captureSnapshot was asked for them --
-// "cursor" is the only one asked for, so it is always element 0.
+// to layout.nodeIndex, one array per node in the order of SNAPSHOT_STYLES, whose first is
+// "cursor".
 export function pointerNodesOfDocument(doc, pointerStringIndices) {
   const pointerNodes = new Set();
   if (pointerStringIndices.size === 0) {
@@ -206,9 +393,12 @@ export function buildActionableMap(snapshot) {
 export function buildBoundsMap(snapshot) {
   const map = new Map();
   const documents = (snapshot && snapshot.documents) || [];
-  for (const doc of documents) {
+  const places = new Map(
+    heldDocuments(snapshot).map(({ at, place }) => [at, place]),
+  );
+  documents.forEach((doc, at) => {
     if (!doc || !doc.nodes || !doc.layout) {
-      continue;
+      return;
     }
     const layout = doc.layout;
     addNodeBounds(
@@ -216,9 +406,319 @@ export function buildBoundsMap(snapshot) {
       doc.nodes.backendNodeId || [],
       layout.nodeIndex || [],
       layout.bounds || [],
+      places.get(at),
     );
-  }
+  });
   return map;
+}
+
+// -- text a person cannot see ------------------------------------------------
+//
+// The accessibility tree leaves out what display and visibility hide, and nothing else: words at
+// opacity 0, in a font of no size, in the color of their background, clipped away or parked far
+// off the page are all in it. They are how a page speaks to an agent behind its user's back, so
+// each is marked for what it is. Marked rather than dropped: a section that fades in on scroll and
+// a label written for screen readers are hidden the same way, and are worth reading.
+
+const STYLE_OPACITY = SNAPSHOT_STYLES.indexOf("opacity");
+const STYLE_FONT_SIZE = SNAPSHOT_STYLES.indexOf("font-size");
+const STYLE_COLOR = SNAPSHOT_STYLES.indexOf("color");
+const STYLE_BACKGROUND = SNAPSHOT_STYLES.indexOf("background-color");
+const STYLE_IMAGE = SNAPSHOT_STYLES.indexOf("background-image");
+const STYLE_CLIP_PATH = SNAPSHOT_STYLES.indexOf("clip-path");
+const STYLE_OVERFLOW = SNAPSHOT_STYLES.indexOf("overflow-y");
+const STYLE_SCHEME = SNAPSHOT_STYLES.indexOf("color-scheme");
+
+const DOM_TEXT_NODE = 3;
+const CLIPPED_AWAY =
+  /^(?:inset\((?:[5-9]\d|100)(?:\.\d+)?%|(?:circle|ellipse)\(0|polygon\(0(?:px|%)? 0(?:px|%)?, 0(?:px|%)? 0(?:px|%)?, 0)/;
+const PAINTED_TAGS = new Set(["img", "video", "canvas", "svg", "picture"]);
+// Left of the page by this much is parked out of reach, not merely overhanging an edge.
+const PARKED_LEFT_PX = -1000;
+// Channels this close (of 255) are one color to the eye.
+const SAME_COLOR_DISTANCE = 8;
+
+// "rgb(1, 2, 3)" or "rgba(1, 2, 3, 0.5)" as [r, g, b, a], or null for any other notation.
+export function parseRgb(text) {
+  const m =
+    /^rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)(?:[,/\s]+([\d.]+))?\s*\)$/.exec(
+      String(text || ""),
+    );
+  return m
+    ? [
+        Number(m[1]),
+        Number(m[2]),
+        Number(m[3]),
+        m[4] === undefined ? 1 : Number(m[4]),
+      ]
+    : null;
+}
+
+function sameColor(a, b) {
+  return (
+    Math.abs(a[0] - b[0]) <= SAME_COLOR_DISTANCE &&
+    Math.abs(a[1] - b[1]) <= SAME_COLOR_DISTANCE &&
+    Math.abs(a[2] - b[2]) <= SAME_COLOR_DISTANCE
+  );
+}
+
+function boxHoldsCenterOf(outer, inner) {
+  const x = inner[0] + inner[2] / 2;
+  const y = inner[1] + inner[3] / 2;
+  return (
+    x >= outer[0] &&
+    x <= outer[0] + outer[2] &&
+    y >= outer[1] &&
+    y <= outer[1] + outer[3]
+  );
+}
+
+const PAGE_WHITE = [255, 255, 255, 1];
+
+// The color behind an element's own text: its background, or what was @p behind it when it has
+// none. Null when an image or a translucent layer makes the color anyone's guess.
+function backgroundUnder(style, strings, behind) {
+  const image = strings[style[STYLE_IMAGE]];
+  if (image && image !== "none") {
+    return null;
+  }
+  const color = parseRgb(strings[style[STYLE_BACKGROUND]]);
+  if (!color) {
+    return null;
+  }
+  if (color[3] === 0) {
+    return behind;
+  }
+  return color[3] === 1 ? color : null;
+}
+
+function hidesItsText(style, strings, box) {
+  return (
+    strings[style[STYLE_OPACITY]] === "0" ||
+    CLIPPED_AWAY.test(strings[style[STYLE_CLIP_PATH]] || "") ||
+    (box !== null &&
+      (box[2] <= 1 || box[3] <= 1) &&
+      strings[style[STYLE_OVERFLOW]] !== "visible")
+  );
+}
+
+// Whether text in the color of its background is in plain sight after all: something else is
+// painted where it stands, such as the picture beside a white heading laid over it. An element
+// that holds the text does not count, for its paint is what the nearest background covers.
+function showsOverPaint({ i, box, ink }, painters, parents) {
+  const holders = new Set();
+  for (let up = parents[i]; up >= 0 && !holders.has(up); up = parents[up]) {
+    holders.add(up);
+  }
+  return painters.some(
+    (p) =>
+      !holders.has(p.i) &&
+      boxHoldsCenterOf(p.box, box) &&
+      (p.color === null || (ink[3] !== 0 && !sameColor(ink, p.color))),
+  );
+}
+
+// Add the backendNodeIds of one document's invisible text nodes, and of the elements all of whose
+// text is invisible, to @p out. Nodes arrive parents first, so one pass down carries what an
+// ancestor decides -- hidden already; clipping or scrolling, where a box above or left of the
+// page is scrolled away rather than parked; the color behind -- and one pass up counts. @p canvas
+// is the color behind the whole document, null when that is not known, and @p unseenFrame says that
+// nobody can see the frame it is in. An <iframe> nobody can see is added for what it holds.
+function addInvisibleNodes(doc, strings, out, canvas, unseenFrame) {
+  const nodes = (doc && doc.nodes) || {};
+  const layout = (doc && doc.layout) || {};
+  const ids = nodes.backendNodeId || [];
+  const parents = nodes.parentIndex || [];
+  const types = nodes.nodeType || [];
+  const names = nodes.nodeName || [];
+  const styles = layout.styles || [];
+  const bounds = layout.bounds || [];
+  const count = ids.length;
+  const layoutOf = new Int32Array(count).fill(-1);
+  (layout.nodeIndex || []).forEach((node, at) => {
+    if (layoutOf[node] === -1) {
+      layoutOf[node] = at; // a node's first box is its principal one
+    }
+  });
+  const hidden = new Uint8Array(count);
+  if (unseenFrame) {
+    hidden[0] = 1; // the document's own node, which every other is under
+  }
+  const clips = new Uint8Array(count);
+  const styled = new Uint8Array(count);
+  const behind = new Array(count).fill(null);
+  const texts = new Int32Array(count);
+  const unseen = new Int32Array(count);
+  const painters = [];
+  const camouflaged = [];
+  const parentOf = (i) => (parents[i] >= 0 && parents[i] < i ? parents[i] : -1);
+  const parked = (i, box) =>
+    !clips[i] && (box[0] + box[2] <= PARKED_LEFT_PX || box[1] + box[3] <= 0);
+  for (let i = 0; i < count; i += 1) {
+    const parent = parentOf(i);
+    if (parent >= 0) {
+      hidden[i] = hidden[parent];
+      clips[i] = clips[parent];
+      styled[i] = styled[parent];
+      behind[i] = behind[parent];
+    }
+    const at = layoutOf[i];
+    const style = at < 0 ? null : styles[at];
+    if (!style || style.length < SNAPSHOT_STYLES.length) {
+      continue;
+    }
+    const box = bounds[at] || null;
+    if (types[i] === DOM_TEXT_NODE) {
+      if (!box) {
+        continue;
+      }
+      texts[i] = 1;
+      if (
+        hidden[i] ||
+        parked(i, box) ||
+        strings[style[STYLE_FONT_SIZE]] === "0px"
+      ) {
+        unseen[i] = 1;
+        continue;
+      }
+      const ink = parseRgb(strings[style[STYLE_COLOR]]);
+      if (behind[i] && ink && (ink[3] === 0 || sameColor(ink, behind[i]))) {
+        camouflaged.push({ i, box, ink });
+      }
+      continue;
+    }
+    if (hidesItsText(style, strings, box)) {
+      hidden[i] = 1;
+    }
+    if (!styled[i]) {
+      // The page's own canvas is white, unless the page follows a dark color scheme.
+      styled[i] = 1;
+      behind[i] = /dark/.test(strings[style[STYLE_SCHEME]] || "")
+        ? null
+        : canvas;
+    }
+    const under = behind[i];
+    behind[i] = backgroundUnder(style, strings, under);
+    const tag = String(strings[names[i]] || "").toLowerCase();
+    if (
+      (tag === "iframe" || tag === "frame") &&
+      box &&
+      (hidden[i] || parked(i, box)) &&
+      ids[i] !== undefined
+    ) {
+      out.add(ids[i]);
+    }
+    // What lies above or left of the page's own scroller, <html> or <body>, cannot be reached.
+    if (
+      strings[style[STYLE_OVERFLOW]] !== "visible" &&
+      tag !== "html" &&
+      tag !== "body"
+    ) {
+      clips[i] = 1;
+    }
+    if (box && (PAINTED_TAGS.has(tag) || behind[i] !== under)) {
+      painters.push({
+        i,
+        box,
+        color: PAINTED_TAGS.has(tag) ? null : behind[i],
+      });
+    }
+  }
+  for (const text of camouflaged) {
+    if (!showsOverPaint(text, painters, parents)) {
+      unseen[text.i] = 1;
+    }
+  }
+  for (let i = count - 1; i >= 0; i -= 1) {
+    if (texts[i] > 0 && texts[i] === unseen[i] && ids[i] !== undefined) {
+      out.add(ids[i]);
+    }
+    const parent = parentOf(i);
+    if (parent >= 0) {
+      texts[parent] += texts[i];
+      unseen[parent] += unseen[i];
+    }
+  }
+}
+
+// @p framed says that the first document is a frame's too, not the page itself. A frame that paints
+// no background shows what the page around it has there.
+export function buildInvisibleSet(snapshot, framed = false) {
+  const out = new Set();
+  const strings = (snapshot && snapshot.strings) || [];
+  const docs = (snapshot && snapshot.documents) || [];
+  if (docs.length > 0) {
+    addInvisibleNodes(docs[0], strings, out, framed ? null : PAGE_WHITE, false);
+  }
+  // Each after the one it is in, so what hides its frame is known.
+  for (const { at, owner, shown } of heldDocuments(snapshot)) {
+    addInvisibleNodes(docs[at], strings, out, null, !shown || out.has(owner));
+  }
+  return out;
+}
+
+// Whether the <iframe> with the backendNodeId @p owner, one of those in a capture, has room for anyone
+// to see what is in it. One in a frame that has none itself is in buildInvisibleSet.
+export function holderHasRoom(snapshot, owner) {
+  const docs = (snapshot && snapshot.documents) || [];
+  const idsIn = (doc) => (doc && doc.nodes && doc.nodes.backendNodeId) || [];
+  const at = docs.findIndex((doc) => idsIn(doc).includes(owner));
+  if (at < 0) {
+    return true; // nothing is known against it
+  }
+  return hasRoom(layoutBoxOf(docs[at], idsIn(docs[at]).indexOf(owner)));
+}
+
+// -- frames the origin policy denies -----------------------------------------
+//
+// A frame of the page's own site shares its process, so its document comes back with the page's in
+// one capture. @p isDenied (given a url) says which may not be shown; a frame inside a denied one
+// goes with it, since about:blank and srcdoc say nothing about whose they are.
+export function withoutDeniedDocuments(snapshot, axTree, isDenied) {
+  const docs = (snapshot && snapshot.documents) || [];
+  const strings = (snapshot && snapshot.strings) || [];
+  const parentOf = new Map();
+  docs.forEach((doc, at) => {
+    const held = doc && doc.nodes && doc.nodes.contentDocumentIndex;
+    for (const child of (held && held.value) || []) {
+      parentOf.set(child, at);
+    }
+  });
+  const denied = new Set();
+  docs.forEach((doc, at) => {
+    if (
+      at > 0 &&
+      (denied.has(parentOf.get(at)) || isDenied(strings[doc.documentURL]))
+    ) {
+      denied.add(at);
+    }
+  });
+  if (denied.size === 0) {
+    return { snapshot, axTree, dropped: 0 };
+  }
+  const gone = new Set();
+  for (const at of denied) {
+    for (const id of (docs[at].nodes && docs[at].nodes.backendNodeId) || []) {
+      gone.add(id);
+    }
+  }
+  // Parents precede their children in the tree Chrome returns, so one pass takes a whole branch.
+  const cut = new Set();
+  const nodes = ((axTree && axTree.nodes) || []).filter((node) => {
+    if (gone.has(node.backendDOMNodeId) || cut.has(node.parentId)) {
+      cut.add(node.nodeId);
+      return false;
+    }
+    return true;
+  });
+  return {
+    snapshot: keepDocuments(
+      snapshot,
+      docs.map((_doc, at) => at).filter((at) => !denied.has(at)),
+    ),
+    axTree: { ...axTree, nodes },
+    dropped: denied.size,
+  };
 }
 
 // Extract non-empty `placeholder` attributes from DOMSnapshot keyed by backendNodeId so inputs
@@ -299,12 +799,27 @@ export function buildHrefMap(snapshot) {
   }
   return map;
 }
-// first; a same-process subframe's layout boxes are in its own document's coordinates, so only
-// these can be compared with the viewport.
-export function mainDocumentBackends(snapshot) {
-  const doc = snapshot && snapshot.documents && snapshot.documents[0];
-  const ids = doc && doc.nodes && doc.nodes.backendNodeId;
-  return new Set(Array.isArray(ids) ? ids : []);
+// The elements whose place in the first document's coordinates is known, which is where the viewport
+// is: that document's own, and those of the frames shown in it. Each with what it is seen through,
+// the box of its frame, or null for the first document's.
+export function placedBackends(snapshot) {
+  const placed = new Map();
+  const add = (at, clip) => {
+    const doc = snapshot.documents[at];
+    const ids = doc && doc.nodes && doc.nodes.backendNodeId;
+    for (const id of Array.isArray(ids) ? ids : []) {
+      placed.set(id, clip);
+    }
+  };
+  if (snapshot && snapshot.documents) {
+    add(0, null);
+    for (const { at, shown, clip } of heldDocuments(snapshot)) {
+      if (shown) {
+        add(at, clip);
+      }
+    }
+  }
+  return placed;
 }
 
 // The part of the main document on screen, in its own (CSS px) coordinates: the layout viewport's
@@ -318,20 +833,16 @@ export function visibleRect(state) {
   };
 }
 
-// Mark every main-document record wholly outside the visible rect. A record with no box, or from a
-// subframe, says nothing about where it is and is left unmarked -- read as on screen.
-export function markOffscreen(nodes, mainBackends, rect) {
+// Mark every record wholly outside the visible rect, or scrolled out of the frame it is in. A record
+// with no box, or whose place is not known (see placedBackends), is left unmarked -- read as on
+// screen.
+export function markOffscreen(nodes, placed, rect) {
   for (const rec of nodes) {
     const box = rec.bounds;
-    if (!box || !mainBackends.has(rec.backendNodeId)) {
+    if (!box || !placed.has(rec.backendNodeId)) {
       continue;
     }
-    if (
-      box.x + box.width <= rect.x ||
-      box.x >= rect.x + rect.width ||
-      box.y + box.height <= rect.y ||
-      box.y >= rect.y + rect.height
-    ) {
+    if (!boxInView(box, rect, placed.get(rec.backendNodeId))) {
       rec.offscreen = true;
     }
   }
@@ -449,6 +960,7 @@ export function axNodeToCapture(
   wiredByBackend,
   placeholderByBackend = null,
   hrefByBackend = null,
+  invisible = null,
 ) {
   if (node.ignored) {
     return null;
@@ -498,6 +1010,9 @@ export function axNodeToCapture(
     interactable,
     visible: true,
   };
+  if (!interactable && name && invisible && invisible.has(backend)) {
+    rec.invisible = true;
+  }
   if (wired !== null) {
     // Why this one carries a ref when its role says "generic". The renderer whitelists the
     // three values; it is never shown as free text.
@@ -569,12 +1084,19 @@ function boxIntersectsRect(box, rect) {
   );
 }
 
+// Whether any of @p box is inside @p rect, seen through @p clip when there is one.
+function boxInView(box, rect, clip) {
+  return clip
+    ? boxIntersectsRect(box, intersection(clip, rect))
+    : boxIntersectsRect(box, rect);
+}
+
 // Classify one AX node's viewport visibility for budget prioritization:
 // 2 = directly bounded on-screen, 1 = unbounded child of an on-screen ancestor, 0 = off-screen.
 function nodeViewportTier(
   node,
   boundsByBackend,
-  mainBackends,
+  placed,
   rect,
   ancestorOnscreen,
 ) {
@@ -584,8 +1106,8 @@ function nodeViewportTier(
   const backend =
     typeof node.backendDOMNodeId === "number" ? node.backendDOMNodeId : null;
   const box = backend === null ? null : boundsByBackend.get(backend);
-  if (box && (!mainBackends || mainBackends.has(backend))) {
-    const inside = boxIntersectsRect(box, rect);
+  if (box && (!placed || placed.has(backend))) {
+    const inside = boxInView(box, rect, placed ? placed.get(backend) : null);
     return { tier: inside ? 2 : 0, onscreen: inside };
   }
   return {
@@ -594,7 +1116,7 @@ function nodeViewportTier(
   };
 }
 
-// Mark one node and its kept-ancestor chain as selected, up to MAX_CAPTURE_NODES.
+// Mark one node and its kept-ancestor chain as selected, up to the budget remaining.
 function selectWithAncestors(idx, parentIndices, selected, remaining) {
   const chain = [];
   for (let cur = idx; cur >= 0 && !selected[cur]; cur = parentIndices[cur]) {
@@ -607,13 +1129,19 @@ function selectWithAncestors(idx, parentIndices, selected, remaining) {
   return take;
 }
 
-// Select up to MAX_CAPTURE_NODES records from `all`, prioritizing directly on-screen elements
+// Select up to @p cap records from `all`, prioritizing directly on-screen elements
 // (and their ancestor containers) first so visible controls are never truncated away on large
 // pages, then filling any remaining budget in document order. Recomputes exact kept-ancestor
 // depths so C++ rawParents never nests siblings under one another.
-function finalizeCapturedNodes(all, parentIndices, tiers, prioritizeViewport) {
+function finalizeCapturedNodes(
+  all,
+  parentIndices,
+  tiers,
+  prioritizeViewport,
+  cap,
+) {
   const n = all.length;
-  if (n <= MAX_CAPTURE_NODES) {
+  if (n <= cap) {
     const depthOf = new Int32Array(n);
     for (let i = 0; i < n; i += 1) {
       const p = parentIndices[i];
@@ -627,19 +1155,14 @@ function finalizeCapturedNodes(all, parentIndices, tiers, prioritizeViewport) {
   let count = 0;
   if (prioritizeViewport) {
     for (let targetTier = 2; targetTier >= 1; targetTier -= 1) {
-      for (let i = 0; i < n && count < MAX_CAPTURE_NODES; i += 1) {
+      for (let i = 0; i < n && count < cap; i += 1) {
         if (tiers[i] === targetTier && !selected[i]) {
-          count += selectWithAncestors(
-            i,
-            parentIndices,
-            selected,
-            MAX_CAPTURE_NODES - count,
-          );
+          count += selectWithAncestors(i, parentIndices, selected, cap - count);
         }
       }
     }
   }
-  for (let i = 0; i < n && count < MAX_CAPTURE_NODES; i += 1) {
+  for (let i = 0; i < n && count < cap; i += 1) {
     if (!selected[i]) {
       selected[i] = 1;
       count += 1;
@@ -663,9 +1186,21 @@ function finalizeCapturedNodes(all, parentIndices, tiers, prioritizeViewport) {
   return out;
 }
 
+// Whether @p rec is only the text of the control it stands in, whose name already says it: a
+// quarter of a large page's records, sent and read for nothing.
+function repeatsControlName(rec, parent) {
+  return (
+    rec.role === "statictext" &&
+    !rec.interactable &&
+    Boolean(parent) &&
+    parent.interactable &&
+    parent.name === rec.name
+  );
+}
+
 // Depth-first walk of the seeded roots, emitting capture records in document order with exact
 // kept-ancestor depths. When a viewport rect is provided, the walk scans up to `maxVisits` nodes
-// before capping to MAX_CAPTURE_NODES so visible elements late in DOM order (e.g. a sidebar filter
+// before capping to options.maxNodes (MAX_CAPTURE_NODES unless told otherwise) so visible elements late in DOM order (e.g. a sidebar filter
 // box on a long docs page) are never dropped ahead of off-screen content.
 export function walkAxTree(
   roots,
@@ -675,22 +1210,24 @@ export function walkAxTree(
   viewport = null,
   placeholderByBackend = null,
   hrefByBackend = null,
+  options = null,
 ) {
+  const cap = (options && options.maxNodes) || MAX_CAPTURE_NODES;
+  const invisible = (options && options.invisible) || null;
   const all = [];
   const parentIndices = [];
   const tiers = [];
   const seen = new Set();
   const stack = [];
   const rect = viewport && viewport.rect ? viewport.rect : null;
-  const mainBackends =
-    viewport && viewport.mainBackends ? viewport.mainBackends : null;
+  const placed = viewport && viewport.placed ? viewport.placed : null;
   for (let i = roots.length - 1; i >= 0; i -= 1) {
     stack.push({ node: roots[i], parentIdx: -1, ancestorOnscreen: null });
   }
   let visited = 0;
-  const maxVisits = 30 * MAX_CAPTURE_NODES;
+  const maxVisits = Math.max(30 * MAX_CAPTURE_NODES, 10 * cap);
   while (stack.length && visited < maxVisits) {
-    if (rect === null && all.length >= MAX_CAPTURE_NODES) {
+    if (rect === null && all.length >= cap) {
       break;
     }
     visited += 1;
@@ -702,7 +1239,7 @@ export function walkAxTree(
     const vis = nodeViewportTier(
       node,
       boundsByBackend,
-      mainBackends,
+      placed,
       rect,
       ancestorOnscreen,
     );
@@ -713,8 +1250,14 @@ export function walkAxTree(
       wiredByBackend,
       placeholderByBackend,
       hrefByBackend,
+      invisible,
     );
     let nextParent = parentIdx;
+    // The text inside a control named by it says the name again. The server drops such a line;
+    // left out here, it does not take up the place of something else on the page.
+    if (rec && repeatsControlName(rec, all[parentIdx])) {
+      continue;
+    }
     if (rec) {
       nextParent = all.length;
       all.push(rec);
@@ -723,8 +1266,14 @@ export function walkAxTree(
     }
     pushChildren(stack, node, byId, nextParent, vis.onscreen);
   }
-  const truncated = stack.length > 0 || all.length > MAX_CAPTURE_NODES;
-  const nodes = finalizeCapturedNodes(all, parentIndices, tiers, rect !== null);
+  const truncated = stack.length > 0 || all.length > cap;
+  const nodes = finalizeCapturedNodes(
+    all,
+    parentIndices,
+    tiers,
+    rect !== null,
+    cap,
+  );
   return { nodes, truncated };
 }
 
@@ -735,6 +1284,7 @@ export function buildNodes(
   viewport = null,
   placeholderByBackend = null,
   hrefByBackend = null,
+  options = null,
 ) {
   const axNodes = (axTree && axTree.nodes) || [];
   const byId = new Map();
@@ -749,6 +1299,7 @@ export function buildNodes(
     viewport,
     placeholderByBackend,
     hrefByBackend,
+    options,
   );
 }
 
@@ -770,7 +1321,11 @@ function snapshotAttrMap(pairs, strings) {
 // captureSnapshot already fetched, avoiding Wave 2 DOM.getDocument / querySelectorAll /
 // describeNode CDP round-trips. Returns null when the snapshot lacks nodeName arrays (e.g.
 // minimal unit-test mocks), signalling the caller to fall back to DOM queries.
-export function extractSnapshotMediaAndFileInputs(snapshot, existing) {
+export function extractSnapshotMediaAndFileInputs(
+  snapshot,
+  existing,
+  maxNodes = MAX_CAPTURE_NODES,
+) {
   const docs = snapshot && snapshot.documents;
   if (
     !Array.isArray(docs) ||
@@ -810,13 +1365,19 @@ export function extractSnapshotMediaAndFileInputs(snapshot, existing) {
   const iframeNodes = [];
   const mediaBudget = Math.max(
     0,
-    Math.min(MAX_MEDIA_NODES, MAX_CAPTURE_NODES - existing.length),
+    Math.min(MAX_MEDIA_NODES, maxNodes - existing.length),
   );
   let mediaTruncated = false;
   let fileTruncated = false;
   let iframeTruncated = false;
-  for (const doc of docs) {
-    const nodes = doc.nodes;
+  // A frame inside one that is not shown is not shown either.
+  const unseen = new Set(
+    heldDocuments(snapshot)
+      .filter(({ shown }) => !shown)
+      .map(({ at }) => at),
+  );
+  for (let at = 0; at < docs.length; at += 1) {
+    const nodes = docs[at].nodes;
     const nodeNames = nodes.nodeName || [];
     const backendIds = nodes.backendNodeId || [];
     const attrLists = nodes.attributes || [];
@@ -845,6 +1406,9 @@ export function extractSnapshotMediaAndFileInputs(snapshot, existing) {
         });
         have.add(backend);
       } else if (tag === "iframe") {
+        if (unseen.has(at)) {
+          continue;
+        }
         if (iframeNodes.length >= MAX_IFRAME_NODES) {
           iframeTruncated = true;
           continue;
@@ -899,7 +1463,7 @@ export function extractSnapshotMediaAndFileInputs(snapshot, existing) {
   }
   const remainingAfterMedia = Math.max(
     0,
-    MAX_CAPTURE_NODES - existing.length - mediaNodes.length,
+    maxNodes - existing.length - mediaNodes.length,
   );
   const keptFiles =
     fileNodes.length > remainingAfterMedia
@@ -1190,63 +1754,78 @@ export function flattenFrameTree(
     frames.push(entry);
   };
 
-  const stack = [];
-  if (rootTree) {
-    stack.push({ node: rootTree, parentId: "" });
-  }
-  while (stack.length > 0) {
-    const { node, parentId } = stack.pop();
-    if (!node || !node.frame) {
-      continue;
-    }
-    pushFrame(node.frame, parentId);
-    const id = String(node.frame.id || "");
-    const nestedTree = childTrees && id ? childTrees.get(id) : null;
-    const children = [];
-    if (Array.isArray(node.childFrames)) {
-      for (const c of node.childFrames) {
-        children.push({ node: c, parentId: id });
+  // A tree and everything under it. The frames inside one with a session of its own are in the tree
+  // that session gave, and in no other.
+  const pushTree = (tree) => {
+    const stack = [{ node: tree, parentId: "" }];
+    while (stack.length > 0) {
+      const { node, parentId } = stack.pop();
+      if (!node || !node.frame) {
+        continue;
+      }
+      pushFrame(node.frame, parentId);
+      const id = String(node.frame.id || "");
+      const nestedTree = childTrees && id ? childTrees.get(id) : null;
+      const children = [];
+      if (Array.isArray(node.childFrames)) {
+        for (const c of node.childFrames) {
+          children.push({ node: c, parentId: id });
+        }
+      }
+      if (nestedTree && Array.isArray(nestedTree.childFrames)) {
+        for (const c of nestedTree.childFrames) {
+          children.push({ node: c, parentId: id });
+        }
+      }
+      for (let i = children.length - 1; i >= 0; i -= 1) {
+        stack.push(children[i]);
       }
     }
-    if (nestedTree && Array.isArray(nestedTree.childFrames)) {
-      for (const c of nestedTree.childFrames) {
-        children.push({ node: c, parentId: id });
-      }
-    }
-    for (let i = children.length - 1; i >= 0; i -= 1) {
-      stack.push(children[i]);
-    }
-  }
+  };
+  pushTree(rootTree);
   if (childSessions) {
     for (const [id, child] of childSessions) {
       if (seen.has(id)) {
         continue;
       }
-      pushFrame(
-        {
+      const own = childTrees && childTrees.get(id);
+      pushTree({
+        frame: {
           id,
-          parentId: child.parentFrameId || "",
+          name: own && own.frame ? own.frame.name : "",
+          parentId: child.holderFrameId || child.parentFrameId || "",
           url: child.url || "",
           securityOrigin: child.origin || "",
         },
-        child.parentFrameId || "",
-      );
+      });
     }
   }
   return { frames, count: frames.length, truncated, urlsShortened };
 }
 
-// Restrict a multi-document DOMSnapshot to the single document matching @p frameId.
+// Restrict a multi-document DOMSnapshot to the document of @p frameId and those of the frames in it.
 export function filterSnapshotToFrame(snapshot, frameId) {
   if (!snapshot || !Array.isArray(snapshot.documents) || !frameId) {
     return snapshot;
   }
+  const docs = snapshot.documents;
   const strings = snapshot.strings || [];
-  const matched = snapshot.documents.filter((doc) => {
-    if (!doc || typeof doc.frameId !== "number") {
-      return false;
+  const kept = [
+    docs.findIndex(
+      (doc) =>
+        doc &&
+        typeof doc.frameId === "number" &&
+        strings[doc.frameId] === frameId,
+    ),
+  ].filter((at) => at >= 0);
+  // Grows as it is walked, and never takes one twice.
+  for (const at of kept) {
+    const inside = docs[at].nodes && docs[at].nodes.contentDocumentIndex;
+    for (const child of (inside && inside.value) || []) {
+      if (docs[child] && !kept.includes(child)) {
+        kept.push(child);
+      }
     }
-    return strings[doc.frameId] === frameId;
-  });
-  return { ...snapshot, documents: matched };
+  }
+  return keepDocuments(snapshot, kept);
 }

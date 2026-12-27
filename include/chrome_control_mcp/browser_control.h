@@ -5,6 +5,7 @@
 
 #include "chrome_control_mcp/browser_bridge.h"
 #include "chrome_control_mcp/browser_bridge_pipe.h"
+#include "chrome_control_mcp/browser_uploads.h"
 #include "chrome_control_mcp/mcp_tools.h"
 
 #include <QJsonArray>
@@ -154,7 +155,7 @@ private:
 
   /// invoke() without the error-text guidance it appends.
   [[nodiscard]] ToolResult dispatch(const QString &name,
-                                    const QJsonObject &arguments);
+                                    const QJsonObject &given);
 
   /// True when no relay is attached but one plausibly is about to be: see
   /// kRelayAttachGrace.
@@ -172,6 +173,11 @@ private:
     QString name;
     QString email;
     bool notice_due{true};
+    /// Whether Chrome opens files by their paths for this extension, which its
+    /// replies say from 1.19.0 on; and whether the user is still to be told how
+    /// to let it.
+    std::optional<bool> opens_files{};
+    bool upload_tip_due{true};
   };
 
   /// Reconcile with the pipe's connections: new ones are recorded, and a
@@ -208,6 +214,14 @@ private:
   /// Record which connection holds the tabs and windows a reply mentions,
   /// and any newer profile name it carries.
   void learnFromReply(quint64 id, const QJsonObject &reply);
+  /// Find the elements @p arguments name in words (browser::targetPhrases) and
+  /// put their refs in, noting in @p note what each turned out to be. Waits a
+  /// moment for one the page has not drawn yet. Returns an error result, or one
+  /// without text when the call may go on.
+  [[nodiscard]] ToolResult resolveTargets(quint64 id, const QString &name,
+                                          QJsonObject &arguments,
+                                          QString &note);
+
   /// Run @p name on every connection and merge the replies, each entry naming
   /// its profile; a connection that fails is named in the result.
   [[nodiscard]] ToolResult fanOut(const QString &name,
@@ -235,13 +249,24 @@ private:
 
   /// browser_upload to an extension that stages files in the page (1.11.0):
   /// each file checked against CHROME_CONTROL_MCP_UPLOAD_MAX_MB's cap without
-  /// being read, then read and sent one piece at a time as uploadStage
-  /// commands addressed to the tab and element the upload will name, so no
-  /// side holds a whole file.
+  /// being read, and then given to Chrome by its path or sent in pieces.
+  [[nodiscard]] ToolResult deliverUpload(quint64 id, const QString &name,
+                                         const QJsonObject &arguments,
+                                         const QStringList &paths,
+                                         const QString &roots);
+
+  /// The upload with the files' paths in it, for Chrome to open them itself;
+  /// nothing when it could not, and nothing was done.
+  [[nodiscard]] std::optional<ToolResult>
+  uploadByPath(quint64 id, const QString &name, const QJsonObject &arguments,
+               const browser::UploadPlan &plan);
+
+  /// The files read and sent one piece at a time as uploadStage commands
+  /// addressed to the tab and element the upload will name, so no side holds a
+  /// whole file.
   [[nodiscard]] ToolResult uploadInPieces(quint64 id, const QString &name,
                                           const QJsonObject &arguments,
-                                          const QStringList &paths,
-                                          const QString &roots);
+                                          const browser::UploadPlan &plan);
 
   /// The extension version connection @p id reported (empty: older than
   /// 1.9.0), and whether it stages uploads in the page.

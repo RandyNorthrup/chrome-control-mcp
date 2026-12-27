@@ -46,6 +46,145 @@ entry's heading opens its GitHub release page and downloads. To hear about new r
 | [1.0.1](#101---2026-09-16)   | 2026-09-16 | The bridge recovers when another server takes or removes its record     |
 | [1.0.0](#100---2026-08-20)   | 2026-08-20 | First public release                                                    |
 
+## Unreleased
+
+An element can be named in words and several steps sent in one call; an action can answer with just
+what it changed; requests can be blocked or answered; frames of other sites and the far end of long
+pages are found; what is in an iframe is seen, acted on and waited for like the rest of the page; words
+the user cannot see are marked; and the server speaks the newest MCP revision.
+
+### Added
+
+- `target` on the tools that act on or inspect one element, and on `browser_upload`, `browser_scroll` and
+  `browser_clipboard`; `to_target` on `browser_drag`; and `target` / `submit_target` in
+  `browser_fill_form`: the element in words (`"Save button"`, or `button "Save"` as an outline spells it),
+  without a find first. One that names several elements lists them and does nothing; one the page has not drawn
+  yet is waited for, up to 3 seconds.
+- `browser_batch`: up to 25 calls in one, each held to the same policies as alone, ending at the first
+  that fails.
+- `snapshot_filter: "changes"` (and `filter: "changes"` on `browser_snapshot`): the lines that are new,
+  changed or gone since the last look, instead of the page.
+- `browser_route`: block a tab's requests by address, or answer them with data in the server's place.
+  Documents and scripts can be blocked but never answered.
+- `browser_network` lists what frames of other sites ask for, and `browser_console` what they log and
+  throw, marked with their `frame_id`.
+- MCP `2026-07-28`, the revision without a handshake, beside `2025-11-25` and the three before it.
+- Snapshots and finds mark text the user cannot see as `(invisible)` and drop Unicode tag characters.
+- `browser_cookies` takes `include_values`.
+- `ControlOrMeta` in the keys and modifiers of an action: Command where the browser runs on macOS,
+  Control anywhere else.
+- `http_status` in the reply to a navigation when the server answered with an error page (400 or above).
+
+### Changed
+
+- `browser_cookies` withholds the values of `HttpOnly` cookies unless `include_values: true` is passed,
+  and a password field's text is reported by its length alone, also where a page keeps a copy of it in its
+  markup.
+- Arguments a tool cannot take come back as a tool error the model can read and correct, and a tool
+  that does not exist as a protocol error, as MCP `2025-11-25` asks.
+- An address that cannot be loaded is an error that gives Chrome's reason, such as
+  `net::ERR_CONNECTION_REFUSED`. From `browser_new_tab` it stays a result, which has to name the tab that was
+  opened, with `load_complete: false` and the reason as `load_error`.
+- `browser_wait_for` with `text` alone looks in every frame shown in the page that the origin policy
+  allows, not in the page's own document alone, and `changes` counts what changed in them.
+- The extension needs Chrome 125 or later. Cross-site frames never worked below it.
+- `browser_upload` has Chrome open the files itself where it lets the extension: with "Allow access to file
+  URLs" on, and no `CHROME_CONTROL_MCP_UPLOAD_ROOTS` set. 40 MB took 0.13 seconds and not 11, and 300 MiB a
+  tenth of a second and not a minute and a half. Where it does not, the pieces a file is sent in overlap, which
+  takes about a third less time, and the first slow upload says how to have the fast way.
+- Clicks, typing, hovers and shortcuts ask the page their questions together where they do not depend on each
+  other: a click takes five round trips to the page and not eight. A screenshot wakes a tab in the
+  background while it asks how large the page is, and of a window behind another it no longer waits a third of
+  a second for a frame that may not come.
+- Built with Qt 6.12.1, and the Linux archives carry only the ICU libraries Qt loads.
+
+### Fixed
+
+- A navigation to a server that is down, a name that does not exist or an address the browser blocks was
+  reported as a page that had loaded.
+- One page that stopped answering, because the server of its next address said nothing or a script of its own
+  never ended, stopped every tab for about three minutes and then the connection to Chrome. The command that
+  meets it now fails after 15 to 45 seconds and says why, later ones on that tab within about two, other tabs
+  are not held up, and `browser_navigate` takes the tab elsewhere.
+- A tab that showed the New Tab page, another of Chrome's own, or a certificate warning could not be taken
+  anywhere else: `browser_navigate` was refused with the advice to navigate the tab elsewhere.
+- `browser_back` and `browser_forward` passed over every page nobody had clicked or typed in, as Chrome's
+  own buttons do, and failed when there was no other. An agent that only reads leaves such pages behind
+  it. A step is one page now, and one past either end of the history says so.
+- `browser_http_auth` refused a blank tab even when given the `origin`, so credentials could not be armed
+  before the first page of a new tab.
+- After a step back or forward to a page that Chrome had kept whole, the frames of other sites in it were
+  missing.
+- Navigating to a file, or to an address that answers with nothing, took 15 seconds and called the page
+  unfinished. It now answers at once and says that the address opened no page.
+- Frames of other sites were missing from a tab that had loaded before the debugger attached to it: a
+  new tab opened on an address, or one of the user's own.
+- A page's cross-site frames were not in its snapshot or searchable at all without a `frame_id`.
+- A file picker that a frame of another site opened was not caught: Chrome canceled it, or in the tab in
+  front showed its own dialog, which an agent can neither see nor answer. `browser_upload` by `ref` failed in such a frame, and
+  `showOpenFilePicker` in every frame, and in a page that a click had led to less than two seconds before.
+- When the user ended control within about two seconds of an agent's click, or went back to a page such a click
+  had led away from, the page's next `showOpenFilePicker` was never answered.
+- `browser_upload` could fail with `No node with given id found` after a click that opened a file picker. A
+  page often makes the input for that one click and keeps no hold of it, and Chrome could throw it away
+  before the files came.
+- The content of an iframe from the page's own site, which shares the page's process, was in no snapshot
+  or find. With its `frame_id` the snapshot had it, but not the frames inside it; `browser_scroll` and
+  `browser_wait_for` acted on the page instead; and a frame inside a frame of another site could not be
+  named at all.
+- A click on something in an iframe that changed only the iframe, sent it to another page or gave it the
+  focus was reported as having changed nothing.
+- On a page with two or more frames of other sites, about one click in seven into a field of one that had
+  just loaded was answered as done while the field lost the focus again at once, so what was typed or
+  pasted next went nowhere.
+- A list that scrolls inside a web component was reported as having scrolled by nothing.
+- Copy and cut by key took nothing from a frame of another site, and a paste there never gave the page its
+  `paste` event, so files and formatted text were lost.
+- A ref to an element in a frame of another site could act on whatever had taken its place once that frame
+  had loaded another page. It is refused now.
+- When the user, or the page itself, took the tab to another page between two looks, an element of the new
+  page could get the ref of an old one that Chrome had given the same number.
+- `browser_find` missed elements past the 2,000 a snapshot shows; it now looks through 50,000.
+- With `browser_http_auth` armed, a page stopped loading for good if one of its requests was made while a
+  command was inside a frame of another site.
+- `browser_network` answered a request whose body Chrome had dropped with Chrome's own error; it now says
+  why, and names the newest request for the same address.
+- Looking at the page used up an answer armed with `browser_dialog`, so the dialog it was for was
+  dismissed.
+- An action that led to a page the origin policy blocks replied with that page's address and title.
+- `browser_wait_for` could ask what a blocked frame held, `browser_console` gave the messages of
+  blocked frames and of blocked pages the tab had been on, `browser_network` their requests, headers
+  and response bodies, and `browser_dialog` and `changes` what they said in a dialog. The console and
+  the network list now count what they withhold as `blocked_by_policy`; of a dialog the kind and the
+  answer are left.
+- A click that scrolled answered before a busy machine had drawn the page, so the page read next was
+  one frame old. On one too busy to draw it in three seconds, whoever looks at the page next waits for it.
+- A screenshot failed with `Unable to capture screenshot` while Chrome's GPU process was starting again, as it
+  does after a driver reset or when a computer wakes up.
+- An element that the page had replaced was scrolled to and waited for before it was refused, and the refusal
+  did not say that it had been replaced.
+- A value a page put in a field could be mistaken for part of a snapshot's own notation.
+- On a page that loaded quickly the frame, badge and pointer that show an agent at work were drawn without
+  their style: no frame around the page, and the badge's text at the end of the page's own, where a
+  screenshot showed it. In 40 loads of a small local page it happened 34 times; it no longer does.
+- Copying a whole page took the text of the badge drawn on it as well.
+- The frame, badge and pointer were pink for every agent, whatever the color of its tab group, and a page's
+  own styles could hide them. Each has its group's color now, and no style of a page's outranks theirs.
+- A scroll with the wheel over an iframe reported 0 and room left, whether the iframe had moved or what is
+  around it. The reply says what moved, with the `frame_id` or as `page_scrolled`.
+- A command that was canceled in the middle could still do the rest of what it was sent for, clicks,
+  keys, field values, uploads and storage writes, by then on whatever the next command had on the page.
+- A drag whose press Chrome did not confirm in time left the page with the button held down.
+- `browser_frames` gave the frames of other sites no `name`.
+- `browser_upload` and `browser_clipboard` did not say which element a `target` had turned out to be.
+- `docs/TOOLS.md` named arguments that do not exist.
+
+### Security
+
+- PCRE2's just-in-time compiler is off, which closes
+  [GHSA-46fg-xrp3-pq67](https://github.com/PCRE2Project/pcre2/security/advisories/GHSA-46fg-xrp3-pq67)
+  in the copy Qt carries. The server compiles patterns that a model writes.
+
 ## [1.18.3] - 2026-12-09
 
 Fixed a native-messaging relay deadlock on mid-exchange pipe drops, eliminated a relay wakeup
@@ -727,7 +866,7 @@ Every agent gets a clipboard of its own.
 
 Several agents in one browser, each in its own tabs, and nothing left behind when they are done.
 Every item below was reported from daily use; the design record is in
-[docs/MULTI_SESSION.md](docs/MULTI_SESSION.md#180-agents-not-servers).
+[docs/MULTI_SESSION.md](docs/MULTI_SESSION.md).
 
 ### Fixed
 

@@ -99,6 +99,7 @@ export function makeFakePort() {
   const messageListeners = [];
   const disconnectListeners = [];
   const posted = [];
+  const waiting = new Set();
   let connected = true;
   return {
     // -- the chrome.runtime.Port surface the worker uses --
@@ -113,6 +114,9 @@ export function makeFakePort() {
         throw new Error("Attempting to use a disconnected port object");
       }
       posted.push(message);
+      for (const look of [...waiting]) {
+        look(message);
+      }
     },
     disconnect() {
       connected = false;
@@ -122,6 +126,24 @@ export function makeFakePort() {
     posted,
     get connected() {
       return connected;
+    },
+    // The next frame the worker posts that @p wanted holds for, or undefined after @p ms without one.
+    // Asked for before the command that brings it is sent.
+    next(wanted, ms) {
+      return new Promise((resolve) => {
+        const stop = (message) => {
+          clearTimeout(timer);
+          waiting.delete(look);
+          resolve(message);
+        };
+        const look = (message) => {
+          if (wanted(message)) {
+            stop(message);
+          }
+        };
+        const timer = setTimeout(() => stop(undefined), ms);
+        waiting.add(look);
+      });
     },
     // Deliver one frame from the host. Returns after every listener has been invoked; the
     // worker's own handling may still be in flight, so callers that need the reply await
@@ -197,10 +219,26 @@ function routeHosts(overrides, sakHost) {
 export async function settle(turns = 12) {
   for (let i = 0; i < turns; i += 1) {
     await Promise.resolve();
-    await new Promise((resolve) => {
-      setTimeout(resolve, 0);
-    });
+    await timerTurn();
   }
+}
+
+// One turn of the timers. The loop is kept from going to sleep over it: Windows wakes a sleeping one
+// some 15 ms later, whatever it was asked for, and the suites take thousands of these turns.
+function timerTurn() {
+  return new Promise((resolve) => {
+    let due = false;
+    setTimeout(() => {
+      due = true;
+      resolve();
+    }, 0);
+    const stayAwake = () => {
+      if (!due) {
+        setImmediate(stayAwake);
+      }
+    };
+    stayAwake();
+  });
 }
 
 // The administrator's policy that lets the extension reach S.A.K.'s host, as chrome.storage.managed
@@ -214,6 +252,64 @@ function managedPolicy(overrides, policy) {
   }
 }
 
+// A clock for the worker (see `globals` below) that runs @p speed times as fast as ours. At such a
+// speed a computer that is busy with something else for a moment would seem to have taken seconds:
+// while nothing of this process runs, the clock stands still but for the first STALL_MS.
+const STALL_MS = 20;
+export function fastClock(speed) {
+  let time = Date.now();
+  let seen = performance.now();
+  const now = () => {
+    const real = performance.now();
+    time += Math.min(real - seen, STALL_MS) * speed;
+    seen = real;
+    return Math.round(time);
+  };
+  setInterval(now, 1).unref();
+  const timers = new Map();
+  const arm = (id, due, act) => {
+    const ring = () => {
+      if (now() < due) {
+        arm(id, due, act);
+        return;
+      }
+      timers.delete(id);
+      act();
+    };
+    timers.set(id, setTimeout(ring, Math.max(0, due - time) / speed));
+  };
+  let armed = 0;
+  const startTimer = (act, ms = 0, ...args) => {
+    const id = ++armed;
+    arm(id, now() + ms, () => act(...args));
+    return id;
+  };
+  class FastDate extends Date {
+    constructor(...args) {
+      super(...(args.length > 0 ? args : [now()]));
+    }
+    static now() {
+      return now();
+    }
+  }
+  return {
+    now,
+    sleep: (ms) =>
+      new Promise((resolve) => {
+        startTimer(resolve, ms);
+      }),
+    globals: {
+      Date: FastDate,
+      setTimeout: startTimer,
+      clearTimeout: (id) => {
+        clearTimeout(timers.get(id));
+        timers.delete(id);
+      },
+      setInterval: (act, ms, ...args) => setInterval(act, ms / speed, ...args),
+    },
+  };
+}
+
 // Evaluate the worker and hand back the names in `exported`.
 //
 // `extra` is appended to the epilogue verbatim, so a suite can take a closure over a live
@@ -223,11 +319,12 @@ function managedPolicy(overrides, policy) {
 // (SAK_HOST_POLICY): by default it is on exactly when the host is installed, as S.A.K. sets both
 // together; a suite's own "storage.managed.get" override wins over it. `console`, when given, is
 // the worker's console, so a suite can say what it logged; without it the worker logs nowhere.
+// `globals` replaces other names the worker sees, such as its clock (see fastClock).
 export function loadWorker(
   exported,
   overrides = {},
   extra = "",
-  { sakHost, sakPolicy = Boolean(sakHost), console: sink } = {},
+  { sakHost, sakPolicy = Boolean(sakHost), console: sink, globals = {} } = {},
 ) {
   routeHosts(overrides, sakHost);
   managedPolicy(overrides, sakPolicy ? { [SAK_HOST_POLICY]: true } : {});
@@ -253,6 +350,7 @@ export function loadWorker(
     btoa,
     atob,
     crypto: globalThis.crypto,
+    ...globals,
   });
   const fields = exported.join(", ");
   const epilogue =

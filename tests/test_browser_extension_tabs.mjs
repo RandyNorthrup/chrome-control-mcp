@@ -1196,7 +1196,16 @@ test("a browser that refuses the cast still runs the command, at the slower pace
   );
 });
 
-test("cancel immediately aborts a wedged snapshot CDP call and posts an error reply", async () => {
+// A command Chrome does not answer until the test is over; left unanswered, the worker would watch
+// it, and hold the process, for as long as it gives a page.
+function unanswered(t) {
+  return new Promise((resolve) => {
+    t.after(() => resolve({}));
+  });
+}
+
+test("cancel immediately aborts a wedged snapshot CDP call and posts an error reply", async (t) => {
+  const wedged = unanswered(t);
   let markCaptureStarted;
   const captureStarted = new Promise((resolve) => {
     markCaptureStarted = resolve;
@@ -1205,7 +1214,7 @@ test("cancel immediately aborts a wedged snapshot CDP call and posts an error re
     cdp: (_tabId, method) => {
       if (method === "DOMSnapshot.captureSnapshot") {
         markCaptureStarted();
-        return new Promise(() => {}); // simulates a massive DOM wedging CDP
+        return wedged; // simulates a massive DOM wedging CDP
       }
       return {};
     },
@@ -1234,7 +1243,8 @@ test("cancel immediately aborts a wedged snapshot CDP call and posts an error re
   assert.equal(b.session.cancelWaiters.size, 0, "no leaked cancel waiters");
 });
 
-test("a command unwinding after port disconnect preserves goneTabIds for reconnect", async () => {
+test("a command unwinding after port disconnect preserves goneTabIds for reconnect", async (t) => {
+  const wedged = unanswered(t);
   let markCaptureStarted;
   const captureStarted = new Promise((resolve) => {
     markCaptureStarted = resolve;
@@ -1243,7 +1253,7 @@ test("a command unwinding after port disconnect preserves goneTabIds for reconne
     cdp: (_tabId, method) => {
       if (method === "DOMSnapshot.captureSnapshot") {
         markCaptureStarted();
-        return new Promise(() => {});
+        return wedged;
       }
       return {};
     },
