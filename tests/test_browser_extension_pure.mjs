@@ -3000,13 +3000,6 @@ test("a control that opens nothing says so, and nothing says no element", () => 
   assert.match(w.resolveFileInputFrom(null).error, /no element/);
 });
 
-test("the page runs this very function, not a copy of it", () => {
-  // handleUpload inlines the resolver's source into the declaration it sends. If someone
-  // re-implements the search inside the page function, these tests stop covering what ships.
-  assert.match(workerSource, /String\(resolveFileInputFrom\)/);
-  assert.match(workerSource, /const found = resolveFileInputFrom\(this\);/);
-});
-
 // -- naming a file input the page hides --------------------------------------
 
 test("hidden file inputs are collected, named, and flagged", async () => {

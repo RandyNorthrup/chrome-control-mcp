@@ -36,6 +36,9 @@ const pickerScripts = loadWorker([
 const EXPORTED = [
   "holdTab",
   "stageAppendFn",
+  "takeFilesFn",
+  "deliveredFiles",
+  "resolveFileInputFrom",
   "MAX_STAGED_UPLOAD_BYTES",
   "MAX_STAGE_PIECE_BASE64",
 ];
@@ -44,8 +47,20 @@ const EXPORTED = [
 // final assignment was given. `gone` makes it behave as a page that navigated away.
 function stagingPage() {
   const page = { stages: new Map(), assigned: [], released: [], gone: false };
+  // Files Chrome opened by their paths, and whether it is allowed to and the page can read them.
+  Object.assign(page, { opened: [], allowed: true, readable: true });
   let made = 0;
   page.cdp = (_tabId, method, params) => {
+    if (method === "DOM.setFileInputFiles") {
+      if (!page.allowed) {
+        return Promise.reject(new Error("Not allowed"));
+      }
+      Object.assign(page.opened.at(-1), {
+        input: params.objectId,
+        paths: params.files,
+      });
+      return {};
+    }
     if (method === "DOM.resolveNode") {
       return { object: { objectId: "node-" + params.backendNodeId } };
     }
@@ -63,6 +78,16 @@ function stagingPage() {
     // Whether the input is already on screen, before it is brought into view: it is not.
     if (declaration.startsWith("function whollyInViewFn")) {
       return { result: { value: false } };
+    }
+    if (declaration.includes('createElement("input")')) {
+      page.opened.push({ realm: params.objectId });
+      return { result: { objectId: "input-" + page.opened.length } };
+    }
+    if (declaration.startsWith("async function takeFilesFn")) {
+      page.opened.at(-1).sizes = params.arguments[0].value;
+      return {
+        result: page.readable ? { objectId: "taken" } : { value: null },
+      };
     }
     if (declaration.includes("pendingBytes: 0")) {
       made += 1;
@@ -83,12 +108,19 @@ function stagingPage() {
           new Error("Cannot find context with specified id"),
         );
       }
-      const fn = new Function(`return (${declaration})`)();
-      const value = fn.apply(
-        page.stages.get(params.objectId),
-        params.arguments.map((a) => a.value),
-      );
-      return { result: { value } };
+      const append = () => {
+        const fn = new Function(`return (${declaration})`)();
+        const value = fn.apply(
+          page.stages.get(params.objectId),
+          params.arguments.map((a) => a.value),
+        );
+        return { result: { value } };
+      };
+      return page.appending
+        ? new Promise((done, fail) => {
+            page.appending.push({ done: () => done(append()), fail });
+          })
+        : append();
     }
     // The assignment: say what it was given, and answer as a page that took the file would.
     page.assigned.push(params);
@@ -105,12 +137,13 @@ function stagingPage() {
   return page;
 }
 
-async function browserWithTab() {
+async function browserWithTab(options = {}) {
   const page = stagingPage();
   const b = await attachedBrowser("100", {
     exported: EXPORTED,
     live: "sessions",
     cdp: (...args) => page.cdp(...args),
+    ...options,
   });
   const tab = b.addTab({ active: false });
   b.worker.holdTab(b.session, b.copy(tab), "opened");
@@ -161,6 +194,175 @@ test("the page folds what it gathers into a Blob, and it comes back byte for byt
   assert.equal(target.bytes, file.length);
   const whole = new Blob([target.blob, ...target.pending]);
   assert.deepEqual(new Uint8Array(await whole.arrayBuffer()), file);
+});
+
+// The functions below as the page gets them, from their source.
+const inPage = (name) =>
+  new Function(`return (${String(loadWorker(EXPORTED)[name])})`)();
+
+test("the page copies the files Chrome opened for it, and only refers to large ones", async () => {
+  const takeFiles = inPage("takeFilesFn");
+  const files = [
+    new File(["one"], "1.txt", { lastModified: 1000 }),
+    new File(["three"], "3.txt", { lastModified: 3000 }),
+  ];
+  const copied = await takeFiles.call({ files }, [3, 5], 8);
+  assert.deepEqual(
+    copied.files.map(({ lastModified }) => lastModified),
+    [1000, 3000],
+  );
+  assert.equal(await copied.files[1].blob.text(), "three");
+  assert.ok(copied.files.every(({ blob }, i) => blob !== files[i]));
+  // A byte over what is copied: the files themselves, which stay on the disk.
+  const referred = await takeFiles.call({ files }, [3, 5], 7);
+  assert.ok(referred.files.every(({ blob }, i) => blob === files[i]));
+  // Not the files that were meant, or none that can be read: there or not, and copied or not.
+  assert.equal(await takeFiles.call({ files }, [3, 6], 100), null);
+  assert.equal(await takeFiles.call({ files }, [3], 100), null);
+  const gone = {
+    size: 3,
+    arrayBuffer: () => Promise.reject(new Error("NotFoundError")),
+    slice: () => gone,
+  };
+  for (const copyUpTo of [100, 0]) {
+    assert.equal(await takeFiles.call({ files: [gone] }, [3], copyUpTo), null);
+  }
+});
+
+test("a delivery is made of files taken, files gathered and base64 alike", async () => {
+  const files = inPage("deliveredFiles")(
+    [
+      {
+        stage: 0,
+        at: 1,
+        name: "b.txt",
+        mime: "text/plain",
+        rel_path: "in/b.txt",
+      },
+      { stage: 1, name: "c.bin", mime: "" },
+      { data: Buffer.from("last").toString("base64"), name: "d", mime: "a/b" },
+    ],
+    [
+      { files: [null, { blob: new Blob(["taken"]), lastModified: 5000 }] },
+      { blob: new Blob(["gath"]), pending: [Buffer.from("ered")] },
+    ],
+  );
+  assert.deepEqual(
+    await Promise.all(
+      files.map(async (f) => [
+        f.name,
+        f.type,
+        f.webkitRelativePath,
+        await f.text(),
+      ]),
+    ),
+    [
+      ["b.txt", "text/plain", "in/b.txt", "taken"],
+      ["c.bin", "", undefined, "gathered"],
+      ["d", "a/b", undefined, "last"],
+    ],
+  );
+  assert.equal(files[0].lastModified, 5000);
+  assert.ok(Date.now() - files[1].lastModified < 60000);
+});
+
+const ON_DISK = [
+  { path: "/home/me/a.txt", name: "a.txt", mime: "text/plain", size: 3 },
+  { path: "/home/me/b.txt", name: "b.txt", mime: "text/plain", size: 4 },
+];
+
+test("files are opened by their paths in the page they are for", async () => {
+  for (const kind of ["input", "picker"]) {
+    const { b, page, tabId, state } = await browserWithTab();
+    state.fileChooser = { kind, backendNodeId: 7, multiple: true };
+    const reply = await command(b.port, "upload", {
+      tab_id: tabId,
+      files: ON_DISK,
+    });
+    assert.equal(reply.type, "result", JSON.stringify(reply));
+    assert.equal(reply.payload.needs_bytes, undefined);
+    const realm = kind === "input" ? "node-7" : "window";
+    assert.deepEqual(JSON.parse(JSON.stringify(page.opened)), [
+      {
+        realm,
+        input: "input-1",
+        paths: ON_DISK.map((f) => f.path),
+        sizes: [3, 4],
+      },
+    ]);
+    const [{ objectId, arguments: given }] = page.assigned;
+    assert.equal(objectId, realm);
+    assert.equal(given.at(-1).objectId, "taken");
+    assert.deepEqual(
+      Array.from(given[0].value, ({ stage: from, at, name }) => [
+        from,
+        at,
+        name,
+      ]),
+      [
+        [0, 0, "a.txt"],
+        [0, 1, "b.txt"],
+      ],
+    );
+    assert.doesNotMatch(JSON.stringify(given), /home/, "the page gets no path");
+    assert.equal(state.fileChooser, null);
+  }
+});
+
+// An upload sends the page its own functions with the source of these inside. If they were written out
+// again there, the tests that call them would cover nothing that ships.
+test("the page runs the very functions the tests call, not copies of them", async () => {
+  for (const [kind, used] of [
+    ["input", ["deliveredFiles", "resolveFileInputFrom"]],
+    ["picker", ["deliveredFiles"]],
+  ]) {
+    const { b, page, tabId, state } = await browserWithTab();
+    state.fileChooser = { kind, backendNodeId: 7, multiple: true };
+    await command(b.port, "upload", { tab_id: tabId, files: ON_DISK });
+    const { functionDeclaration } = page.assigned[0];
+    assert.equal(
+      typeof new Function(`return (${functionDeclaration})`)(),
+      "function",
+    );
+    for (const name of used) {
+      const source = String(b.worker[name]);
+      assert.ok(functionDeclaration.includes(source), `${kind}: ${name}`);
+      const calls = functionDeclaration.replace(source, "").split(name + "(");
+      assert.equal(calls.length, 2, `${kind} calls ${name} once`);
+    }
+  }
+});
+
+test("files Chrome cannot open are asked for, and the page's picker waits on", async () => {
+  for (const kind of ["input", "picker"]) {
+    for (const what of ["allowed", "readable"]) {
+      const { b, page, tabId, state } = await browserWithTab();
+      const chooser = { kind, backendNodeId: 7, multiple: true };
+      state.fileChooser = chooser;
+      page[what] = false;
+      const { payload } = await command(b.port, "upload", {
+        tab_id: tabId,
+        files: ON_DISK,
+      });
+      assert.equal(payload.needs_bytes, true, `${kind}, not ${what}`);
+      assert.equal(page.assigned.length, 0);
+      assert.equal(state.fileChooser, chooser);
+    }
+  }
+});
+
+test("the server is told whether Chrome opens files for the extension", async () => {
+  for (const [allowed, told] of [
+    [async () => true, true],
+    [async () => false, false],
+    [() => Promise.reject(new Error("no")), false],
+  ]) {
+    const { b, tabId } = await browserWithTab({
+      overrides: { "extension.isAllowedFileSchemeAccess": allowed },
+    });
+    const reply = await command(b.port, "listFrames", { tab_id: tabId });
+    assert.equal(reply.opensFilesByPath, told);
+  }
 });
 
 test("a file's pieces go straight into the page, and the worker keeps only a count", async () => {
@@ -224,7 +426,13 @@ test("the upload assigns the staged file by its handle, and lets go of it", asyn
   assert.equal(assignment.objectId, "node-7");
   const [delivered, handle] = assignment.arguments;
   assert.deepEqual(JSON.parse(JSON.stringify(delivered.value)), [
-    { stage: 0, name: "clip.mp4", mime: "video/mp4", size: file.length },
+    {
+      stage: 0,
+      name: "clip.mp4",
+      mime: "video/mp4",
+      size: file.length,
+      rel_path: "",
+    },
   ]);
   assert.equal(handle.objectId, [...page.stages.keys()][0]);
   // No byte rode along by value, and the page was told to drop what it gathered.
@@ -305,6 +513,89 @@ test("a piece for a tab the session does not hold is refused", async () => {
   });
   assert.equal(reply.type, "error");
   assert.equal(b.session.uploadChunks.size, 0);
+});
+
+// Turns enough for a few commands on end, each of which settles after it.
+const SEVERAL_COMMANDS = 60;
+
+// Send every piece of a file while the page takes its time over each: what has been answered so far.
+async function stagingSlowly(page, b, tabId, parts, size) {
+  page.appending = [];
+  const answers = [];
+  const sent = (async () => {
+    for (let seq = 0; seq < parts.length; seq += 1) {
+      answers.push(
+        await stage(b, tabId, "u-1-0", parts[seq], seq, parts.length, size),
+      );
+    }
+  })();
+  await settle(SEVERAL_COMMANDS);
+  return { answers, sent };
+}
+
+test("three pieces are on their way at once, and the last is there when it is answered", async () => {
+  const { b, page, tabId, state } = await browserWithTab();
+  state.fileChooser = { kind: "input", backendNodeId: 7, multiple: false };
+  const file = randomBytes(5000);
+  const { answers, sent } = await stagingSlowly(
+    page,
+    b,
+    tabId,
+    pieces(file, 1000),
+    file.length,
+  );
+  const steps = [];
+  for (let taken = 0; taken < 5; taken += 1) {
+    steps.push([page.appending.length, answers.length]);
+    page.appending[taken].done();
+    await settle(SEVERAL_COMMANDS);
+  }
+  assert.deepEqual(steps, [
+    [3, 2],
+    [4, 3],
+    [5, 4],
+    [5, 4],
+    [5, 4],
+  ]);
+  await sent;
+  assert.ok(answers.every((reply) => reply.type === "result"));
+  const { blob, pending } = page.stages.get("stage-1");
+  const whole = await new Blob([blob, ...pending]).arrayBuffer();
+  assert.deepEqual(new Uint8Array(whole), file);
+});
+
+test("a piece the page could not take ends the upload with the next, or the last", async () => {
+  // The first of five, of which two are answered by then; and the one before the last of two.
+  for (const [count, answered] of [
+    [5, 2],
+    [2, 1],
+  ]) {
+    const { b, page, tabId, state } = await browserWithTab();
+    state.fileChooser = { kind: "input", backendNodeId: 7, multiple: false };
+    const file = randomBytes(count * 1000);
+    const { answers, sent } = await stagingSlowly(
+      page,
+      b,
+      tabId,
+      pieces(file, 1000),
+      file.length,
+    );
+    assert.equal(answers.length, answered);
+    page.appending[0].fail(new Error("Cannot find context with specified id"));
+    await settle(SEVERAL_COMMANDS);
+    assert.match(
+      answers[answered].error,
+      /changed while the file was being delivered.*nothing was assigned/s,
+    );
+    assert.equal(b.session.uploadChunks.size, 0);
+    assert.ok(page.released.includes(page.stages.get("stage-1").group));
+    for (const { done } of page.appending.slice(1)) {
+      done();
+    }
+    page.appending = null;
+    await sent;
+    assert.ok(answers.slice(answered).every((reply) => reply.error));
+  }
 });
 
 test("the page changing mid-delivery ends the upload with its reason", async () => {

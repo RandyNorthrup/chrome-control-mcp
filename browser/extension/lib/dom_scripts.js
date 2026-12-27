@@ -2055,6 +2055,66 @@ export function stageAppendFn(piece, foldBytes) {
   return this.bytes;
 }
 
+// Runs in the page, on an input that Chrome has given files by their paths: what the page is to have
+// of them, { files: [{ blob, lastModified }] }, or null when they are not the files expected by
+// @p sizes or cannot be read. Closes over nothing.
+export async function takeFilesFn(sizes, copyUpTo) {
+  const files = Array.from(this.files);
+  if (
+    files.length !== sizes.length ||
+    files.some((file, i) => file.size !== sizes[i])
+  ) {
+    return null;
+  }
+  const copies = sizes.reduce((sum, size) => sum + size, 0) <= copyUpTo;
+  try {
+    return {
+      files: await Promise.all(
+        files.map(async (file) => {
+          const read = await (copies ? file : file.slice(0, 1)).arrayBuffer();
+          return {
+            blob: copies ? new Blob([read]) : file,
+            lastModified: file.lastModified,
+          };
+        }),
+      ),
+    };
+  } catch {
+    return null;
+  }
+}
+
+// Runs in the page: the File objects a delivery is made of. An item's content is a file taken by its
+// path (`at` in what takeFilesFn made), one that gathered in pieces, or base64. Closes over nothing.
+export function deliveredFiles(delivered, staged) {
+  return delivered.map((item) => {
+    const stage = staged[item.stage];
+    const options = item.mime ? { type: item.mime } : {};
+    let content;
+    if (typeof item.at === "number") {
+      const taken = stage.files[item.at];
+      content = taken.blob;
+      options.lastModified = taken.lastModified;
+    } else if (stage) {
+      content = new Blob([stage.blob, ...stage.pending]);
+    } else {
+      const binary = atob(item.data);
+      content = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i += 1) {
+        content[i] = binary.charCodeAt(i);
+      }
+    }
+    const file = new File([content], item.name, options);
+    if (item.rel_path) {
+      Object.defineProperty(file, "webkitRelativePath", {
+        value: item.rel_path,
+        enumerable: true,
+      });
+    }
+    return file;
+  });
+}
+
 // The file input behind a control, or why there is none. Returns {input} or {error}.
 //
 // The input a page shows is almost never the one it uses. The pattern is universal: the real

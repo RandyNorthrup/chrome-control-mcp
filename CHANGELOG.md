@@ -88,6 +88,10 @@ the user cannot see are marked; and the server speaks the newest MCP revision.
 - `browser_wait_for` with `text` alone looks in every frame shown in the page that the origin policy
   allows, not in the page's own document alone, and `changes` counts what changed in them.
 - The extension needs Chrome 125 or later. Cross-site frames never worked below it.
+- `browser_upload` has Chrome open the files itself where it lets the extension: with "Allow access to file
+  URLs" on, and no `CHROME_CONTROL_MCP_UPLOAD_ROOTS` set. 40 MB took 0.13 seconds and not 11, and 300 MiB a
+  tenth of a second and not a minute and a half. Where it does not, the pieces a file is sent in overlap, which
+  takes about a third less time, and the first slow upload says how to have the fast way.
 - Built with Qt 6.12.1, and the Linux archives carry only the ICU libraries Qt loads.
 
 ### Fixed
@@ -164,6 +168,7 @@ the user cannot see are marked; and the server speaks the newest MCP revision.
   keys, field values, uploads and storage writes, by then on whatever the next command had on the page.
 - A drag whose press Chrome did not confirm in time left the page with the button held down.
 - `browser_frames` gave the frames of other sites no `name`.
+- `browser_upload` and `browser_clipboard` did not say which element a `target` had turned out to be.
 - `docs/TOOLS.md` named arguments that do not exist.
 
 ### Security

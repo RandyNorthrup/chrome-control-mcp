@@ -103,6 +103,11 @@ struct FakeExtension {
   QString reply_error;
   /// The one command reply_error is for; every command when empty.
   QString failing_cmd;
+  /// Whether Chrome opens files by their paths for it, as its replies say (an
+  /// older one says nothing), and whether it finds none at the paths it is
+  /// given.
+  std::optional<bool> opens_files{};
+  bool finds_none{false};
 
   chrome_control_mcp::BrowserWriteFn writer() {
     return [this](const QJsonObject &command) {
@@ -131,6 +136,14 @@ struct FakeExtension {
            cmd == QLatin1String("snapshot") && !pages.isEmpty()
                ? pages.takeFirst()
                : reply_payload}};
+      if (opens_files.has_value()) {
+        out->insert(QStringLiteral("opensFilesByPath"), *opens_files);
+      }
+      if (finds_none && QJsonDocument(last_command).toJson().contains("path")) {
+        out->insert(QStringLiteral("payload"),
+                    QJsonObject{{QStringLiteral("ok"), true},
+                                {QStringLiteral("needs_bytes"), true}});
+      }
       return true;
     };
   }
@@ -593,6 +606,9 @@ private slots:
   void profiles_statusAndNoticesNameEachProfile();
   void profiles_oldestWinsATieAndAnOlderExtensionIsUnnamed();
   void upload_goesInPiecesToThePageAndAnOlderExtensionKeepsItsBound();
+  void upload_letsChromeOpenTheFilesWhereItCan();
+  void upload_saysHowChromeWouldOpenTheFilesItself();
+  void upload_saysWhatItsTargetTurnedOutToBe();
   void upload_sendsThePiecesToTheFrameOfTheRef();
   void browserPresence_openInputIsNotClosed();
   void browserPresence_waitingBytesAreNotAHangup();
@@ -1972,6 +1988,155 @@ void BrowserBridgeRelayTests::
               .contains(QStringLiteral("uploadChunk")));
   QVERIFY(!commandNames(clipboard_extension)
                .contains(QStringLiteral("uploadStage")));
+}
+
+// The browser_upload commands of a call with @p extension, "uploadStage" and
+// "upload", and the files the last of them names.
+struct SentUpload {
+  QString commands;
+  QJsonArray files;
+  QStringList notes; ///< Beside the reply of each of the calls.
+};
+
+SentUpload uploadTo(FakeExtension &extension, const QJsonArray &paths,
+                    int times = 1,
+                    const QJsonObject &where = {
+                        {QStringLiteral("ref"), QStringLiteral("e1")}}) {
+  extension.reply_payload = pageOfButtons({QStringLiteral("Upload")});
+  SentUpload sent;
+  const bool attached = withAttachedControl(
+      {.extension = thisVersion(), .installed = thisVersion()}, extension,
+      [&](BrowserControl &control) {
+        (void)control.invoke(QStringLiteral("browser_snapshot"),
+                             {{QStringLiteral("tab_id"), 1}});
+        QJsonObject call = where;
+        call.insert(QStringLiteral("paths"), paths);
+        for (int i = 0; i < times; ++i) {
+          extension.commands.clear();
+          const ToolResult result =
+              control.invoke(QStringLiteral("browser_upload"), call);
+          sent.commands =
+              result.is_error ? result.text : sentCommands(extension);
+          sent.notes.append(result.note);
+        }
+      });
+  if (!attached) {
+    sent.commands = QStringLiteral("not attached");
+  }
+  sent.files = extension.last_command.value(QStringLiteral("files")).toArray();
+  return sent;
+}
+
+void BrowserBridgeRelayTests::upload_letsChromeOpenTheFilesWhereItCan() {
+  QTemporaryDir dir;
+  const QString note = uploadFile(dir, QStringLiteral("note.txt"), 100);
+  QVERIFY(!note.isEmpty() && QDir(dir.path()).mkdir(QStringLiteral("album")));
+  const QString photo = uploadFile(dir, QStringLiteral("album/a.png"), 7);
+  QVERIFY(!photo.isEmpty());
+  const QJsonArray both{note, dir.filePath(QStringLiteral("album"))};
+  const auto entry = [](const QJsonArray &files, qsizetype at,
+                        const QString &key) {
+    return files.at(at).toObject().value(key).toVariant().toString();
+  };
+
+  // One command: each file by its path, its size to check it by, and its place
+  // in the folder it came in.
+  FakeExtension opens;
+  opens.opens_files = true;
+  const SentUpload by_path = uploadTo(opens, both);
+  QCOMPARE(by_path.commands, QStringLiteral("upload"));
+  QCOMPARE(by_path.files.size(), 2);
+  QCOMPARE(QFileInfo(entry(by_path.files, 0, QStringLiteral("path"))),
+           QFileInfo(note));
+  QCOMPARE(QFileInfo(entry(by_path.files, 1, QStringLiteral("path"))),
+           QFileInfo(photo));
+  QCOMPARE(entry(by_path.files, 0, QStringLiteral("size")),
+           QStringLiteral("100"));
+  QCOMPARE(entry(by_path.files, 0, QStringLiteral("mime")),
+           QStringLiteral("text/plain"));
+  QCOMPARE(entry(by_path.files, 1, QStringLiteral("rel_path")),
+           QStringLiteral("album/a.png"));
+
+  // A Chrome that sees another disk finds no such file: the bytes are sent.
+  FakeExtension elsewhere;
+  elsewhere.opens_files = true;
+  elsewhere.finds_none = true;
+  const SentUpload sent = uploadTo(elsewhere, QJsonArray{note});
+  QCOMPARE(sent.commands, QStringLiteral("upload uploadStage upload"));
+  QVERIFY(!entry(sent.files, 0, QStringLiteral("upload_id")).isEmpty());
+
+  // No path is given to an extension Chrome opens no files for, nor when the
+  // operator keeps uploads to some folders.
+  FakeExtension closed;
+  closed.opens_files = false;
+  QCOMPARE(uploadTo(closed, QJsonArray{note}).commands,
+           QStringLiteral("uploadStage upload"));
+  qputenv("CHROME_CONTROL_MCP_UPLOAD_ROOTS",
+          QFileInfo(dir.path()).canonicalFilePath().toLocal8Bit());
+  FakeExtension confined;
+  confined.opens_files = true;
+  const SentUpload kept = uploadTo(confined, QJsonArray{note});
+  qunsetenv("CHROME_CONTROL_MCP_UPLOAD_ROOTS");
+  QCOMPARE(kept.commands, QStringLiteral("uploadStage upload"));
+  for (const QJsonObject &command : confined.commands) {
+    QVERIFY(!command.value(QStringLiteral("files"))
+                 .toArray()
+                 .at(0)
+                 .toObject()
+                 .contains(QStringLiteral("path")));
+  }
+}
+
+// Whoever waits for a large file is told, once, how not to; nobody else is.
+void BrowserBridgeRelayTests::upload_saysHowChromeWouldOpenTheFilesItself() {
+  constexpr int kSlow = 8 * 1024 * 1024;
+  const QString tip = QStringLiteral("Allow access to file URLs");
+  QTemporaryDir dir;
+  const QJsonArray large{uploadFile(dir, QStringLiteral("large.bin"), kSlow)};
+  const QJsonArray less{uploadFile(dir, QStringLiteral("less.bin"), kSlow - 1)};
+
+  const auto tips = [&](std::optional<bool> opens_files,
+                        const QJsonArray &paths, bool finds_none = false) {
+    FakeExtension extension;
+    extension.opens_files = opens_files;
+    extension.finds_none = finds_none;
+    const SentUpload sent = uploadTo(extension, paths, 2);
+    QStringList told;
+    for (const QString &note : sent.notes) {
+      told << (note.contains(tip) ? QStringLiteral("tip") : note);
+    }
+    return sent.commands.endsWith(QStringLiteral("upload"))
+               ? told.join(QLatin1Char('|'))
+               : sent.commands;
+  };
+  QCOMPARE(tips(false, large), QStringLiteral("tip|"));
+  QCOMPARE(tips(false, less), QStringLiteral("|"));
+  QCOMPARE(tips(true, large), QStringLiteral("|"));
+  QCOMPARE(tips(true, large, true), QStringLiteral("|"));
+  QCOMPARE(tips(std::nullopt, large), QStringLiteral("|"));
+  qputenv("CHROME_CONTROL_MCP_UPLOAD_ROOTS",
+          QFileInfo(dir.path()).canonicalFilePath().toLocal8Bit());
+  const QString confined = tips(false, large);
+  qunsetenv("CHROME_CONTROL_MCP_UPLOAD_ROOTS");
+  QCOMPARE(confined, QStringLiteral("|"));
+}
+
+// An element named in words: the reply says which one took the files.
+void BrowserBridgeRelayTests::upload_saysWhatItsTargetTurnedOutToBe() {
+  QTemporaryDir dir;
+  const QJsonArray paths{uploadFile(dir, QStringLiteral("note.txt"), 100)};
+  for (const bool opens_files : {true, false}) {
+    FakeExtension extension;
+    extension.opens_files = opens_files;
+    const SentUpload sent =
+        uploadTo(extension, paths, 1,
+                 {{QStringLiteral("tab_id"), 1},
+                  {QStringLiteral("target"), QStringLiteral("Upload button")}});
+    QVERIFY2(sent.commands.endsWith(QStringLiteral("upload")),
+             qPrintable(sent.commands));
+    QVERIFY2(sent.notes.value(0).contains(QStringLiteral("\"Upload\"")),
+             qPrintable(sent.notes.value(0)));
+  }
 }
 
 // A node's number means something in the frame it was read in and in no other:

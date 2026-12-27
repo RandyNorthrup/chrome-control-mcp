@@ -29,6 +29,8 @@ import {
   MAX_SHOT_BASE64,
   MAX_SHOT_EDGE_PX,
   MAX_STAGED_UPLOADS_IN_FLIGHT,
+  MAX_COPIED_UPLOAD_BYTES,
+  MAX_STAGE_PIECES_UNDERWAY,
   MAX_STAGED_UPLOAD_BYTES,
   MAX_STAGE_PIECE_BASE64,
   MAX_STORAGE_KEYS,
@@ -101,6 +103,7 @@ import {
   pointLandsOnFn,
   presenceFreeReadScript,
   presenceVisibilityScript,
+  deliveredFiles,
   resolveFileInputFrom,
   scrollContextFn,
   scrollDistance,
@@ -114,6 +117,7 @@ import {
   selectCallArgs,
   selectOptionFn,
   stageAppendFn,
+  takeFilesFn,
   summarizeChanges,
   whollyInViewFn,
 } from "./lib/dom_scripts.js";
@@ -3518,6 +3522,7 @@ async function reportSideEffects(session, payload, policy) {
 // silently invalidate every other agent's snapshot. A tab the session no longer holds carries a
 // generation of 0; the server holds no refs for it worth checking, and drops it via goneTabIds.
 function stampReply(session, reply) {
+  reply.opensFilesByPath = opensFilesByPath;
   if (session.actedTabId === null) {
     if (session.goneTabIds.size > 0) {
       reply.goneTabIds = [...session.goneTabIds];
@@ -14485,12 +14490,47 @@ async function beginStagedUpload(session, tabId, args, total, size) {
     size,
     next: 0,
     bytes: 0,
+    underway: [],
+    failure: null,
   };
   if (!objectId || tab.domEpoch !== startEpoch) {
     releaseStagedUpload(entry);
     throw new Error("The page could not take the file; nothing was assigned.");
   }
   return entry;
+}
+
+// Hand one piece to the page, after those before it: commands to one page are carried out in the order
+// they are sent. What goes wrong is in entry.failure for the next piece, or the upload itself, to say.
+async function appendPiece(entry, data) {
+  try {
+    const appended = await sendCdp(
+      entry.tabId,
+      "Runtime.callFunctionOn",
+      {
+        objectId: entry.objectId,
+        functionDeclaration: String(stageAppendFn),
+        arguments: [{ value: data }, { value: STAGE_FOLD_BYTES }],
+        returnByValue: true,
+      },
+      entry.sessionId,
+    );
+    if (appended && appended.exceptionDetails) {
+      throw new Error(
+        (appended.exceptionDetails.exception &&
+          appended.exceptionDetails.exception.description) ||
+          appended.exceptionDetails.text ||
+          "stage append threw",
+      );
+    }
+  } catch (error) {
+    entry.failure ||= new Error(
+      "The page changed while the file was being delivered (" +
+        (error && error.message ? error.message : String(error)) +
+        "); nothing was assigned. Send the upload again.",
+      { cause: error },
+    );
+  }
 }
 
 // One piece of a file the page will hold (browser_upload, 1.11.0). Pieces come in order, each is
@@ -14568,37 +14608,18 @@ async function handleUploadStage(session, tabId, args) {
       "The upload's pieces carry more than the file's size; nothing was assigned.",
     );
   }
-  try {
-    const appended = await sendCdp(
-      tabId,
-      "Runtime.callFunctionOn",
-      {
-        objectId: entry.objectId,
-        functionDeclaration: String(stageAppendFn),
-        arguments: [{ value: data }, { value: STAGE_FOLD_BYTES }],
-        returnByValue: true,
-      },
-      entry.sessionId,
-    );
-    if (appended && appended.exceptionDetails) {
-      throw new Error(
-        (appended.exceptionDetails.exception &&
-          appended.exceptionDetails.exception.description) ||
-          appended.exceptionDetails.text ||
-          "stage append threw",
-      );
-    }
-  } catch (error) {
-    forgetUploads(session, [{ upload_id: id }]);
-    throw new Error(
-      "The page changed while the file was being delivered (" +
-        (error && error.message ? error.message : String(error)) +
-        "); nothing was assigned. Send the upload again.",
-      { cause: error },
-    );
-  }
   entry.next += 1;
   entry.bytes += bytes;
+  entry.underway.push(appendPiece(entry, data));
+  // The last one is waited for, so an upload finds its files whole.
+  const room = entry.next === entry.total ? 0 : MAX_STAGE_PIECES_UNDERWAY - 1;
+  while (entry.underway.length > room && !entry.failure) {
+    await entry.underway.shift();
+  }
+  if (entry.failure) {
+    forgetUploads(session, [{ upload_id: id }]);
+    throw entry.failure;
+  }
   return { ok: true, received: entry.next, total: entry.total };
 }
 
@@ -14618,6 +14639,72 @@ function assembleUpload(session, id) {
     ordered.push(piece);
   }
   return ordered.join("");
+}
+
+// Whether Chrome opens a file for this extension by its path: "Allow access to file URLs" on its
+// page in chrome://extensions. Off for one from the Chrome Web Store until the user turns it on, which
+// starts the extension anew. Told to the server in every reply (stampReply).
+let opensFilesByPath = false;
+void Promise.resolve(chrome.extension?.isAllowedFileSchemeAccess?.())
+  .then((allowed) => {
+    opensFilesByPath = allowed === true;
+  })
+  .catch(() => {});
+
+// Have Chrome open files by their paths and give them to the page of @p anchor, an object of it: the
+// handle of what takeFilesFn makes of them, or null when they have to be sent. They go through an
+// input of their own, in no document and known to no script, so the page gets nothing before
+// everything is there. A path is not the same file for Chrome everywhere: one from a sandboxed
+// package, or on another system than the server, sees other disks, hence the sizes.
+async function takeFilesByPath(turn, anchor, files) {
+  const { tabId } = turn;
+  const ask = (params) =>
+    sendCdp(tabId, "Runtime.callFunctionOn", {
+      ...params,
+      objectGroup: CDP_OBJECT_GROUP,
+    });
+  const made = await ask({
+    objectId: anchor,
+    functionDeclaration:
+      'function () { const input = document.createElement("input"); input.type = "file"; ' +
+      "input.multiple = true; return input; }",
+  });
+  const objectId = made && made.result && made.result.objectId;
+  if (!objectId) {
+    return null;
+  }
+  try {
+    await sendCdp(tabId, "DOM.setFileInputFiles", {
+      files: files.map((file) => file.path),
+      objectId,
+    });
+  } catch {
+    return null;
+  }
+  const taken = await ask({
+    objectId,
+    functionDeclaration: String(takeFilesFn),
+    arguments: [
+      { value: files.map((file) => file.size) },
+      { value: MAX_COPIED_UPLOAD_BYTES },
+    ],
+    awaitPromise: true,
+  });
+  return (taken && taken.result && taken.result.objectId) || null;
+}
+
+// What an upload answers when Chrome could not open its files: nothing was done, and the server is to
+// send them.
+const SEND_THE_BYTES = Object.freeze({ ok: true, needs_bytes: true });
+
+// The source of a page function with that of @p helpers, functions it calls by name, inside it: what
+// runs there and what the unit tests call are the same functions.
+function withHelpers(fn, helpers) {
+  const source = String(fn);
+  const body = source.indexOf("{") + 1;
+  return (
+    source.slice(0, body) + helpers.map(String).join("\n") + source.slice(body)
+  );
 }
 
 // Assign the delivered files to a file input, as the user's own choice would. GATED like every
@@ -14646,10 +14733,11 @@ async function handleUpload(session, tabId, args) {
   if (!files.length) {
     throw new Error("browser_upload needs at least one file.");
   }
-  // Each file is either staged in the page (uploadStage), passed by its handle, or held here in
-  // pieces (uploadChunk, from an app older than 1.11.0), passed as base64.
+  // Each file is one that Chrome opens by its path, staged in the page (uploadStage), passed by its
+  // handle, or held here in pieces (uploadChunk, from an app older than 1.11.0), passed as base64.
   const payload = [];
-  const stages = [];
+  const byPath = files.filter((file) => typeof file.path === "string");
+  const stages = byPath.length > 0 ? [null] : [];
   for (const file of files) {
     const name = typeof file.name === "string" ? file.name : "file";
     const mime = typeof file.mime === "string" ? file.mime : "";
@@ -14657,6 +14745,12 @@ async function handleUpload(session, tabId, args) {
       typeof file.rel_path === "string" && file.rel_path.length > 0
         ? file.rel_path
         : "";
+    if (typeof file.path === "string") {
+      const { size } = file;
+      const at = byPath.indexOf(file);
+      payload.push({ stage: 0, at, name, mime, size, rel_path: relPath });
+      continue;
+    }
     const entry = session.uploadChunks.get(file.upload_id);
     if (entry && entry.staged) {
       const elsewhere =
@@ -14674,11 +14768,13 @@ async function handleUpload(session, tabId, args) {
             : "The file did not arrive whole; nothing was assigned. Send the upload again.",
         );
       }
-      const item = { stage: stages.length, name, mime, size: entry.size };
-      if (relPath) {
-        item.rel_path = relPath;
-      }
-      payload.push(item);
+      payload.push({
+        stage: stages.length,
+        name,
+        mime,
+        size: entry.size,
+        rel_path: relPath,
+      });
       stages.push(entry.objectId);
       continue;
     }
@@ -14689,16 +14785,12 @@ async function handleUpload(session, tabId, args) {
         "The file did not arrive whole; nothing was assigned. Send the upload again.",
       );
     }
-    const item = { data, name, mime };
-    if (relPath) {
-      item.rel_path = relPath;
-    }
-    payload.push(item);
+    payload.push({ data, name, mime, rel_path: relPath });
   }
   const backendNodeId = chooser ? chooser.backendNodeId : args.backendNodeId;
   if (chooser && chooser.kind === "picker") {
     try {
-      return await answerFilePicker(turn, chooser, payload, stages);
+      return await answerFilePicker(turn, chooser, payload, stages, byPath);
     } finally {
       forgetUploads(session, files);
     }
@@ -14714,41 +14806,22 @@ async function handleUpload(session, tabId, args) {
   let result;
   try {
     const objectId = await resolveNodeObjectId(tabId, backendNodeId);
-    const point = await resolveActionPoint(turn, backendNodeId).catch(
-      () => null,
-    );
-    if (point) {
-      await moveAgentCursor(tabId, point.x, point.y);
+    const showing = resolveActionTarget(turn, backendNodeId, objectId)
+      .then(({ point }) => moveAgentCursor(tabId, point.x, point.y))
+      .catch(() => null);
+    if (byPath.length > 0) {
+      stages[0] = await takeFilesByPath(turn, objectId, byPath);
+      if (!stages[0]) {
+        return { ...SEND_THE_BYTES };
+      }
     }
-    // Runs in the page: the File and the DataTransfer are the page's own, which is why this works
-    // where the protocol's own file API does not. The resolver's source is inlined into the
-    // declaration rather than duplicated, so the page runs the very function the tests exercise.
+    await showing;
+    // Runs in the page: the File and the DataTransfer are the page's own, so a page cannot tell
+    // these from files its user chose, and a drop zone, which has no input, can be given them.
     const assignFn = function (delivered, ...staged) {
       const transfer = new DataTransfer();
-      for (const item of delivered) {
-        let content;
-        if (typeof item.stage === "number") {
-          const stage = staged[item.stage];
-          content = new Blob([stage.blob, ...stage.pending]);
-        } else {
-          const binary = atob(item.data);
-          content = new Uint8Array(binary.length);
-          for (let i = 0; i < binary.length; i += 1) {
-            content[i] = binary.charCodeAt(i);
-          }
-        }
-        const constructed = new File(
-          [content],
-          item.name,
-          item.mime ? { type: item.mime } : undefined,
-        );
-        if (typeof item.rel_path === "string" && item.rel_path.length > 0) {
-          Object.defineProperty(constructed, "webkitRelativePath", {
-            value: item.rel_path,
-            enumerable: true,
-          });
-        }
-        transfer.items.add(constructed);
+      for (const file of deliveredFiles(delivered, staged)) {
+        transfer.items.add(file);
       }
       const found = resolveFileInputFrom(this);
       if (found.error && !found.none) {
@@ -14819,16 +14892,12 @@ async function handleUpload(session, tabId, args) {
       }
       return reply;
     };
-    // The page gets one self-contained declaration: the resolver's own source in place of the name
-    // the worker knows it by. Nothing is re-implemented for the page, so what runs there and what
-    // the unit tests call are the same function.
-    const declaration = String(assignFn).replace(
-      "resolveFileInputFrom(this)",
-      `(${String(resolveFileInputFrom)})(this)`,
-    );
     result = await sendInput(turn, "Runtime.callFunctionOn", {
       objectId,
-      functionDeclaration: declaration,
+      functionDeclaration: withHelpers(assignFn, [
+        deliveredFiles,
+        resolveFileInputFrom,
+      ]),
       arguments: [
         { value: payload },
         ...stages.map((handle) => ({ objectId: handle })),
@@ -14865,7 +14934,7 @@ async function handleUpload(session, tabId, args) {
 
 // Answer a File System Access picker the page is waiting on (see filePickerShimScript) with the
 // agent's files, as handles the page reads them through. Runs in the page; closes over nothing.
-async function answerFilePicker(turn, chooser, payload, stages = []) {
+async function answerFilePicker(turn, chooser, payload, stages, byPath) {
   const windowObject = await sendCdp(turn.tabId, "Runtime.evaluate", {
     expression: "window",
     contextId: chooser.contextId,
@@ -14875,6 +14944,12 @@ async function answerFilePicker(turn, chooser, payload, stages = []) {
     windowObject && windowObject.result && windowObject.result.objectId;
   if (!objectId) {
     throw new Error("The page could not be reached to answer its file picker.");
+  }
+  if (byPath.length > 0) {
+    stages[0] = await takeFilesByPath(turn, objectId, byPath);
+    if (!stages[0]) {
+      return { ...SEND_THE_BYTES };
+    }
   }
   const answerFn = function (delivered, stateKey, ...staged) {
     const state = this[stateKey];
@@ -14889,23 +14964,8 @@ async function answerFilePicker(turn, chooser, payload, stages = []) {
     if (delivered.length > 1 && !state.pending.multiple) {
       return { ok: false, error: "the page's file picker takes one file" };
     }
-    const handles = delivered.map((item) => {
-      let content;
-      if (typeof item.stage === "number") {
-        const stage = staged[item.stage];
-        content = new Blob([stage.blob, ...stage.pending]);
-      } else {
-        const binary = atob(item.data);
-        content = new Uint8Array(binary.length);
-        for (let i = 0; i < binary.length; i += 1) {
-          content[i] = binary.charCodeAt(i);
-        }
-      }
-      const file = new File(
-        [content],
-        item.name,
-        item.mime ? { type: item.mime } : undefined,
-      );
+    const files = deliveredFiles(delivered, staged);
+    const handles = files.map((file) => {
       // What a page does with an opened handle: read its name and kind, get the file, check or ask
       // for permission. Writing back (createWritable) is a save picker's job and is not offered.
       const handle = {
@@ -14926,15 +14986,7 @@ async function answerFilePicker(turn, chooser, payload, stages = []) {
     pending.resolve(handles);
     return {
       ok: true,
-      files: delivered.map((item, i) => ({
-        name: item.name,
-        size: !handles[i]
-          ? 0
-          : typeof item.stage === "number"
-            ? item.size
-            : atob(item.data).length,
-        type: item.mime || "",
-      })),
+      files: files.map(({ name, size, type }) => ({ name, size, type })),
     };
   };
   // Not before: one that is given up on till then leaves the page its picker.
@@ -14942,7 +14994,7 @@ async function answerFilePicker(turn, chooser, payload, stages = []) {
   turn.tab.fileChooser = null;
   const result = await sendInput(turn, "Runtime.callFunctionOn", {
     objectId,
-    functionDeclaration: String(answerFn),
+    functionDeclaration: withHelpers(answerFn, [deliveredFiles]),
     arguments: [
       { value: payload },
       { value: PICKER_STATE_KEY },

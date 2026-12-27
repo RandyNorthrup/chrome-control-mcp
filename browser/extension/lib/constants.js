@@ -764,9 +764,17 @@ export const MAX_STAGED_UPLOAD_BYTES = 8 * 1024 * 1024 * 1024;
 
 export const MAX_STAGE_PIECE_BASE64 = 512 * 1024;
 
+// The pieces of one file on their way into the page at once. The next one crosses the bridge meanwhile.
+export const MAX_STAGE_PIECES_UNDERWAY = 3;
+
 // How much the page gathers before folding it into a Blob, which Chrome keeps outside the page's
 // heap and spills to disk when large: a large file never sits in the page as arrays of bytes.
 export const STAGE_FOLD_BYTES = 8 * 1024 * 1024;
+
+// Files Chrome opens by their path are copied into the page up to this many bytes a call, so what is
+// done to them on the disk afterwards does not matter. Larger ones the page reads from the disk when
+// it wants them, as it would after a person's own choice.
+export const MAX_COPIED_UPLOAD_BYTES = 32 * 1024 * 1024;
 
 export const UPLOAD_TTL_MS = 10 * 60000;
 

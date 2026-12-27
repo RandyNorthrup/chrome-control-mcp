@@ -435,12 +435,24 @@ emptied its input, as many upload widgets do; the files were delivered, and an e
 is not a failed upload.
 
 A file can be up to 2 GiB, or what `CHROME_CONTROL_MCP_UPLOAD_MAX_MB` sets (whole MiB, 1 to 8192); a
-larger one is refused before any of it is sent, saying so. Since 1.11.0 a file goes to the page a
-piece at a time, straight from the disk into the page that will use it, so neither this server nor
-the extension holds it whole. Delivery runs at the pace of Chrome's extension debugger channel --
-measured at 2 to 6 MB/s -- so a 390 MB video takes one to three minutes, and the call holds this
-server meanwhile, as every call does; a client that times calls out sooner than that needs a longer
-timeout for large files. If the page navigates
+larger one is refused before any of it is sent, saying so. How it gets to the page depends on what
+Chrome lets the extension do:
+
+- **Chrome opens the file itself**, where "Allow access to file URLs" is on for the extension (under
+  Details in `chrome://extensions`). It takes about as long for a video as for a letter: 300 MiB
+  took a tenth of a second. The page has files of up to 32 MiB in one upload as copies, and larger ones as Chrome gives
+  it any file the user chooses: read from the disk when the page reads them, so changing or deleting one
+  before the page is done with it is an error in the page.
+- **In pieces**, where that is off, which it is after an install from the Chrome Web Store until the user
+  turns it on; where `CHROME_CONTROL_MCP_UPLOAD_ROOTS` is set; and where Chrome does not see the same
+  disk as this server, as a Snap or Flatpak package may not. Each piece goes straight from the disk
+  into the page that will use it, so neither this server nor the extension holds the file whole. Delivery
+  runs at the pace of Chrome's extension debugger channel -- measured at 2 to 8 MB/s -- so a 390 MB
+  video takes one to three minutes, and the call holds this server meanwhile, as every call does; a client
+  that times calls out sooner than that needs a longer timeout for large files. The first slow upload
+  says how the user can have the fast way.
+
+If the page navigates
 or the tab is let go while a file is arriving, nothing is assigned and the reply says why. An
 extension older than 1.11.0 carries at most 16 MiB a file, and a larger file is refused with a note
 to reload it; files put on a clipboard (`browser_clipboard`) are held whole and stay at 16 MiB.
