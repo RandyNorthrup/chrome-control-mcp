@@ -282,6 +282,7 @@ private slots:
   static void changes_tooManyToListAreNotListed();
   static void changes_agreeWithTheTextbookComparison();
   static void session_changesAreSinceTheLastLook();
+  static void session_aPageReplacedSinceTheLastLookIsSeenWhole();
   static void session_changesNeedALookAtTheSameDocument();
   static void findQuery_refusesBadArguments();
   static void read_refusesBadArguments();
@@ -1112,6 +1113,38 @@ void BrowserViewsTests::session_changesAreSinceTheLastLook() {
   // compared with this one, not with the first.
   QVERIFY(clickChanges(session, send, page)
               .contains(QStringLiteral("nothing changed since the last look")));
+}
+
+// The user, or the page itself, took the tab to another page between two looks,
+// which no command of ours says: only the reply's document generation does.
+void BrowserViewsTests::session_aPageReplacedSinceTheLastLookIsSeenWhole() {
+  for (const bool changes : {true, false}) {
+    BrowserBridgeSession session;
+    session.onHostConnected();
+    const QString send = refOf(snapshotText(session, messagesPage()),
+                               QStringLiteral("    - button \"Send"));
+    QVERIFY(!send.isEmpty());
+    const auto again = session.beginCommand(
+        QStringLiteral("browser_snapshot"),
+        changes
+            ? QJsonObject{{QStringLiteral("filter"), QStringLiteral("changes")}}
+            : QJsonObject{});
+    QJsonObject reply =
+        frame(again.frame.value(QStringLiteral("id")).toString(),
+              QStringLiteral("snapshot"), messagesPage());
+    reply.insert(QStringLiteral("domEpoch"), 2);
+    const QString text = session.onReply(reply).text;
+    QVERIFY(text.contains(QStringLiteral("Load more")));
+    QVERIFY(!text.contains(QStringLiteral("since the last look")));
+    // The new page has a node of the same number. It is not the old button.
+    const QString now = refOf(text, QStringLiteral("    - button \"Send"));
+    QVERIFY(!now.isEmpty());
+    QVERIFY(now != send);
+    QVERIFY(!session
+                 .beginCommand(QStringLiteral("browser_click"),
+                               QJsonObject{{QStringLiteral("ref"), send}})
+                 .ok);
+  }
 }
 
 void BrowserViewsTests::session_changesNeedALookAtTheSameDocument() {

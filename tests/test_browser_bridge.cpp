@@ -169,6 +169,7 @@ private slots:
   void onReply_unexpectedTypeIsError();
   void reply_forgedSnapshotCmdCannotInstallRefIndex();
   void detachDuringSnapshot_replyDoesNotInstallRefIndex();
+  void aTargetIsLookedForInTheTabOfTheRefBesideIt();
   void navigationInvalidatesRefsFromPriorSnapshot();
   void screenshotReply_populatesImageChannelWithDimsFromPngHeader();
   void screenshotReply_presentationIsSavedNotShown();
@@ -488,6 +489,37 @@ void BrowserBridgeTests::detachDuringSnapshot_replyDoesNotInstallRefIndex() {
       QStringLiteral("browser_click"),
       QJsonObject{{QStringLiteral("ref"), QStringLiteral("e1")}});
   QVERIFY(!click.ok);
+}
+
+void BrowserBridgeTests::aTargetIsLookedForInTheTabOfTheRefBesideIt() {
+  BrowserBridgeSession session;
+  session.onHostConnected();
+  const QString first = refFor(
+      snapshotTab(session, snapshotPayload(7, QStringLiteral("Go")), 11, 1),
+      QStringLiteral("Go"));
+  const QString second = refFor(
+      snapshotTab(session, snapshotPayload(7, QStringLiteral("Go")), 22, 1),
+      QStringLiteral("Go"));
+  QVERIFY(!first.isEmpty() && !second.isEmpty() && first != second);
+  const auto tabOf = [&session](const QJsonObject &arguments) {
+    const auto locate =
+        session.beginLocate({QStringLiteral("Trash")}, arguments);
+    session.retireOutstanding();
+    return locate.frame.value(QStringLiteral("tab_id")).toInteger();
+  };
+  const QString ref = QStringLiteral("ref");
+  QCOMPARE(tabOf({{ref, first}}), 11);
+  QCOMPARE(tabOf({{ref, second}}), 22);
+  QCOMPARE(tabOf({{QStringLiteral("to_ref"), first}}), 11);
+  QCOMPARE(tabOf({{QStringLiteral("submit_ref"), first}}), 11);
+  QCOMPARE(tabOf({{QStringLiteral("fields"),
+                   QJsonArray{QJsonObject{{ref, QString()}},
+                              QJsonObject{{ref, first}}}}}),
+           11);
+  // The caller's word goes first, and without either it is the current tab.
+  QCOMPARE(tabOf({{ref, first}, {QStringLiteral("tab_id"), 22}}), 22);
+  QCOMPARE(tabOf({}), 0);
+  QCOMPARE(tabOf({{ref, QStringLiteral("e999")}}), 0);
 }
 
 void BrowserBridgeTests::navigationInvalidatesRefsFromPriorSnapshot() {

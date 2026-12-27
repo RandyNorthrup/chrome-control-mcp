@@ -132,6 +132,8 @@ the user cannot see are marked; and the server speaks the newest MCP revision.
   `paste` event, so files and formatted text were lost.
 - A ref to an element in a frame of another site could act on whatever had taken its place once that frame
   had loaded another page. It is refused now.
+- When the user, or the page itself, took the tab to another page between two looks, an element of the new
+  page could get the ref of an old one that Chrome had given the same number.
 - `browser_find` missed elements past the 2,000 a snapshot shows; it now looks through 50,000.
 - With `browser_http_auth` armed, a page stopped loading for good if one of its requests was made while a
   command was inside a frame of another site.

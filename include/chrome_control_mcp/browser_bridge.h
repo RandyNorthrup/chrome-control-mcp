@@ -191,6 +191,9 @@ public:
   [[nodiscard]] const QJsonObject &refIndex() const;
   /// O(1) lookup of the tab id a live ref is bound to, or 0 when unknown.
   [[nodiscard]] qint64 tabForRef(const QString &ref) const;
+  /// The tab the refs in a call's arguments are bound to (ref, to_ref,
+  /// submit_ref and those of fields), 0 when they name none.
+  [[nodiscard]] qint64 tabOfRefs(const QJsonObject &arguments) const;
   /// True iff any tab's refs are stale.
   [[nodiscard]] bool refIndexStale() const;
   /// True iff @p tab_id has refs that are stale.
@@ -279,6 +282,10 @@ private:
   // longer holds.
   void dropGoneTabs(const QJsonObject &frame);
   void markTabStale(qint64 tab_id);
+  /// Marks the tab a snapshot reply is about when the reply names another
+  /// document generation than the tab's baseline: what came before it is of
+  /// another page.
+  void markStaleIfReplaced(qint64 tab_id, const QJsonObject &frame);
   void markAllStale();
   // The state for @p tab_id, created clean on first use -- the one place a tab
   // starts being tracked, so no lookup elsewhere has to default-construct one.

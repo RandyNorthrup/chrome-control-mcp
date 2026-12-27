@@ -465,6 +465,24 @@ qint64 BrowserBridgeSession::tabForRef(const QString &ref) const {
   return refTabId(ref_map_, ref);
 }
 
+qint64 BrowserBridgeSession::tabOfRefs(const QJsonObject &arguments) const {
+  QStringList refs;
+  for (const QString &key : {QStringLiteral("ref"), QStringLiteral("to_ref"),
+                             QStringLiteral("submit_ref")}) {
+    refs.append(arguments.value(key).toString());
+  }
+  for (const QJsonValue field :
+       arguments.value(QStringLiteral("fields")).toArray()) {
+    refs.append(field.toObject().value(QStringLiteral("ref")).toString());
+  }
+  for (const QString &ref : std::as_const(refs)) {
+    if (const qint64 tab = ref.isEmpty() ? 0 : tabForRef(ref); tab > 0) {
+      return tab;
+    }
+  }
+  return 0;
+}
+
 void BrowserBridgeSession::onHostConnected() {
   connected_ = true;
   clearRefs();
@@ -543,6 +561,17 @@ void BrowserBridgeSession::markTabStale(qint64 tab_id) {
   if (it != tabs_.end()) {
     it->stale = true;
     it->last_shown_refs.clear();
+  }
+}
+
+void BrowserBridgeSession::markStaleIfReplaced(qint64 tab_id,
+                                               const QJsonObject &frame) {
+  const auto it = tabs_.constFind(tab_id);
+  quint64 epoch = 0;
+  if (it != tabs_.constEnd() && it->have_dom_epoch &&
+      domEpochFromJson(frame.value(QStringLiteral("domEpoch")), &epoch) &&
+      epoch != it->dom_epoch) {
+    markTabStale(tab_id);
   }
 }
 
@@ -745,6 +774,11 @@ BrowserBridgeSession::beginLocate(const QStringList &phrases,
       search.insert(key, arguments.value(key));
     }
   }
+  // A call that gives one element by its ref means the tab of that one.
+  if (const qint64 tab = tabOfRefs(arguments);
+      tab != 0 && !search.contains(QStringLiteral("tab_id"))) {
+    search.insert(QStringLiteral("tab_id"), tab);
+  }
   Outgoing out = beginCommand(QStringLiteral("browser_find"), search);
   if (out.ok) {
     outstanding_args_ =
@@ -876,6 +910,7 @@ qint64 BrowserBridgeSession::fillActionSnapshotResult(
         "call browser_snapshot for its refs.");
     return 0;
   }
+  markStaleIfReplaced(tab, frame);
   QSet<QString> known;
   bool had_baseline = false;
   SnapshotView view =
@@ -1114,6 +1149,7 @@ qint64 BrowserBridgeSession::fillSnapshotResult(quint64 sent_epoch,
     }
     return 0;
   }
+  markStaleIfReplaced(tab, frame);
   QSet<QString> known;
   bool had_baseline = false;
   const bool searching = sent_tool == QLatin1String("browser_find");

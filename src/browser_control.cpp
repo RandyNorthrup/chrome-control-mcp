@@ -503,35 +503,7 @@ quint64 BrowserControl::routeOne(const QString &name,
   qint64 tab_id = 0;
   if (!browser::tabIdFromJson(arguments.value(QStringLiteral("tab_id")),
                               &tab_id)) {
-    const auto tabForRef = [this](const QString &ref, qint64 *out) {
-      if (ref.isEmpty()) {
-        return false;
-      }
-      const qint64 tab = session_.tabForRef(ref);
-      if (tab <= 0) {
-        return false;
-      }
-      if (out != nullptr) {
-        *out = tab;
-      }
-      return true;
-    };
-    for (const QString &key :
-         {QStringLiteral("ref"), QStringLiteral("to_ref")}) {
-      if (tabForRef(arguments.value(key).toString(), &tab_id)) {
-        break;
-      }
-    }
-    if (tab_id == 0 && name == QLatin1String("browser_fill_form")) {
-      const QJsonArray fields =
-          arguments.value(QStringLiteral("fields")).toArray();
-      (void)std::any_of(
-          fields.cbegin(), fields.cend(), [&](const QJsonValue &entry) {
-            return tabForRef(
-                entry.toObject().value(QStringLiteral("ref")).toString(),
-                &tab_id);
-          });
-    }
+    tab_id = session_.tabOfRefs(arguments);
   }
   if (tab_id > 0) {
     const quint64 owner = ownerOfTab(tab_id);

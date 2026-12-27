@@ -344,10 +344,9 @@ async function startSites() {
       response.writeHead(204, headers).end();
       return;
     }
+    const who = url.search.replace(/\W/g, ""); // a word, which the page is named by
     const body =
-      url.pathname === "/form"
-        ? form(url.search.slice(1))
-        : pages[url.pathname]?.(url.search.slice(1));
+      url.pathname === "/form" ? form(who) : pages[url.pathname]?.(who);
     response.writeHead(body ? 200 : 404, {
       "content-type": "text/html; charset=utf-8",
       // Chrome may not keep a page that says it is not to be stored.

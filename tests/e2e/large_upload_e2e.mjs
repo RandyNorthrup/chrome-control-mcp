@@ -197,7 +197,7 @@ async function main() {
     if (pathname === "/framed") {
       response.end(framed(site.address().port));
     } else if (pathname === "/frame") {
-      response.end(frame(searchParams.get("name")));
+      response.end(frame(searchParams.get("name") === "far" ? "far" : "near"));
     } else {
       response.end(PAGES[pathname] || PAGES["/large"]);
     }
