@@ -344,7 +344,7 @@ async function startSites() {
       response.writeHead(204, headers).end();
       return;
     }
-    const who = url.search.replace(/\W/g, ""); // a word, which the page is named by
+    const who = url.search.replace(/[^\w-]/g, ""); // a word, which the page is named by
     const body =
       url.pathname === "/form" ? form(who) : pages[url.pathname]?.(who);
     response.writeHead(body ? 200 : 404, {
