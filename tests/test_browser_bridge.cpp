@@ -206,6 +206,7 @@ private slots:
   void batch5_actionSnapshotFilterScreenshotFormatAndLeanRead();
   void batch1_v118SnapshotDefaultCapO1RefsAndScreenshotFastValidation();
   void batch4_v118MultiFindActionSnapshotsNamedFilesAndClipboardImage();
+  void frame_aNewDocumentTakesNoRefsFromTheOld();
   void batch5_v118OopifFramesPerFrameRefPreservationAndBinding();
   void v1181_staleRefTabMismatchAgentReleaseAndClippedScreenshot();
 };
@@ -472,6 +473,14 @@ void BrowserBridgeTests::detachDuringSnapshot_replyDoesNotInstallRefIndex() {
   QVERIFY(in.matched);
   QVERIFY(session.refIndex().isEmpty()); // dead-DOM snapshot not trusted
   QVERIFY(in.text.contains(QStringLiteral("changed")));
+  // A search for a target answers with refs. That it has none to give is an
+  // error, or the words saying so would be taken for one.
+  const auto locate = session.beginLocate({QStringLiteral("Go")}, {});
+  session.onDetached();
+  const auto located = session.onReply(
+      snapshotFrame(frameId(locate), snapshotPayload(7, QStringLiteral("Go"))));
+  QVERIFY(located.is_error);
+  QVERIFY(located.error.contains(QStringLiteral("changed")));
   // Staleness is per tab now and no tab was ever installed, so there is no
   // flag to check; what matters is that the ref it would have issued does not
   // resolve.
@@ -1919,6 +1928,55 @@ void BrowserBridgeTests::
   QCOMPARE(clip_in.image_mime, QStringLiteral("image/png"));
   QVERIFY(!clip_in.text.contains(img_b64));
   QVERIFY(clip_in.text.contains(QStringLiteral("clip.png")));
+}
+
+// A frame of another site keeps its id when it navigates, and its new page can
+// use the same node ids: a ref into the old one must not come to name what has
+// taken its number, whether the frame is captured by itself or in its page.
+void BrowserBridgeTests::frame_aNewDocumentTakesNoRefsFromTheOld() {
+  BrowserBridgeSession session;
+  session.onHostConnected();
+  const auto look = [&session](const QString &name, const QString &document,
+                               bool alone) {
+    const QJsonObject args =
+        alone ? QJsonObject{{QStringLiteral("frame_id"), QStringLiteral("F")}}
+              : QJsonObject{};
+    const auto out =
+        session.beginCommand(QStringLiteral("browser_snapshot"), args);
+    QJsonObject frame = snapshotPayload(77, name);
+    frame.insert(QStringLiteral("frameId"), QStringLiteral("F"));
+    frame.insert(QStringLiteral("frameDocument"), document);
+    frame.insert(QStringLiteral("parentFrameId"), QString());
+    frame.insert(QStringLiteral("ownerBackendNodeId"), 5);
+    QJsonObject page = snapshotPayload(77, QStringLiteral("On the page"));
+    page.insert(QStringLiteral("frames"), QJsonArray{frame});
+    (void)session.onReply(tabFrame(frameId(out), QStringLiteral("snapshot"),
+                                   alone ? frame : page, kTab, 1));
+    for (const auto &[ref, entry] : session.refIndex().asKeyValueRange()) {
+      const QJsonObject held = entry.toObject();
+      if (held.value(QStringLiteral("name")).toString() == name) {
+        return ref.toString();
+      }
+    }
+    return QString();
+  };
+  const QString cancel =
+      look(QStringLiteral("Cancel"), QStringLiteral("s1:0"), false);
+  QVERIFY(!cancel.isEmpty());
+  // The same document again, either way it is captured: the same element.
+  QCOMPARE(look(QStringLiteral("Cancel"), QStringLiteral("s1:0"), true),
+           cancel);
+  QCOMPARE(look(QStringLiteral("Cancel"), QStringLiteral("s1:0"), false),
+           cancel);
+  // The next one, in a process of its own and then in the same.
+  const QString pay =
+      look(QStringLiteral("Pay"), QStringLiteral("s2:0"), false);
+  QVERIFY(!pay.isEmpty() && pay != cancel);
+  QVERIFY(!session.refIndex().contains(cancel));
+  const QString send =
+      look(QStringLiteral("Send"), QStringLiteral("s2:1"), true);
+  QVERIFY(!send.isEmpty() && send != pay && send != cancel);
+  QVERIFY(!session.refIndex().contains(pay));
 }
 
 void BrowserBridgeTests::

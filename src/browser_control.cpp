@@ -44,6 +44,17 @@ QString protocolMismatchGuidance() {
 // newer than it is, from a newer server.
 constexpr QLatin1StringView kUnknownCommandMarker{"Unknown command: "};
 
+// How long a target the page does not show is waited for, and how often the
+// page is looked at again meanwhile. An agent names a target from what it
+// expects the last action to bring up, which can take a moment to be drawn.
+constexpr std::chrono::milliseconds kTargetWait{3000};
+constexpr std::chrono::milliseconds kTargetPoll{150};
+
+ToolResult errorResult(const QString &message) {
+  return {
+      .text = message, .is_error = true, .image_base64 = {}, .image_mime = {}};
+}
+
 QString serverVersionText() {
   return QString::fromLatin1(kBrowserExtensionVersion);
 }
@@ -745,8 +756,45 @@ ToolResult BrowserControl::fanOut(const QString &name,
           .image_mime = {}};
 }
 
+ToolResult BrowserControl::resolveTargets(quint64 id, const QString &name,
+                                          QJsonObject &arguments,
+                                          QString &note) {
+  const browser::TargetPhrases targets =
+      browser::targetPhrases(name, arguments);
+  if (!targets.error.isEmpty()) {
+    return errorResult(targets.error);
+  }
+  if (targets.phrases.isEmpty()) {
+    return {};
+  }
+  const auto deadline = Clock::now() + kTargetWait;
+  ToolResult located;
+  for (;;) {
+    located = exchange(id, session_.beginLocate(targets.phrases, arguments));
+    if (!located.is_error ||
+        !located.text.startsWith(browser::kNoTargetMatch) || isCancelled() ||
+        Clock::now() >= deadline) {
+      break;
+    }
+    std::this_thread::sleep_for(kTargetPoll);
+  }
+  if (located.is_error) {
+    return located;
+  }
+  const QStringList refs = located.text.split(QLatin1Char('\n'));
+  arguments = browser::withTargetRefs(arguments, refs);
+  QStringList found;
+  for (qsizetype i = 0; i < refs.size(); ++i) {
+    found.append(QStringLiteral("target \"%1\" is %2 [ref=%3]")
+                     .arg(targets.phrases.at(i),
+                          session_.describeRef(refs.at(i)), refs.at(i)));
+  }
+  note = found.join(QLatin1Char('\n'));
+  return {};
+}
+
 ToolResult BrowserControl::dispatch(const QString &name,
-                                    const QJsonObject &arguments) {
+                                    const QJsonObject &given) {
   // A server that stood down at launch (another instance owned the bridge at
   // that instant) tries again on demand: the owner may have been a short-lived
   // tool listing that has long since exited, and a browser tool call is the
@@ -793,9 +841,10 @@ ToolResult BrowserControl::dispatch(const QString &name,
             .image_mime = {}};
   }
   syncConnections();
-  if (fansOut(name, arguments)) {
-    return fanOut(name, arguments);
+  if (fansOut(name, given)) {
+    return fanOut(name, given);
   }
+  QJsonObject arguments = given;
   QString route_error;
   const quint64 target = routeOne(name, arguments, &route_error);
   if (!route_error.isEmpty()) {
@@ -807,6 +856,11 @@ ToolResult BrowserControl::dispatch(const QString &name,
   last_route_ = target;
   if (target != 0) {
     current_connection_ = target;
+  }
+  QString note;
+  ToolResult unresolved = resolveTargets(target, name, arguments, note);
+  if (unresolved.is_error) {
+    return unresolved;
   }
   // The calls that are not one command: their files go first, in pieces the
   // bridge can carry, and the command that uses them follows.
@@ -824,17 +878,18 @@ ToolResult BrowserControl::dispatch(const QString &name,
   // one is serving.
   if (!outgoing.ok && !pipe_.clientConnected()) {
     const BrowserExtensionInstaller installer;
-    const QString note =
+    const QString registration =
         nativeHostRegistrationNote(installer.registeredHostExecutable(),
                                    QCoreApplication::applicationFilePath());
-    if (!note.isEmpty()) {
-      return {.text = outgoing.error + QStringLiteral(" ") + note,
+    if (!registration.isEmpty()) {
+      return {.text = outgoing.error + QStringLiteral(" ") + registration,
               .is_error = true,
               .image_base64 = {},
               .image_mime = {}};
     }
   }
-  const ToolResult result = exchange(target, outgoing);
+  ToolResult result = exchange(target, outgoing);
+  result.note = note;
   if (name == QLatin1String("browser_record_start") && !result.is_error &&
       target != 0) {
     recording_connection_ = target;
@@ -1081,15 +1136,17 @@ ToolResult BrowserControl::uploadInPieces(quint64 id, const QString &name,
   }
   // Each piece goes where the file will be used, so the page can hold it
   // until the last arrives: the tab the upload names (or the session's own),
-  // and the element its ref names, translated exactly as the upload itself
-  // will be. Without a ref the extension uses the picker the page opened.
+  // and the element its ref names, in the frame that has it, translated
+  // exactly as the upload itself will be. Without a ref the extension uses the
+  // picker the page opened.
   const QJsonObject target = session_.previewCommand(name, arguments);
   QJsonObject address;
   qint64 target_tab_id = 0;
   (void)browser::tabIdFromJson(target.value(QStringLiteral("tab_id")),
                                &target_tab_id);
   for (const QString &key :
-       {QStringLiteral("tab_id"), QStringLiteral("backendNodeId")}) {
+       {QStringLiteral("tab_id"), QStringLiteral("backendNodeId"),
+        QStringLiteral("frame_id")}) {
     if (target.contains(key)) {
       address.insert(key, target.value(key));
     }

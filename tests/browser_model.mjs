@@ -13,13 +13,14 @@ export const PROTOCOL = 2;
 // and the listeners the worker registers, which the test fires as Chrome would. @p exported and
 // @p live are the worker names a suite reads (see loadWorker); @p refuseRemovals is how many
 // tabs.remove calls Chrome refuses first, as it does while the user drags a tab; @p cdp answers a
-// debugger command (tabId, method, params) when it returns anything but undefined. Every
-// debugger command is recorded in calls.cdp. @p overrides adds or replaces chrome.* members by
+// debugger command (tabId, method, params, sessionId) when it returns anything but undefined. Every
+// debugger command is recorded in calls.cdp, with the session it was sent to when that is not the
+// page's own. @p overrides adds or replaces chrome.* members by
 // dotted name, for a suite that needs one this model does not give (runtime.reload, storage).
 // @p sakHost, when true, installs S.A.K.'s native host too: every port the worker opens to it is
 // recorded in sakPorts. Without it, that host is not installed. @p sakPolicy is whether an
 // administrator's policy turns that host on (by default, whenever it is installed; see loadWorker).
-// @p console is the worker's console (see loadWorker).
+// @p console is the worker's console, and @p globals the names it sees otherwise (see loadWorker).
 //
 // Windows are the windowIds the tabs carry; windows.getAll and windows.get with populate list
 // their tabs in strip order, and windows.remove closes them (recorded in calls.windowsRemoved).
@@ -39,6 +40,7 @@ export function fakeBrowser({
   sakPolicy = sakHost,
   cookies: jar = [],
   console: sink,
+  globals,
 } = {}) {
   let removalsRefused = 0;
   const tabs = new Map();
@@ -70,10 +72,15 @@ export function fakeBrowser({
       }
       listeners.get(name).push(fn);
     },
-    removeListener: () => {},
+    removeListener: (fn) => {
+      const fns = listeners.get(name) || [];
+      if (fns.includes(fn)) {
+        fns.splice(fns.indexOf(fn), 1);
+      }
+    },
   });
   const fire = (name, ...args) => {
-    for (const fn of listeners.get(name) || []) {
+    for (const fn of [...(listeners.get(name) || [])]) {
       fn(...args);
     }
   };
@@ -289,10 +296,19 @@ export function fakeBrowser({
       attached.delete(tabId);
       return Promise.resolve();
     },
-    "debugger.sendCommand": ({ tabId }, method, params) => {
-      calls.cdp.push({ tabId, method, params });
-      const answer = cdp(tabId, method, params);
-      return Promise.resolve(answer === undefined ? {} : answer);
+    "debugger.sendCommand": ({ tabId, sessionId }, method, params) => {
+      calls.cdp.push(
+        sessionId
+          ? { tabId, sessionId, method, params }
+          : { tabId, method, params },
+      );
+      // Chrome refuses a command by its promise, and never by throwing.
+      try {
+        const answer = cdp(tabId, method, params, sessionId);
+        return Promise.resolve(answer === undefined ? {} : answer);
+      } catch (error) {
+        return Promise.reject(error);
+      }
     },
     "debugger.getTargets": () => Promise.resolve([]),
     "contentSettings.camera.set": (details) => {
@@ -312,6 +328,10 @@ export function fakeBrowser({
     "debugger.onDetach",
     "debugger.onEvent",
     "webNavigation.onCreatedNavigationTarget",
+    "webNavigation.onBeforeNavigate",
+    "webNavigation.onCommitted",
+    "webNavigation.onDOMContentLoaded",
+    "webNavigation.onErrorOccurred",
     "storage.onChanged",
   ]) {
     overrides[name] = on(name);
@@ -327,6 +347,7 @@ export function fakeBrowser({
       : undefined,
     sakPolicy,
     console: sink,
+    globals,
   });
   return {
     worker,
@@ -337,6 +358,8 @@ export function fakeBrowser({
     sakPorts,
     calls,
     fire,
+    // How many of the worker's listeners are on event @p name.
+    listening: (name) => (listeners.get(name) || []).length,
     addTab,
     copy,
     focus: (windowId, focused = true, type = "normal") => {
@@ -356,16 +379,20 @@ export async function attachedBrowser(server = "100", options = {}) {
   return { ...browser, port, session };
 }
 
+const COMMAND_REPLY_MS = 10000;
+
 // Send one command frame the way the relay does and return the reply the worker posted.
 export async function command(port, cmd, args = {}) {
   const id = "c-" + Math.random().toString(36).slice(2);
+  const answer = port.next(
+    (frame) => frame.id === id && frame.type !== "progress",
+    COMMAND_REPLY_MS,
+  );
   port.emit({ type: "command", id, cmd, ...args });
-  for (let i = 0; i < 20; i += 1) {
-    await settle();
-    const reply = port.posted.find((f) => f.id === id && f.type !== "progress");
-    if (reply) {
-      return reply;
-    }
+  const reply = await answer;
+  if (!reply) {
+    throw new Error("no reply to " + cmd);
   }
-  throw new Error("no reply to " + cmd);
+  await settle(); // what the command set going goes on for a little after it
+  return reply;
 }

@@ -847,6 +847,8 @@ f.addEventListener('input', () => parent.postMessage({ cross: f.value.replace(/\
     origin,
     close: () =>
       new Promise((resolve, reject) => {
+        // A connection Chrome opened ahead of need, and never used, would be waited for a minute.
+        server.closeAllConnections();
         server.close((error) => {
           if (error) {
             reject(error);

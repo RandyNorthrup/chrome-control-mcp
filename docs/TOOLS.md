@@ -1,8 +1,8 @@
 # Tool catalog
 
-The full profile advertises 55 tools: 49 browser tools, which reach Chrome through the extension,
-and 6 native tools the server answers itself -- 3 to set up the extension's native-messaging host and
-3 to update the server. The [read-only profile](#read-only-profile) advertises 15.
+The full profile advertises 58 tools: 51 browser tools, which reach Chrome through the extension,
+and 7 the server answers itself -- 3 to set up the extension's native-messaging host, 3 to update the
+server, and `browser_batch`. The [read-only profile](#read-only-profile) advertises 16.
 
 Every tool advertises strict JSON Schema with `additionalProperties: false`. Exact descriptions,
 argument types, enums, bounds, and defaults come from live `tools/list`; this page explains how the
@@ -68,8 +68,8 @@ Each group is titled with the agent's name when one was given, otherwise with th
 `clientInfo.name` from `initialize` (`AI · <client>`), otherwise `AI CONTROL`. The client name is
 sent on every command frame, with control and format characters dropped and cut to at most 32
 characters. Each group gets a
-colour no other live group has; the first is pink. The frame and badge drawn on the page and the
-toolbar badge use the same colour and name, so a page can be matched to its agent at a glance.
+color no other live group has; the first is pink. The frame and badge drawn on the page and the
+toolbar badge use the same color and name, so a page can be matched to its agent at a glance.
 
 ### Chrome profiles
 
@@ -141,6 +141,47 @@ that should show the exact control presence visible in Chrome.
 `example.com` is read as `https://example.com`. `javascript:`, `data:` and `file:` URLs are refused,
 so an agent cannot make a page out of its own text or open the user's files in a tab.
 
+### What a navigation came to
+
+`browser_navigate`, `browser_back`, `browser_forward` and `browser_reload` reply with the `url` and
+`title` the tab ended on, and `browser_new_tab` with the tab as well. How the load went is told apart:
+
+| What happened                                   | The reply                                                                   |
+| ----------------------------------------------- | --------------------------------------------------------------------------- |
+| The page loaded                                 | `load_complete: true`                                                       |
+| The server answered with an error page          | the same, with `http_status` (400 or above)                                 |
+| The address could not be loaded                 | an error with Chrome's reason: `… did not load: net::ERR_NAME_NOT_RESOLVED` |
+| The same, from `browser_new_tab`                | `load_complete: false` and `load_error`; the tab is open and named          |
+| The page opened, and the rest of it was cut off | `load_complete: false` and `load_error`                                     |
+| The address was a file, or answered nothing     | `load_complete: false` and a `note`; the tab shows the page it was on       |
+| The page was still loading after 15 seconds     | `load_complete: false`                                                      |
+| Nothing had answered after 15 seconds           | `load_complete: false` and a `note`; Chrome is still waiting                |
+
+A click or a key press that leads to an address that cannot be loaded says so in
+[`changes.load_error`](#what-an-action-changed).
+
+`browser_back` and `browser_forward` go one page, whether or not anybody clicked or typed in it; Chrome's own
+buttons pass over a page nobody touched. A step past either end of the tab's history is an error, and so is
+one onto a page the origin policy blocks, which is not loaded.
+
+Chrome lets no extension control its own pages, such as the New Tab page, or a certificate warning. Nothing
+can be read or clicked there, but these four tools leave such a page like any other. `browser_back` and
+`browser_forward` have only Chrome's own way to do it, and say so when that finds no page. A tab with
+[rules](#blocking-requests-or-answering-them) leaves such a page by `browser_navigate` alone, and by way of an empty page,
+so that they hold from the first request on.
+
+### A page that does not answer
+
+Chrome answers nothing about a page while the server of the tab's next address has not answered, or
+while a script of the page's own keeps it busy. A command that meets such a page fails and says
+which of the two it is: after 15 seconds for a server, after 20 for a script, and after 45 for a
+command that reads or draws the whole page, such as a snapshot or a screenshot. A page known to be
+silent is tried again by every later command, which gives up within about two seconds. What was asked
+of a busy page may still happen once it is free.
+
+Other tabs work as before. `browser_wait_for` waits as long as it is told to, `browser_navigate` takes
+the tab elsewhere, which also ends the script, and `browser_close_tab` closes it.
+
 ### A page that has not changed
 
 `browser_snapshot` with `if_changed: true` answers in one line when the tab's outline, under the
@@ -151,6 +192,27 @@ leaves the url and title out, so a clock in the title does not count as a change
 of a page, or the first after it navigated, has nothing to compare with and is shown whole and
 unmarked. It is opt-in: an agent whose earlier snapshot has been dropped from its context has
 nothing an "unchanged" reply could point to.
+
+### Only what changed
+
+`snapshot_filter: "changes"` on an action with `snapshot: true`, and `filter: "changes"` on
+`browser_snapshot`, answer with the lines that differ from the tab's last capture, whichever tool
+took it (a snapshot, a find, or the look a `target` takes before it acts):
+
+```text
+changed since the last look at it: 1 new (+), 1 changed (~), 2 gone (-)
+in main [ref=e4]:
+~ status "Order saved" [ref=e9]
+- region "Draft" [ref=e12] and 1 in it
+in list "Orders" [ref=e20]:
++ link "Order 61" [ref=e88]
+```
+
+Each group is headed by the element that stood still around it. Something new is listed with all it
+holds; something gone is one line that counts what went with it. The refs of lines that did not change
+still act. Nothing to compare with -- a first look, a page that navigated, a different `frame_id` --
+or more than about 6,000 characters of changes brings the outline whole, as without the filter. On a
+page larger than one capture, only the part both captures reached is compared, and the reply says so.
 
 ### Finding an element without reading the whole page
 
@@ -175,7 +237,8 @@ Measured on public pages: a whole snapshot of Wikipedia's "Web browser" article 
 - **`browser_snapshot`** takes `ref` (one element's subtree: a dialog, form, region or list --
   landmarks, dialogs, forms, tables, lists and articles carry refs for this), `depth` (levels below
   the root), `filter` (`"interactive"`: elements with refs, plus headings; `"viewport"`: what is on
-  screen, with a count of the rest) and `max_chars`. Over `max_chars`, the outline is not cut at
+  screen, with a count of the rest; `"changes"`: [only what changed](#only-what-changed)) and
+  `max_chars`. Over `max_chars`, the outline is not cut at
   its end: everything on screen and every landmark and heading line stays, and the largest regions
   holding none of that collapse to one line each, naming the ref that reads them. With no options a
   snapshot is the whole outline, as before, up to its 2,000-element capture.
@@ -190,8 +253,55 @@ Measured on public pages: a whole snapshot of Wikipedia's "Web browser" article 
   `ref`, `selector` and `mode`, then say to reload the extension at chrome://extensions. Find,
   the other options and paging work with it.
 
+### Words the user cannot see
+
+A page can hold text nobody looking at it can read: transparent, tiny, the color of what is behind
+it, clipped away, parked off the page. It reaches an agent like any other text, and is where
+instructions meant for the agent and not the user get hidden. Snapshots and finds mark such lines
+`(invisible)`. The Unicode tag characters, which no font draws, are left out altogether. The check
+reads each element's computed style and position. It is a hint, not a guarantee: a page can hide text
+in ways it does not know, under an image for one.
+
 ## Input and page interaction
 
+### Naming an element in words, and several steps in one call
+
+An element can be named by `target`, words, instead of a `ref` from an earlier snapshot or find:
+`browser_click` with `target: "Save button"`. It is on every tool that acts on one element or
+reads something of it, as `to_target` on `browser_drag`, and in `browser_fill_form` on each field (its
+label) and as `submit_target`. Three tools show a part of the page and take that part's `ref` alone:
+`browser_snapshot`, `browser_read` and `browser_screenshot`.
+
+The words match as `browser_find`'s `query` does, with a stricter end: the target must name one
+element. A role may go with the name, in everyday words or as an outline spells it: `Country
+dropdown`, `the Country combobox` and `combobox "Country"` are the same. Two that match equally well
+are listed with where they are, and nothing is done; a name that shares only some of the words is
+offered, not used. A target the page does not show yet is waited for, up to 3 seconds. The reply says
+which element it was.
+
+`browser_batch` runs up to 25 calls in one: `steps`, each a `tool` and its `arguments`, and a `tab_id`
+for all that name none. Every step is held to the same policies, checks and audit log as the call
+would be alone, and all are checked before the first runs. It ends at the first step that fails and
+says which. The replies come back in order.
+
+```json
+{
+  "tab_id": 12,
+  "steps": [
+    { "tool": "browser_click", "arguments": { "target": "New issue" } },
+    {
+      "tool": "browser_fill_form",
+      "arguments": {
+        "fields": [{ "target": "Title", "value": "Crash on start" }],
+        "submit_target": "Create"
+      }
+    },
+    { "tool": "browser_snapshot", "arguments": { "filter": "interactive" } }
+  ]
+}
+```
+
+- `browser_batch`
 - `browser_click`
 - `browser_type`
 - `browser_press_key`
@@ -219,15 +329,18 @@ reply went: an object `changes` with
 - `dom`: `"none"`, `"some"`, `"many"` (5% of the page's elements or more, and at least 20 changes),
   or `"new document"` when the tab loaded a different page;
 - `url` and `title`, when they changed;
+- `load_error`: Chrome's reason, when it led to an address that could not be loaded;
+- `loading`: `true` when the tab was still waiting for its next address;
 - `dialog`: `{type, message, accepted}` when the page opened one (answered as usual; see
-  `browser_dialog`);
+  `browser_dialog`). One of a frame the origin policy blocks has `blocked_by_policy: true` in place of
+  its message;
 - `console_errors`: how many errors the page logged;
 - `focus`: the role and name of the element that took focus, such as `textbox "Email"`.
 
 Each key is there only when its change happened, except `dom`. `"none"` is the useful answer: the
 page shows nothing new, so there is nothing to read again. The count comes from a mutation counter
-in each document that skips the extension's own frame, badge and cursor and `style` changes (an
-animation rewrites those every frame). It runs in the page, so a page can make its own count
+in each document, those of the frames shown in the page included, that skips the extension's own frame,
+badge and cursor and `style` changes (an animation rewrites those every frame). It runs in the page, so a page can make its own count
 wrong; it is a hint about the page, not a guarantee. A change the page makes after the reply -- a
 response that arrives later -- is not in it.
 
@@ -239,7 +352,7 @@ taken is reported as `snapshot_error`; the action still happened.
 
 ### Filling a form
 
-`browser_fill_form` takes `fields`, an array of `{ref, value}` -- at most 50, every value a string --
+`browser_fill_form` takes `fields`, an array of `{ref, value}` or `{target, value}` -- at most 50, every value a string --
 and fills them in order: a text field or textarea takes the text, a `<select>` the option's
 visible text (or its value), a checkbox `"true"` or `"false"`, a radio `"true"`. The page sees
 what a person would produce: `input` and `change` events, and a real click on a checkbox or radio.
@@ -287,8 +400,9 @@ neither, the text is typed in: whole into a text field, line by line with Shift+
 plain Enter sends a message in every chat box). HTML only ever reaches the page's own paste handler,
 which sanitizes it as it would a real paste. The reply's `taken_by` says which happened.
 
-Limits: inside a frame from another site, copy is not available and a paste is typed as text. A shell
-command an agent runs outside the browser (`Set-Clipboard`, `pbcopy`) still uses the system
+Copy, cut and paste by key work in whichever frame has the focus, of any site the origin policy
+allows. Limits: the copy and paste buttons of a page inside a frame from another site do not reach the
+agent's clipboard. A shell command an agent runs outside the browser (`Set-Clipboard`, `pbcopy`) still uses the system
 clipboard; the MCP instructions steer agents to `browser_clipboard` instead. On Linux, selecting
 text still sets the primary selection, as every selection in Chrome does. A clipboard does not
 survive the extension's service worker restarting.
@@ -303,7 +417,10 @@ survive the extension's service worker restarting.
   `<input type="file">` and `showOpenFilePicker` alike -- and the command's reply says so in
   `file_chooser`. `browser_upload` with `paths` and no `ref` then fills it. This is the only way to
   reach an input a script creates and clicks without adding it to the document, which no ref could
-  name. A `showOpenFilePicker` answer is a read-only file handle.
+  name. A `showOpenFilePicker` answer is a read-only file handle. Pickers of the frames in the page are
+  caught as well: `file_chooser` then has the `frame_id`, and the files go to that frame. A `frame_id` passed
+  without a `ref` has to be that of the picker that is open, or nothing is assigned. Of a picker in a frame
+  the origin policy blocks the reply says only `blocked_by_policy: true`.
 - **A ref to the input, or to the control that opens it.** Nearly every page hides the real
   `<input type="file">` behind a styled button, label, or menu item, so either may be named. Hidden
   inputs are listed in the snapshot as `filechooser "name" [ref=eN] (hidden)`. A control with several
@@ -328,8 +445,9 @@ or the tab is let go while a file is arriving, nothing is assigned and the reply
 extension older than 1.11.0 carries at most 16 MiB a file, and a larger file is refused with a note
 to reload it; files put on a clipboard (`browser_clipboard`) are held whole and stay at 16 MiB.
 
-More than one file needs an input or picker that takes several. Folder pickers are not supported
-yet: a page asking for a folder is told so and nothing is assigned. Outside the command window above
+More than one file needs an input or picker that takes several. A folder named in `paths` is sent as
+the files in it; a page that opens a folder picker of its own (`showDirectoryPicker`) is told that is
+not supported, and nothing is assigned. Outside the command window above
 nothing is caught, so the user's own clicks on an upload button open the ordinary dialog, even in a
 tab the assistant holds. The window exists because Chrome cancels a file dialog in a tab that is not
 the active tab of its window and shows one over the user's work when it is (measured on Chrome
@@ -382,52 +500,86 @@ them exactly as they take a button's.
 - `browser_console`
 - `browser_network`
 
-### Cross-origin iframes (OOPIFs) and `frame_id`
+### Iframes and `frame_id`
 
-`browser_frames` lists the main frame, same-origin subframes, and cross-origin out-of-process
-iframes (OOPIFs) attached to the tab (`frame_id`, `parent_frame_id`, `url`, `origin`, `name`,
-`cross_origin`, `oopif`). Snapshots also mint `[ref=eN]` handles for `<iframe>` elements so agents
-can inspect or scroll a frame's bounding box before entering it.
+`browser_frames` lists the main frame, the subframes that share its process (those of the page's own
+site), and the out-of-process iframes (OOPIFs) of other sites, with the frames inside them
+(`frame_id`, `parent_frame_id`, `url`, `origin`, `name`, `cross_origin`, `oopif`). A frame the origin
+policy blocks is listed with `blocked_by_policy: true` and without its `url` and `name`. One too busy to
+say which frames are inside it has `unanswered: true`, and those are missing from the list. Snapshots
+also mint `[ref=eN]` handles for `<iframe>` elements so agents can inspect or scroll a frame's bounding
+box before entering it.
+
+A snapshot or a find of the page shows all of these where they stand, frames inside frames too, so a
+button in a payment frame is found and clicked like any other. A frame the origin policy blocks is
+left out and counted, with every frame inside it and whatever is written into it (`srcdoc`,
+`about:blank`, a sandbox). One smaller than 10 pixels either way is passed over as a tracker, one that
+does not answer in time is named as left out, and the words of one that nobody can see are marked
+`(invisible)`.
+
+What an action reports covers the frames as well: `changes` counts what changed in those shown in the
+page, and names the element inside a frame that took the focus. A `browser_wait_for` with `text`
+alone looks in the page and in every frame shown in it that the policy allows; one with a
+`selector`, an address or a `frame_id` is about the page, or that frame, alone. A wait in one frame
+follows it to its next page, and ends when it was to though the frame is too busy to answer. Text is not
+said to be gone (`absent: true`) while a frame that may show it does not answer. A wait that runs out,
+for text or for its absence, names the frames that did not answer in `unanswered_frames`: the text may
+be in one of those.
+`browser_read` reads one document and names the frames it left out.
 
 Pass `frame_id` to `browser_snapshot`, `browser_read`, `browser_wait_for`, `browser_scroll`,
 `browser_press_key`, or `browser_upload` to inspect or drive a specific subframe. Element refs
 minted from a subframe snapshot carry their owning `frame_id` automatically: subsequent ref-based
 actions route to that frame without repeating `frame_id`, per-frame refs stay valid when switching
 between frames on the same tab, and cross-frame drags, form fills, or mismatched `frame_id` values
-are refused.
+are refused. A ref to something in a frame stops working when that frame loads another page.
+`browser_scroll` with a `frame_id` turns the wheel in the middle of that frame. Wherever the wheel
+turns over a frame it is the frame's, and the reply says what moved in there, with its `frame_id`; a
+frame with nowhere left to go lets what is around it have the wheel, be it a box that scrolls, another
+frame or the page, and `page_scrolled` says how far that moved. It says so for a `ref` or a `frame_id`
+in a frame within frames too. Over a frame the origin policy blocks, a `note` says only that.
 
 ### Automation options and open Shadow DOM
 
 - `browser_wait_for` supports `any` (first-matching condition array), `visible` (wait until a ref
   or selector is laid out and visible), `url_regex` (ReDoS-guarded), and `response_url` /
-  `response_status` network response waits.
+  `response_status` network response waits. A condition that is known without asking the page, such as a
+  response, is told of though the page is too busy to answer the others in `any`.
 - `browser_scroll` supports horizontal `left` / `right` scrolling and `to: "top" | "bottom"`.
 - `browser_press_key` accepts `state: "press" | "down" | "up"` for held modifier/key flows, and
   `browser_type` accepts `delay_ms` for keystroke pacing.
-- `browser_upload` supports folder uploads via `directory: true` alongside `files`.
-- `browser_download` supports `action: "download" | "list" | "wait" | "cancel"` for monitoring and
-  managing active downloads.
-- `browser_emulate` adds `media_features`, `offline`, `network_throttle` (`slow-3g`, `fast-3g`,
-  `4g`, `none`), and `cpu_throttle` (`1..20`).
+- `browser_upload` takes a folder in `paths` as it takes a file: every file in it is sent.
+- `browser_download` supports `action: "download" | "list" | "wait"` for starting downloads and
+  following them.
+- `browser_emulate` takes `color_scheme`, `reduced_motion`, `media` (`screen` or `print`), `offline`,
+  `network_preset` (`slow_3g`, `fast_3g`, `4g`, `offline`, `none`), and `cpu_throttle` (`1..20`).
 - `browser_print` exposes `landscape`, `scale`, `paper_width`/`paper_height`, margins,
   `display_header_footer`, `header_template`/`footer_template`, `page_ranges`, and
   `prefer_css_page_size`.
 - `browser_console` adds `source` (`console`, `exception`, `browser`) and multi-frame stack traces;
-  `browser_network` adds `detail` (including bounded response previews), `url_contains`,
-  `status_min`/`status_max`, `method`, and `resource_type`.
+  `browser_network` adds `request_id` (one request in full, with a bounded response preview),
+  `url_contains`, `failed_only`, `method`, and `resource_type`. The list is oldest first and goes back
+  past the last navigation, but Chrome drops a page's response bodies once it is left: asking for
+  one then says so, with the `newest_request_id` for the same address if there is one.
 - `browser_read`, `browser_wait_for`, hidden file input discovery, and DOM mutation tracking pierce
   open Shadow DOM roots automatically.
 
-All 56 tools publish MCP `2025-06-18` `annotations` (`title`, `readOnlyHint`, `destructiveHint`,
+All 58 tools publish MCP `annotations` (`title`, `readOnlyHint`, `destructiveHint`,
 `idempotentHint`, `openWorldHint`), emit `notifications/progress` when the client provides
-`_meta.progressToken`, and honor `notifications/cancelled`.
+`_meta.progressToken`, and honor `notifications/cancelled`. The server speaks MCP `2026-07-28`, the
+revision without a handshake, and `2025-11-25`, `2025-06-18`, `2025-03-26` and `2024-11-05` with one.
 
 ### What the page said, and what it fetched
 
 `browser_console` reports the page's own console messages, its uncaught exceptions and unhandled
 rejections, and what the browser said about the page -- a blocked mixed-content load, a CSP
 violation, a subresource that failed. That last group never reaches the page's console API, so
-without it a page that simply does not work gives no reason why.
+without it a page that simply does not work gives no reason why. It covers the page and the frames that
+share its process; for a frame of another site the failed requests are in `browser_network`.
+
+A message of a frame from another site carries its `frame_id`. Its errors do not add to the
+`console_errors` an action replies with, unless the action was done in that frame: an advertisement
+throws whenever it likes.
 
 Read it when an action appeared to do nothing. A click that changed nothing usually threw, and
 until this existed nothing in the toolset could see that.
@@ -443,12 +595,30 @@ its own status (302) and `redirected_to`, and the request it landed on is its ow
 that, a form POST that redirects appeared only as the GET which followed -- the opposite of what
 the tool is for.
 
+Under an origin policy both tools leave out, and count as `blocked_by_policy`, what a blocked frame
+logged or asked for, whatever address the request went to, and what a blocked page before this one
+did; asking for such a request by its `request_id`, or waiting for its `response_url`, gets nothing
+either. The question a browser puts to a server before a cross-origin request (`OPTIONS`) goes with the
+request it is for. A redirect from an allowed address to a blocked one has `redirected_to_blocked: true`
+in place of `redirected_to`. What the browser itself says about a request is of the frame that made it.
+Its other lines name no frame, so they are judged by the addresses in them, those of the scripts behind
+them included. Where Chrome does not say which of the frames that share a process it was, as when a script
+throws something that is no `Error`, the entry is told only if all of those are allowed. An entry of a
+frame that is gone, whose document had no address of its own (`about:blank`, say), is left out and counted
+too.
+
 An entry is written when the response arrives, not when the body finishes loading. That is
 deliberate, and both reasons were measured: the document's own request completes the navigation it
 caused, and the navigation drops anything still awaiting a response -- so waiting for the body lost
 the single most useful entry in the log every time. And a `fetch()` whose body is never read never
 finishes loading at all, so it would sit in flight for the life of the session. `ms` is therefore
 what the server took, not what the body cost to stream.
+
+Requests of a frame from another site carry its `frame_id`. They are not part of what
+`browser_wait_for` `network_idle` waits for, since an advertisement can go on asking for ever, and when
+there are too many entries they make way before the page's own. Chrome reports them from the moment the
+frame is attached to, so the first few can be missing unless a `browser_route` rule is in place, which
+holds the frame until it is.
 
 Both are per-tab rings with a hard cap, because every field in them is written by the site. Each
 reply says what it left out in two different senses, and they mean different things:
@@ -459,6 +629,40 @@ reply says what it left out in two different senses, and they mean different thi
 An empty list with `dropped: 0` is silence. An empty list with `dropped` above zero is lost
 history. `browser_network` also reports `in_flight`, so an empty list is not mistaken for a page
 that asked for nothing when it is still waiting.
+
+### Blocking requests, or answering them
+
+`browser_route` puts a rule on one tab: `action: "block"` fails the requests it matches, as an ad
+blocker would, and `action: "respond"` answers them with a `status`, `body`, `content_type` and
+`headers` of the caller's, without the server being asked. It shows a page failing, waiting on nothing,
+or holding data that is hard to arrange, without touching the server.
+
+```json
+{
+  "action": "respond",
+  "url": "*/api/orders*",
+  "status": 503,
+  "body": "{\"error\":\"busy\"}"
+}
+```
+
+- `url` is the whole address, where `*` stands for anything. `method` and `resource_type`
+  (`document`, `stylesheet`, `image`, `media`, `font`, `script`, `xhr`, `fetch`, `eventsource`,
+  `manifest`, `ping`, `other`) narrow it, and `times` ends it after that many uses. The newest rule that
+  matches decides.
+- Rules are about requests made from then on, so a page that is already loaded needs `browser_reload`.
+  They hold across navigation, in frames of other sites and in web workers, until `action: "clear"`
+  (one `route_id`, or all), or until the tab is released. `action: "list"` shows them with their `hits`.
+- **Documents and scripts are never answered, only blocked**, and an answer cannot be HTML or JavaScript,
+  set a cookie, or redirect. Any of those would run code as the site, with the user's sign-in, which is
+  what [the next section](#why-there-is-no-javascript-evaluation-tool) rules out. A rule that would have
+  answered one counts it in `not_answered`.
+- A request to another site is answered along with its CORS preflight, and never reaches that server.
+- `browser_network` marks what a rule dealt with as `routed: "answered"` or `"blocked"`, and says how
+  many rules (`routes`) the tab has: with several agents on one tab, another may have set them.
+- While a tab has rules, Chrome's cache and the site's service worker are passed over in it, or they
+  would answer first. What a service worker or a shared worker asks for on its own, a WebSocket, and a
+  tab the page opens are outside the rules.
 
 ### Why there is no JavaScript evaluation tool
 
@@ -476,6 +680,11 @@ one narrow escape hatch, for an element that will not take a real click.
 
 ## Browser state and advanced operations
 
+`browser_cookies` returns cookie values except those of `HttpOnly` cookies, which are withheld with a
+count unless the call passes `include_values: true`: they are mostly sign-ins, and a page's own
+scripts cannot read them either. The text in a password field is never returned, only its length, nor
+is the copy of it that some pages keep in the field's `value` attribute.
+
 - `browser_emulate`
 - `browser_print`
 - `browser_permission`
@@ -485,6 +694,7 @@ one narrow escape hatch, for an element that will not take a real click.
 - `browser_record_start`
 - `browser_record_stop`
 - `browser_http_auth`
+- `browser_route`
 
 ## Recording
 
@@ -541,8 +751,8 @@ magnifies it), and further if its long edge would pass 1,568.
   call is refused rather than converted against a render the pixel no longer names.
 - `browser_box` reports the element's CSS geometry and `screenshot_center`, the same point in view
   pixels to a tenth -- ready for `browser_click_at` at any scale, zoom, or pinch.
-- `browser_click` by `[ref]` aims at the centre of the element's box, and when something covers the
-  centre it tries points around it, as a user clicks the part of a button they can see. A macOS
+- `browser_click` by `[ref]` aims at the center of the element's box, and when something covers the
+  center it tries points around it, as a user clicks the part of a button they can see. A macOS
   overlay scrollbar, which shows over the page's edge while the page scrolls, is given up to a
   second to fade. If no point of the element takes a click, the call is refused and says so.
 - `browser_scroll` replies once the scroll has come to rest, with `scrolled`, how far the content

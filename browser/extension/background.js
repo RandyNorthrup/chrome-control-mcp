@@ -8,12 +8,16 @@ import {
   CONTROL_FRAME_ID,
   FORCED_CAPTURE_DEADLINE_MS,
   FRAME_FORCING_SCREENCAST,
+  INLINE_FRAME_CAPTURE_MS,
+  SILENT_FRAME_CAPTURE_MS,
   KEY_DEFS,
   MAX_CAPTURE_NODES,
   MAX_CONSOLE_ENTRIES,
   MAX_ENTRY_TEXT_CHARS,
   MAX_ENTRY_URL_CHARS,
   MAX_FILE_INPUT_NODES,
+  MAX_INLINE_FRAMES,
+  MAX_INLINE_FRAME_DEPTH,
   MAX_LIST_FRAMES,
   MAX_LIST_TABS,
   MAX_MEDIA_NODES,
@@ -21,6 +25,7 @@ import {
   MAX_NETWORK_ENTRIES,
   MAX_PDF_BASE64,
   MAX_PENDING_REQUESTS,
+  MAX_SEARCH_NODES,
   MAX_SHOT_BASE64,
   MAX_SHOT_EDGE_PX,
   MAX_STAGED_UPLOADS_IN_FLIGHT,
@@ -37,6 +42,7 @@ import {
   MAX_UPLOADS_IN_FLIGHT,
   MAX_UPLOAD_BASE64,
   MAX_UPLOAD_CHUNKS,
+  MIN_INLINE_FRAME_PX,
   MODIFIER_BITS,
   MOUSE_BUTTONS,
   NAV_TIMEOUT_MS,
@@ -63,6 +69,7 @@ import {
   SNAPSHOT_QUIET_MS,
   SNAPSHOT_SETTLE_CAP_MS,
   SNAPSHOT_SETTLE_POLL_MS,
+  SNAPSHOT_STYLES,
   STAGE_FOLD_BYTES,
   UNFOCUSED_CAPTURE_DEADLINE_MS,
   UPLOAD_TTL_MS,
@@ -100,6 +107,7 @@ import {
   scrollEndScript,
   scrollMovedFn,
   scrollOffsetsAndContextFn,
+  scrollOffsetsAroundFn,
   scrollOffsetsFn,
   scrollRoom,
   scrollToEdgeFn,
@@ -143,6 +151,8 @@ import {
   buildActionableMap,
   buildBoundsMap,
   buildHrefMap,
+  buildInvisibleSet,
+  holderHasRoom,
   buildNodes,
   buildPlaceholderMap,
   capFrameUrls,
@@ -152,10 +162,21 @@ import {
   extractSnapshotMediaAndFileInputs,
   filterSnapshotToFrame,
   flattenFrameTree,
-  mainDocumentBackends,
+  heldDocuments,
+  placedBackends,
   markOffscreen,
+  stripFragment,
   visibleRect,
+  withFrameTrees,
+  withoutDeniedDocuments,
 } from "./lib/snapshot_tree.js";
+import {
+  makeRoute,
+  MAX_ROUTES,
+  routePatterns,
+  routeRequest,
+  routeView,
+} from "./lib/routes.js";
 import {
   agentArg,
   base64ByteLength,
@@ -172,6 +193,7 @@ import {
   cookieView,
   defaultDialogAccept,
   dialogSourceMatches,
+  framesDroppedFirst,
   generatedProfileName,
   groupUpdateFrom,
   hostOf,
@@ -262,18 +284,63 @@ function isExtensionOverlayCspError(entry) {
   );
 }
 
-function recordConsole(tab, entry) {
+// The addresses in what the browser itself says about a page. It does not say which frame it is about,
+// and a frame of the page's own process has its words here too.
+function addressesIn({ url, text, stackTrace }) {
+  const named = String(text || "").match(/https?:\/\/[^\s'"<>()]+/gi) || [];
+  return [
+    ...new Set([
+      String(url || ""),
+      ...((stackTrace && stackTrace.callFrames) || []).map((at) =>
+        String(at.url || ""),
+      ),
+      ...named.map((one) => one.replace(/[.,:;!?]+$/, "")),
+    ]),
+  ];
+}
+
+// @p contextId is the script context that logged it, when one did, in the process of the page or of
+// @p frame, one of another site ({ sessionId, frameId }). @p about are addresses it is about, and
+// @p of whose it is when that is not known by the context (see RECORDED_OF).
+function recordConsole(
+  tab,
+  entry,
+  { contextId = undefined, frame = null, about = [], of = undefined } = {},
+) {
   if (isExtensionOverlayCspError(entry)) {
     return;
   }
+  if (of) {
+    RECORDED_OF.set(entry, of);
+  }
+  // Whose words they are, for a policy that denies them (see handleConsole).
+  const context =
+    tab.contexts.get(contextKey(frame ? frame.sessionId : "", contextId)) ||
+    (frame && !of ? { frameId: frame.frameId, origin: "" } : undefined);
+  if (frame) {
+    entry.frame_id = context ? context.frameId : frame.frameId;
+  }
+  entry.from = [tab.pageUrl, context && context.origin, ...about].filter(
+    Boolean,
+  );
+  const ofFrame =
+    context && context.frameId && context.frameId !== tab.mainFrameId;
+  entry.context = ofFrame ? context : null;
   if (entry && entry.epoch === undefined) {
     entry.epoch = tab.domEpoch;
   }
   if (entry && Array.isArray(entry.frames) && entry.frames.length > 3) {
     entry.frames = entry.frames.slice(0, 3);
   }
+  // What an action's reply counts is the page's, and that of the frame it was done in (errorsHeard):
+  // what else is on the page has errors of its own to go on about.
   if (entry && entry.level === "error") {
-    tab.consoleErrors += 1;
+    if (frame) {
+      const before = tab.frameErrors.get(frame.frameId) || 0;
+      tab.frameErrors.set(frame.frameId, before + 1);
+    } else {
+      tab.consoleErrors += 1;
+    }
   }
   // Coalesce consecutive identical log entries (e.g. repeated framework warnings in a render
   // loop) into a single record carrying `count` so the ring and model context stay readable.
@@ -287,7 +354,10 @@ function recordConsole(tab, entry) {
     prev.level === entry.level &&
     prev.text === entry.text &&
     (prev.source || "console") === (entry.source || "console") &&
-    (prev.at || null) === (entry.at || null)
+    (prev.at || null) === (entry.at || null) &&
+    prev.from.join() === entry.from.join() &&
+    prev.context === entry.context &&
+    haveOneOwner(RECORDED_OF.get(prev), of)
   ) {
     prev.count = (prev.count || 1) + 1;
     if (entry.timestamp_ms !== undefined) {
@@ -302,15 +372,101 @@ function recordConsole(tab, entry) {
   );
 }
 
-function recordNetwork(tab, entry, detail = null) {
-  const dropped = pushBounded(tab.networkEntries, entry, MAX_NETWORK_ENTRIES);
-  tab.networkDropped += dropped;
+// Whose a request or a dialog in a tab's records is, or the browser's line about a request:
+// { frameId, url }, the frame it came from, when Chrome says, and the address of the document that was
+// in it. Of what may have come from any frame in a process it is what ofAnyIn gives. Kept beside the
+// record and not in it, for the record is what an agent is shown (see recordDenials).
+const RECORDED_OF = new WeakMap();
+
+// { process, contexts }: the session that speaks for a process, "" for the page's, and the script
+// contexts of the documents that are in it now, for they may have gone when this is told.
+function ofAnyIn(tab, process) {
+  const contexts = [...tab.contexts.values()].filter(
+    ({ main, sessionId }) => main && sessionId === process,
+  );
+  return { process, contexts };
+}
+
+// Whether two records are of the same frame, or may be of the same ones.
+function haveOneOwner(one, other) {
+  const of = ({ frameId, process, contexts = [] }) => [
+    frameId,
+    process,
+    ...contexts,
+  ];
+  const owners = of(one || {});
+  const others = of(other || {});
+  return (
+    owners.length === others.length &&
+    owners.every((owner, index) => owner === others[index])
+  );
+}
+
+// The same for the request @p requestId of the page's process, which may not have been answered yet.
+// One that is in no record was made before the tab's requests were listened to, or was for something
+// the page had already (see isInlineRequestUrl).
+function ownerOfRequest(tab, requestId) {
+  const pending = tab.networkPending.get(requestId);
+  const entry =
+    pending ||
+    tab.networkEntries.findLast((item) => item.request_id === requestId);
+  return (pending ? pending.of : RECORDED_OF.get(entry)) || ofAnyIn(tab, "");
+}
+
+// The same for a request as it is made. One that asks a server whether it would take another (CORS)
+// is told of by no frame, with an address of its own for the document's: it is of whoever makes the
+// other, which Chrome may tell of only after it.
+function ownerOf(tab, { requestId, frameId, documentURL, initiator }, frame) {
+  const { type, requestId: other } = initiator || {};
+  if (type === "preflight" && other) {
+    const known = tab.networkPending.get(other);
+    const of = known ? known.of : { frameId: "", url: "" };
+    if (!known) {
+      setBounded(tab.preflights, other, of, MAX_PENDING_REQUESTS);
+    }
+    return of;
+  }
+  const of = {
+    frameId: String(frameId || (frame && frame.frameId) || ""),
+    url: String(documentURL || ""),
+  };
+  const before = tab.preflights.get(requestId);
+  if (before) {
+    Object.assign(before, of);
+    tab.preflights.delete(requestId);
+  }
+  return of;
+}
+
+// Put @p value in @p map, which holds no more than @p most: the oldest makes way.
+function setBounded(map, key, value, most) {
+  if (map.size >= most && !map.has(key)) {
+    map.delete(map.keys().next().value);
+  }
+  map.set(key, value);
+}
+
+function recordNetwork(tab, entry, of, detail = null, requestId = undefined) {
+  RECORDED_OF.set(entry, of);
+  const how = tab.routedRequests.get(requestId);
+  if (how) {
+    // By a browser_route rule: the server never saw it.
+    entry.routed = how;
+    tab.routedRequests.delete(requestId);
+  }
+  tab.networkEntries.push(entry);
   if (detail && entry.request_id) {
     tab.networkDetails.set(entry.request_id, detail);
-    if (tab.networkDetails.size > MAX_NETWORK_ENTRIES) {
-      const oldest = tab.networkDetails.keys().next();
-      if (!oldest.done) {
-        tab.networkDetails.delete(oldest.value);
+  }
+  const kept = framesDroppedFirst(tab.networkEntries, MAX_NETWORK_ENTRIES);
+  if (kept.length < tab.networkEntries.length) {
+    tab.networkDropped += tab.networkEntries.length - kept.length;
+    tab.networkEntries = kept;
+    // Each entry's details go with it, and no other's: a redirect's entries share theirs.
+    const listed = new Set(kept.map((item) => item.request_id));
+    for (const id of tab.networkDetails.keys()) {
+      if (!listed.has(id)) {
+        tab.networkDetails.delete(id);
       }
     }
   }
@@ -442,6 +598,10 @@ function makeSession(hub = CC_HUB) {
     // and eventually post a reply into a relay that has already been reset.
     commandGeneration: 0,
 
+    // The command this session is running: over once it was given up on or another one came. It is
+    // asked by whatever would send input, or have the tab's commands go to a frame (see turnOf).
+    command: { over: false },
+
     // Active cancellation waiters registered by long-running awaits (snapshots, navigation waits)
     // so an incoming {type:"cancel"} or port disconnect aborts them immediately instead of sitting
     // behind a slow CDP call until the server drops the pipe.
@@ -557,6 +717,14 @@ function makeTabState(tabId, origin) {
     activeCdpSessionId: null,
     activeFrameId: "",
     mainFrameId: "",
+    // Where a command that reads one frame has its scripts run (see withRealm), and the frame a
+    // command was told to act in, while it runs.
+    activeRealm: null,
+    actingFrame: null,
+    // Who has the four above set and has not put them back yet, and how often they were taken back
+    // from one that did not (see withPlace).
+    placesOpen: new Set(),
+    placeEra: 0,
 
     // Last drawn control-presence fingerprint (domEpoch|rgb|label|x,y), avoiding redundant
     // Runtime.evaluate(controlPresenceScript) + chrome.action IPC on back-to-back commands.
@@ -598,14 +766,47 @@ function makeTabState(tabId, origin) {
     // are gone" and "there were none" are different answers.
     consoleEntries: [],
     consoleDropped: 0,
+    // The page those entries are now about.
+    pageUrl: "",
+    // The script contexts of the page and of every frame in it, by session and id (see noteContext),
+    // and by session, the changes counted in frames whose documents are gone.
+    contexts: new Map(),
+    goneFrameChanges: new Map(),
     // How many error entries the page has logged since the session attached, whether or not the
     // ring still holds them: an action's reply says how many it caused (see changesSince).
     consoleErrors: 0,
+    // The same for each frame of another site, by its id.
+    frameErrors: new Map(),
+
+    // Why the tab's address could not be loaded, while it shows Chrome's own page saying so.
+    loadError: "",
+
+    // Since when the page has left a command unanswered (0: it answers), whether that is for want of
+    // its next address, which of the commands it is working on are long ones (see answeredInTime),
+    // and whether the running one leaves it.
+    silentSince: 0,
+    awaitsAddress: false,
+    longCommands: new Set(),
+    leaving: "",
 
     // Keyed by requestId so a response can be paired with the method and URL that asked for it;
     // CDP reports those on two different events. Bounded for the same reason, and pruned when a
     // request completes so a long-lived page does not accumulate one entry per subresource.
     networkPending: new Map(),
+    // The page as a process that is asked things (see askFrame): the question it has not answered yet,
+    // once it is late with that; which frames are in it, as it last said, until something becomes of
+    // them, and how often something has; whether it is to be asked again at once then, and is being
+    // asked (see learnFrames).
+    itself: {
+      unanswered: null,
+      tree: null,
+      changes: 0,
+      watched: false,
+      asking: false,
+    },
+    // Whose the requests are that ask whether another may be made, by the id of that other one, until
+    // it is told of (see ownerOf).
+    preflights: new Map(),
     networkEntries: [],
     networkDetails: new Map(),
     networkDropped: 0,
@@ -638,6 +839,18 @@ function makeTabState(tabId, origin) {
     // the armed origin. Cleared on detach and on top-frame navigation (Fetch is per-attachment, so it
     // auto-disables on detach too).
     httpAuthCreds: null,
+
+    // The requests browser_route blocks or answers here, oldest rule first (lib/routes.js). They
+    // are the caller's until it clears them: they outlast navigation, and an attachment that ended
+    // (an idle session, DevTools opened) and began again.
+    routes: [],
+    lastRouteId: 0,
+    // Preflights answered for a rule, whose requests are still to come.
+    promised: [],
+    // The sessions of other sites' frames the rules are in place in.
+    framesRouted: new Set(),
+    // Network request id -> how a rule dealt with it, for the network log to say.
+    routedRequests: new Map(),
 
     // The last failure answering a request Fetch paused, or null when none has happened. A
     // urlPattern:"*" interception pauses EVERY request, so a continue/continueWithAuth that never
@@ -673,6 +886,8 @@ function makeTabState(tabId, origin) {
     // refuses a native file dialog to a tab that is not in front, and shows one over the user's work
     // when it is, so an agent never gets a native dialog. browser_upload with no ref fills this.
     fileChooser: null,
+    // The frames with a process of their own whose choosers are caught now, by debugger session.
+    choosersCaughtIn: new Set(),
 
     // Whether the page's file pickers are being caught right now, and the timer that stops catching
     // them a moment after the command that may have opened one.
@@ -728,6 +943,17 @@ function holderOf(tabId) {
 function attachedHolderOf(tabId) {
   const held = holderOf(tabId);
   return held && held.tab.attached ? held : null;
+}
+
+// The events that count while an attachment is still being made. Chrome reports the frames of
+// other sites and the script contexts a page already has during it and never again; and a request
+// held for a rule then would be held for good if nobody answered it.
+const ATTACHING_EVENTS = /^(?:Target\.|Fetch\.|Runtime\.executionContext)/;
+
+// The same, counting an attachment still being made (see ATTACHING_EVENTS).
+function attachingHolderOf(tabId) {
+  const held = holderOf(tabId);
+  return held && (held.tab.attached || held.tab.attaching) ? held : null;
 }
 
 // When the probe now open was opened, or 0 when none is.
@@ -1969,7 +2195,13 @@ async function onScreencastFrame(session, tabId, params) {
   const active = recording && recording.tabId === tabId ? recording : null;
   const sessionId = active ? active.id : null;
   try {
-    if (sessionId && params && params.data) {
+    // A page the origin policy denies leaves a gap in the video, as it does in every reply.
+    if (
+      sessionId &&
+      params &&
+      params.data &&
+      !(await tabDenial(tabId, active.policy))
+    ) {
       const drawPromise = toOffscreen({
         type: "record.frame",
         session: sessionId,
@@ -2066,6 +2298,7 @@ async function handleRecordStart(session, tabId, args) {
     startedAt: Date.now(),
     filename,
     quality: frame.quality,
+    policy: commandOriginPolicy(args),
     frames: 0,
     inFlight: Promise.resolve(),
     timeline: [],
@@ -2106,7 +2339,10 @@ async function handleRecordStop(session) {
   // If a static page or slow headless compositor produced fewer than 2 screencast frames before
   // stop, capture a closing still frame while the recording's screencast is still keeping the tab
   // compositing so MediaRecorder flushes a valid clip instead of zero bytes.
-  if ((recording.frames || 0) < 2) {
+  if (
+    (recording.frames || 0) < 2 &&
+    !(await tabDenial(recording.tabId, recording.policy))
+  ) {
     const still = await raceDeadline(
       sendCdp(
         recording.tabId,
@@ -2523,6 +2759,9 @@ function bumpCommandGeneration(session) {
     return;
   }
   session.commandGeneration++;
+  if (session.command) {
+    session.command.over = true;
+  }
   if (session.cancelWaiters && session.cancelWaiters.size > 0) {
     const waiters = [...session.cancelWaiters];
     session.cancelWaiters.clear();
@@ -2588,6 +2827,7 @@ async function handleCommand(session, msg) {
   // Every arriving frame retires whatever came before it. Polling and long-CDP handlers capture
   // this generation and abort via cancelWaiters, so a command whose relay moved on stops promptly.
   bumpCommandGeneration(session);
+  session.command = { over: false };
   // Counted before anything awaits, so a reload that looks now sees this command.
   versionReload.commandsRunning += 1;
   beginCommand(session, msg);
@@ -2606,7 +2846,11 @@ async function handleCommand(session, msg) {
       type: "result",
       id,
       cmd,
-      payload: reportSideEffects(session, await runCommand(session, cmd, msg)),
+      payload: await reportSideEffects(
+        session,
+        await runCommand(session, cmd, msg),
+        commandOriginPolicy(msg),
+      ),
     };
   } catch (e) {
     reply = {
@@ -2698,6 +2942,21 @@ function endCommand(session, cmd) {
 // opened, `console_errors` when the page logged new errors, `focus` when focus moved, and `dom` --
 // "none", "some", "many", or "new document". It costs two reads of the page, no waiting.
 
+// Commands that only look at a page: they leave its DOM, and so a verified capture of it, as it
+// was, and none is the action an armed dialog answer is waiting for.
+const OBSERVING_COMMANDS = new Set([
+  "snapshot",
+  "read",
+  "listFrames",
+  "console",
+  "network",
+  "getValue",
+  "getAttribute",
+  "box",
+  "screenshot",
+  "waitFor",
+]);
+
 // The commands whose replies say what they changed: everything that delivers input or loads a
 // document.
 const CHANGE_COMMANDS = new Set([
@@ -2719,14 +2978,10 @@ const CHANGE_COMMANDS = new Set([
   "fillForm",
 ]);
 
-// The page's counter, read: {count, quietMs, elements, focusId, focus}, or null for a page that
-// has none (one that was loaded before the session attached and refused the evaluate, or a page
-// the counter could not reach).
-async function readPageChanges(
-  tabId,
-  withFocus,
-  sessionIdOverride = undefined,
-) {
+// One document's counter, read: {count, quietMs, elements, focusId, focus, hasFocus, focusInside}, or
+// null for one that has none (a page that was loaded before the session attached and refused the
+// evaluate, or one the counter could not reach).
+async function readCounter(tabId, sessionId, withFocus) {
   const res = await sendCdp(
     tabId,
     "Runtime.evaluate",
@@ -2738,21 +2993,190 @@ async function readPageChanges(
         "):null;})()",
       returnByValue: true,
     },
-    sessionIdOverride,
+    sessionId || null,
   ).catch(() => null);
   const value = res && res.result ? res.result.value : null;
   return value && Number.isFinite(value.count) ? value : null;
 }
 
+// The same for a frame, by its script context. One too small to be looked at is not counted, and one
+// that was there before the session attached is given a counter now.
+async function readFrameCounter(tabId, context, withFocus) {
+  const read = (install) =>
+    sendCdp(
+      tabId,
+      "Runtime.evaluate",
+      {
+        expression:
+          "(function(){if(" +
+          UNSEEN_FRAME_TEST +
+          "){return null;}" +
+          install +
+          "var c=window.__chrome_control_mcp_changes__;return c?c.read(" +
+          (withFocus ? "true" : "false") +
+          "):{missing:true};})()",
+        returnByValue: true,
+        contextId: context.id,
+      },
+      context.sessionId || null,
+    )
+      .then((res) => (res && res.result ? res.result.value : null))
+      .catch(() => null);
+  let value = await read("");
+  if (value && value.missing) {
+    value = await read(domChangesScript());
+  }
+  return value && Number.isFinite(value.count) ? value : null;
+}
+
+// How many frames of a page are asked at once what they hold, or how often they changed.
+const MAX_ASKED_FRAMES = 200;
+
+// What @p ask gives for each of @p frames, so many at a time.
+async function inTurns(frames, ask) {
+  const all = [];
+  for (let at = 0; at < frames.length; at += MAX_ASKED_FRAMES) {
+    const some = frames.slice(at, at + MAX_ASKED_FRAMES);
+    all.push(...(await Promise.all(some.map(ask))));
+  }
+  return all;
+}
+
+// Whether a frame, asked of itself, is too small for anyone to see what is in it.
+const UNSEEN_FRAME_TEST =
+  "innerWidth<" + MIN_INLINE_FRAME_PX + "||innerHeight<" + MIN_INLINE_FRAME_PX;
+
+// The changes counted in a page, or in the frame @p sessionIdOverride is the session of, and in the
+// frames of its process that are shown in it: to whoever looks at the page they are one page. The
+// count only ever goes up, whatever becomes of the frames. With @p focusPolicy, the focus is told as
+// well: the element that has it, in whichever of them that is, unless that policy denies the frame.
+async function readPageChanges(
+  tabId,
+  focusPolicy,
+  sessionIdOverride = undefined,
+) {
+  const withFocus = focusPolicy !== null;
+  const held = holderOf(tabId);
+  const tab = held ? held.tab : null;
+  const sessionId =
+    (sessionIdOverride === undefined
+      ? tab && tab.activeCdpSessionId
+      : sessionIdOverride) || "";
+  const [page, inside] = await Promise.all([
+    readCounter(tabId, sessionId, withFocus),
+    tab
+      ? frameContexts(tab, sessionId).then((contexts) =>
+          inTurns(contexts, async (context) => ({
+            context,
+            read: await readFrameCounter(tabId, context, withFocus),
+          })),
+        )
+      : [],
+  ]);
+  if (!page) {
+    return null;
+  }
+  const all = { ...page };
+  let focused = null;
+  for (const { context, read } of inside) {
+    if (!read) {
+      continue;
+    }
+    // A document met for the first time is a change of its own.
+    context.counted = read.count + 1;
+    all.quietMs = Math.min(all.quietMs, read.quietMs);
+    all.elements += read.elements;
+    if (withFocus && read.hasFocus && read.focusId && !read.focusInside) {
+      focused = { context, read };
+    }
+  }
+  if (
+    focused &&
+    !(await frameDenials(tab, focusPolicy))(focused.context.frameId)
+  ) {
+    const { context, read } = focused;
+    all.focusId = contextKey(context.sessionId, context.id, read.focusId);
+    all.focus = read.focus;
+  }
+  if (tab) {
+    all.count += tab.goneFrameChanges.get(sessionId) || 0;
+    for (const context of tab.contexts.values()) {
+      all.count += context.sessionId === sessionId ? context.counted : 0;
+    }
+  }
+  return all;
+}
+
+// The script contexts of the frames that share a process with the page, or with the frame whose
+// session @p sessionId is, oldest first.
+async function frameContexts(tab, sessionId) {
+  const here = [...tab.contexts.values()].filter(
+    (context) => context.main && context.sessionId === sessionId,
+  );
+  if (here.length < 2) {
+    return [];
+  }
+  const root = await outermostFrame(tab, sessionId);
+  return here.filter((context) => context.frameId !== root);
+}
+
+// The id of the frame a session is about: the page's own for "".
+async function outermostFrame(tab, sessionId) {
+  if (sessionId) {
+    return tab.sessionToFrame.get(sessionId) || "";
+  }
+  if (!tab.mainFrameId) {
+    const tree = await treeOfFrames(tab, null).catch(() => null);
+    tab.mainFrameId = tree && tree.frame ? String(tree.frame.id) : "";
+  }
+  return tab.mainFrameId;
+}
+
+// The rules of a tab (browser_route) hold from the first request of a page on, which takes the debugger. So
+// it goes from a page the debugger may not attach to by way of an empty one, where that is what it was
+// asked: a step in its history would no longer be the same one from there.
+async function leaveForRules(session, tab) {
+  if (tab.leaving !== "navigate") {
+    throw new Error(
+      "This tab has rules (browser_route) that cannot be applied from the page it shows, which Chrome lets " +
+        "no extension control. Go on with browser_navigate, or clear the rules first.",
+    );
+  }
+  await navigateTab(session, tab.id, null, "load", () =>
+    chrome.tabs.update(tab.id, { url: "about:blank" }),
+  );
+  await ensureAttached(session, tab.id);
+}
+
+// What a page is like before an action, to tell by afterwards what the action changed. Null for one the
+// debugger may not attach to that is about to be left, which needs no debugger.
 async function changeBaseline(session, tabId, frameTarget = null) {
+  const { command } = session;
   const tab = tabStateOf(session, tabId);
-  await ensureAttached(session, tabId);
+  try {
+    await ensureAttached(session, tabId);
+  } catch (error) {
+    if (
+      !tab.leaving ||
+      !UNREACHABLE_PAGE.test(String(error && error.message))
+    ) {
+      throw error;
+    }
+    if (tab.routes.length === 0) {
+      return null;
+    }
+    if (command && command.over) {
+      // The refusal came after the command was given up.
+      throw new Error(COMMAND_OVER, { cause: error });
+    }
+    await leaveForRules(session, tab);
+  }
   const child = frameTarget && frameTarget.child ? frameTarget.child : null;
   const sessionId =
     frameTarget && frameTarget.sessionId ? frameTarget.sessionId : undefined;
   const [info, page] = await Promise.all([
     tabInfo(tabId).catch(() => null),
-    readPageChanges(tabId, false, sessionId),
+    readPageChanges(tabId, null, sessionId),
   ]);
   return {
     epoch: tab.domEpoch,
@@ -2763,12 +3187,13 @@ async function changeBaseline(session, tabId, frameTarget = null) {
     url: info ? info.url : undefined,
     title: info ? info.title : undefined,
     errors: tab.consoleErrors,
+    frameErrors: child ? tab.frameErrors.get(child.frameId) || 0 : 0,
     dialogs: tab.dialogsOpened,
     page,
   };
 }
 
-async function changesSince(session, tabId, before, frameTarget = null) {
+async function changesSince(session, tabId, before, frameTarget, policy) {
   const tab = session.tabs.get(tabId);
   if (!tab) {
     return { changes: {}, page: null }; // the action let the tab go; nothing about it is the agent's to report
@@ -2789,7 +3214,7 @@ async function changesSince(session, tabId, before, frameTarget = null) {
     // skip the wasted Runtime.evaluate against the outgoing/incoming document.
     initiallyNavigated
       ? Promise.resolve(null)
-      : readPageChanges(tabId, true, sessionId),
+      : readPageChanges(tabId, policy, sessionId),
   ]);
   // A same-document SPA route change (history.pushState/replaceState) keeps the same DOM and
   // backendNodeIds; refresh live location.href/title once if chrome.tabs.get has not caught up.
@@ -2883,11 +3308,27 @@ async function changesSince(session, tabId, before, frameTarget = null) {
       : tab.spaNavCount || 0,
     url: info ? info.url : undefined,
     title: info ? info.title : undefined,
-    errors: tab.consoleErrors,
+    // A frame that has gone to another process starts counting again.
+    errors:
+      tab.consoleErrors +
+      Math.max(
+        0,
+        (tab.frameErrors.get(before.frameId) || 0) - before.frameErrors,
+      ),
     dialogs: tab.dialogsOpened,
-    lastDialog: tab.lastDialogOpened,
+    lastDialog:
+      tab.dialogsOpened > before.dialogs
+        ? await toldOfDialog(tab, tab.lastDialogOpened, policy)
+        : null,
     page,
   });
+  if (tab.domEpoch !== before.epoch && tab.loadError) {
+    changes.load_error = tab.loadError;
+  }
+  if (tab.silentSince > 0 && (await navigationPending(tabId))) {
+    // On its way somewhere that has not answered: what it shows is the page it is leaving.
+    changes.loading = true;
+  }
   return { changes, page };
 }
 
@@ -2899,6 +3340,7 @@ async function changesSince(session, tabId, before, frameTarget = null) {
 async function settledSnapshot(
   session,
   tabId,
+  args,
   initialPage = null,
   frameId = "",
   frameSessionId = undefined,
@@ -2918,7 +3360,7 @@ async function settledSnapshot(
       page = await raceWithCancel(
         session,
         startGen,
-        readPageChanges(tabId, false, frameSessionId),
+        readPageChanges(tabId, null, frameSessionId),
         "Snapshot cancelled.",
       );
     }
@@ -2935,12 +3377,23 @@ async function settledSnapshot(
       "Snapshot cancelled.",
     );
   }
-  const captured = await captureSnapshot(
-    session,
-    tabId,
-    frameId ? { frame_id: frameId } : {},
-  );
+  const captured = await captureSnapshot(session, tabId, {
+    origin_policy: args && args.origin_policy,
+    include_frames: Boolean(args && args.include_frames === true),
+    ...(frameId ? { frame_id: frameId } : {}),
+  });
   return { ...captured, domEpoch: tab.domEpoch };
+}
+
+// What a navigation changed that began on a page nobody could look into. A note says the tab still shows it.
+async function changesUnseen(session, tabId, { note, url, title }, policy) {
+  if (note) {
+    return { changes: {}, page: null };
+  }
+  const page = await ensureAttached(session, tabId)
+    .then(() => readPageChanges(tabId, policy))
+    .catch(() => null); // to another page like it
+  return { changes: { dom: "new document", url, title }, page };
 }
 
 // Run an action and add what it changed to its reply, and the snapshot it was asked for. A
@@ -2960,7 +3413,10 @@ async function withChanges(
   if (!result || typeof result !== "object" || Array.isArray(result)) {
     return result;
   }
-  const after = await changesSince(session, tabId, before, frameTarget);
+  const policy = commandOriginPolicy(args);
+  const after = before
+    ? await changesSince(session, tabId, before, frameTarget, policy)
+    : await changesUnseen(session, tabId, result, policy);
   result.changes = after.changes;
   if (args && args.snapshot === true && session.tabs.has(tabId)) {
     const startGen =
@@ -2975,6 +3431,7 @@ async function withChanges(
       result.snapshot = await settledSnapshot(
         session,
         tabId,
+        args,
         after.page,
         frameId,
         frameSessionId,
@@ -2991,23 +3448,52 @@ async function withChanges(
   return result;
 }
 
+// What a reply says of a caught chooser: of one in a frame the policy blocks, only that there was one.
+async function toldOfChooser(session, told, policy) {
+  const tab = session.tabs.get(told.tab_id);
+  if (!policy.active || !told.frame_id || !tab) {
+    return told;
+  }
+  const denial = await frameDenials(tab, policy, { quick: true });
+  const denied = denial(told.frame_id);
+  if (!denied) {
+    return told;
+  }
+  if (denied === FRAME_ADDRESS_UNKNOWN) {
+    // Kept, for the policy is asked again before anything is given to it.
+    return {
+      tab_id: told.tab_id,
+      note:
+        "A frame that does not say its address, which the origin policy needs, asked for a file. " +
+        "browser_upload with paths (no ref needed) gives it one if the policy allows the frame.",
+    };
+  }
+  if (tab.fileChooser && tab.fileChooser.frameId === told.frame_id) {
+    dropFileChooser(tab);
+  }
+  return { tab_id: told.tab_id, blocked_by_policy: true };
+}
+
 // Fold what the command caused into its answer, when the answer has room for it. A payload that
 // is not a plain object (none today) is left exactly as the handler built it.
-function reportSideEffects(session, payload) {
+async function reportSideEffects(session, payload, policy) {
   if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
     return payload;
   }
   if (session.openedDuringCommand.length > 0) {
     payload.opened_tabs = session.openedDuringCommand.map((entry) => ({
       tab_id: entry.tab_id,
-      url: entry.url,
+      ...(pageDenial(entry.url, policy)
+        ? { blocked_by_policy: true }
+        : { url: entry.url }),
       current: entry.tab_id === session.currentTabId,
     }));
     session.openedDuringCommand = [];
   }
   if (session.chooserDuringCommand) {
-    payload.file_chooser = session.chooserDuringCommand;
+    const told = session.chooserDuringCommand;
     session.chooserDuringCommand = null;
+    payload.file_chooser = await toldOfChooser(session, told, policy);
   }
   // A copy or paste button the agent clicked used the agent's clipboard; say so, or the agent
   // cannot tell that the page's "Copied!" put anything anywhere.
@@ -3048,6 +3534,54 @@ function stampReply(session, reply) {
   }
 }
 
+// Commands that go into the frame they were given by themselves.
+const LOOKS_IN_FRAMES = new Set([
+  "snapshot",
+  "read",
+  "waitFor",
+  "listFrames",
+  "screenshot",
+]);
+
+// The frame a command is for, "" for the page: the one it names, or, for files that name no element,
+// the one whose chooser they answer. A file's later pieces go to what its first one made.
+function frameOfCommand(tab, cmd, args) {
+  const named = typeof args.frame_id === "string" ? args.frame_id.trim() : "";
+  if (cmd === "uploadStage" && args.seq !== 0) {
+    return "";
+  }
+  if (
+    (cmd === "uploadStage" || cmd === "upload") &&
+    !Number.isInteger(args.backendNodeId)
+  ) {
+    return frameOfChooser(tab, named);
+  }
+  return named;
+}
+
+// The frame whose caught chooser files are for, when the frame the caller named, if any, is that one.
+function frameOfChooser(tab, named) {
+  const { sessionId } = tab.fileChooser || {};
+  if (sessionId && !tab.sessionToFrame.has(sessionId)) {
+    dropFileChooser(tab); // the frame that asked is gone, and its process with it
+  }
+  if (!tab.fileChooser) {
+    return "";
+  }
+  const { frameId } = tab.fileChooser;
+  if (named && named !== (frameId || tab.mainFrameId)) {
+    throw new Error(
+      "The file picker that is open is " +
+        (frameId
+          ? "frame " + JSON.stringify(frameId) + "'s"
+          : "the page's own") +
+        ", not that of the frame_id given; nothing was assigned. Click the upload control in the " +
+        "frame you mean first, or pass the ref of its file input.",
+    );
+  }
+  return frameId || "";
+}
+
 async function runCommand(session, cmd, args) {
   try {
     return await dispatchCommand(session, cmd, args);
@@ -3076,17 +3610,18 @@ const COMMAND_TABLE = new Map([
   [
     "back",
     {
-      fn: (session, tabId) => handleHistory(session, tabId, "back"),
+      fn: (session, tabId, args) => handleHistory(session, tabId, "back", args),
       tab: true,
-      args: false,
+      args: true,
     },
   ],
   [
     "forward",
     {
-      fn: (session, tabId) => handleHistory(session, tabId, "forward"),
+      fn: (session, tabId, args) =>
+        handleHistory(session, tabId, "forward", args),
       tab: true,
-      args: false,
+      args: true,
     },
   ],
   ["reload", { fn: handleReload, tab: true, args: true }],
@@ -3135,6 +3670,7 @@ const COMMAND_TABLE = new Map([
   ["recordStart", { fn: handleRecordStart, tab: true, args: true }],
   ["recordStop", { fn: handleRecordStop, tab: false, args: false }],
   ["httpAuth", { fn: handleHttpAuth, tab: true, args: true }],
+  ["route", { fn: handleRoute, tab: true, args: true }],
   // Carries bytes only: it names no element and touches no page, so it needs no tab.
   [
     "uploadChunk",
@@ -3153,6 +3689,7 @@ const COMMAND_TABLE = new Map([
 ]);
 
 async function dispatchCommand(session, cmd, args) {
+  const { command } = session;
   if (
     (session && session.ended) ||
     bridgePaused ||
@@ -3182,17 +3719,26 @@ async function dispatchCommand(session, cmd, args) {
     tabId = await commandTabId(session, args);
     tab = session.tabs.get(tabId) || null;
     params.push(tabId);
+    if (tab && tab.placesOpen.size > 0) {
+      await placeLeft(tab);
+    }
   }
   if (entry.args) {
     params.push(args);
   }
   // Enforce merged Chrome Managed Policy + server-forwarded origin allowlist/denylist.
-  const effectiveOriginPolicy = mergeOriginPolicies(
-    managedOriginPolicy,
-    args && args.origin_policy,
-  );
+  const effectiveOriginPolicy = commandOriginPolicy(args);
   if (effectiveOriginPolicy.active) {
-    if (args && typeof args.url === "string" && args.url.trim()) {
+    if (tab) {
+      watchFrames(tab);
+    }
+    // A rule's address is a pattern, and no page is opened or read by it.
+    if (
+      cmd !== "route" &&
+      args &&
+      typeof args.url === "string" &&
+      args.url.trim()
+    ) {
       const denied = checkOriginPolicy(args.url, effectiveOriginPolicy);
       if (denied) {
         throw new Error(denied);
@@ -3213,14 +3759,9 @@ async function dispatchCommand(session, cmd, args) {
       cmd !== "back" &&
       cmd !== "forward";
     if (checkCurrentTab) {
-      const liveTab = await chrome.tabs.get(tabId).catch(() => null);
-      const liveUrl =
-        liveTab && typeof liveTab.url === "string" ? liveTab.url : "";
-      if (liveUrl && /^https?:\/\//i.test(liveUrl)) {
-        const denied = checkOriginPolicy(liveUrl, effectiveOriginPolicy);
-        if (denied) {
-          throw new Error(denied);
-        }
+      const denied = await tabDenial(tabId, effectiveOriginPolicy);
+      if (denied) {
+        throw new Error(denied);
       }
     }
   }
@@ -3231,14 +3772,24 @@ async function dispatchCommand(session, cmd, args) {
   // Capture the exact policy object and clear only if it is STILL that object -- so a fresh arm
   // placed by a later command is never clobbered, only the one scoped here.
   // An upload's pieces are not that command either: they arrive between the arming and the click.
+  // Nor is one that only looks at the page: an agent arms, finds the button, then clicks it, and
+  // the find must not spend the answer meant for the click.
   const scopedPolicy =
     tab && cmd !== "dialog" && cmd !== "uploadStage"
       ? tab.pendingDialogPolicy
       : null;
+  const spendsDialogArm = !OBSERVING_COMMANDS.has(cmd);
   // Expose the arm to the dialog handler only for the duration of this dispatch, so a dialog the
-  // page fires on its own schedule (between tool calls) cannot consume it.
-  if (scopedPolicy !== null) {
+  // page fires on its own schedule (between tool calls, or while the agent looks) cannot consume
+  // it. Waiting is the exception: a dialog on a timer is one an agent arms for and waits out.
+  if (scopedPolicy !== null && (spendsDialogArm || cmd === "waitFor")) {
     tab.dialogArmActive = true;
+  }
+  if (tab) {
+    tab.leaving = LEAVING_COMMANDS.has(cmd) ? cmd : "";
+    if (tab.leaving && tab.attached) {
+      await freePage(tab);
+    }
   }
   // A page that asks for a file during this command gets the agent's answer, not a native dialog
   // Chrome would refuse to a background tab -- or show over the user's work for a foreground one.
@@ -3256,53 +3807,38 @@ async function dispatchCommand(session, cmd, args) {
   }
   // Read-only commands that cannot mutate DOM state preserve the verified snapshot cache;
   // every other tab-scoped command invalidates it immediately.
-  if (
-    tab &&
-    cmd !== "snapshot" &&
-    cmd !== "read" &&
-    cmd !== "listFrames" &&
-    cmd !== "console" &&
-    cmd !== "network" &&
-    cmd !== "getValue" &&
-    cmd !== "getAttribute" &&
-    cmd !== "box" &&
-    cmd !== "screenshot" &&
-    cmd !== "waitFor"
-  ) {
+  if (tab && !OBSERVING_COMMANDS.has(cmd)) {
     tab.lastCapture = null;
   }
   const requestedFrame =
-    tab &&
-    args &&
-    typeof args.frame_id === "string" &&
-    args.frame_id.trim() !== "" &&
-    cmd !== "snapshot" &&
-    cmd !== "read" &&
-    cmd !== "waitFor" &&
-    cmd !== "listFrames" &&
-    cmd !== "screenshot"
-      ? args.frame_id.trim()
+    tab && args && !LOOKS_IN_FRAMES.has(cmd)
+      ? frameOfCommand(tab, cmd, args)
       : "";
-  try {
+  const runEntry = async () => {
     let frameTarget = null;
     if (requestedFrame) {
       await ensureAttached(session, tabId);
       frameTarget = await resolveFrameTarget(session, tabId, requestedFrame);
-      enforceFrameOriginPolicy(frameTarget, args);
-      if (frameTarget.sessionId) {
-        await scrollFrameOwnerIntoView(tab, tabId, frameTarget.frameId);
-      }
-    }
-    const runTarget = async () => {
-      if (frameTarget && frameTarget.sessionId) {
-        return await withFrameSession(
-          tab,
-          frameTarget.sessionId,
-          frameTarget.frameId,
-          () => entry.fn(...params),
+      await enforceFrameOriginPolicy(tab, frameTarget, args);
+      if (frameTarget.sessionId && cmd !== "uploadStage") {
+        await scrollFrameOwnerIntoView(
+          { tab, tabId, command },
+          frameTarget.child.frameId,
         );
       }
-      return await entry.fn(...params);
+    }
+    // The handler takes its own turn first thing, and by then another command may have come.
+    const runTarget = async () => {
+      if (command && command.over) {
+        throw new Error(COMMAND_OVER);
+      }
+      if (!frameTarget || frameTarget.isRoot) {
+        return await entry.fn(...params);
+      }
+      const turn = turnOf(session, tabId);
+      return await withPlace(turn, { actingFrame: frameTarget }, () =>
+        inFrameTarget(turn, frameTarget, () => entry.fn(...params)),
+      );
     };
     if (entry.frames && tabId !== null) {
       // Attached first: the cast is a debugger command, and the handler's own attach would
@@ -3339,6 +3875,16 @@ async function dispatchCommand(session, cmd, args) {
       );
     }
     return await runTarget();
+  };
+  try {
+    const result = await runEntry();
+    await refuseDeniedResult(
+      session,
+      tabId,
+      cmd === "route" ? null : result, // what it names is a rule's pattern
+      effectiveOriginPolicy,
+    );
+    return result;
   } catch (error) {
     throw await explainUnreachablePage(tab, error);
   } finally {
@@ -3347,12 +3893,18 @@ async function dispatchCommand(session, cmd, args) {
     }
     if (tab) {
       tab.dialogArmActive = false;
-      if (scopedPolicy !== null && tab.pendingDialogPolicy === scopedPolicy) {
+      if (
+        spendsDialogArm &&
+        scopedPolicy !== null &&
+        tab.pendingDialogPolicy === scopedPolicy
+      ) {
         tab.pendingDialogPolicy = null;
       }
     }
   }
 }
+
+const UNREACHABLE_PAGE = /Cannot attach to this target|Cannot access a chrome/i;
 
 // Chrome answers "Cannot attach to this target." when the page in a tab is one no extension may
 // drive: its own error and security-warning pages (an expired certificate shows "Privacy error"),
@@ -3360,10 +3912,7 @@ async function dispatchCommand(session, cmd, args) {
 // fault in the bridge. Say what the page is, by the title Chrome gave it, and what to do instead.
 async function explainUnreachablePage(tab, error) {
   const message = String(error && error.message ? error.message : error);
-  if (
-    !tab ||
-    !/Cannot attach to this target|Cannot access a chrome/i.test(message)
-  ) {
+  if (!tab || !UNREACHABLE_PAGE.test(message)) {
     return error;
   }
   const shown = await chrome.tabs.get(tab.id).catch(() => null);
@@ -3802,6 +4351,7 @@ async function detachTab(session, state, { closed = false } = {}) {
     state.heldKeys && state.heldKeys.size > 0
       ? [...state.heldKeys.values()]
       : [];
+  const pickers = pickerDocuments(state);
   // Cleared BEFORE the detach, so the onDetach listener this detach fires does not find the tab
   // still attached and release it a second time.
   state.attached = false;
@@ -3825,9 +4375,12 @@ async function detachTab(session, state, { closed = false } = {}) {
           ),
         ).catch(() => {}),
       ),
-      sendCdp(state.id, "Runtime.evaluate", {
-        expression: filePickerRestoreScript(),
-      }).catch(() => {}),
+      ...pickers.map(({ id }) =>
+        sendCdp(state.id, "Runtime.evaluate", {
+          expression: filePickerRestoreScript(),
+          contextId: id,
+        }).catch(() => {}),
+      ),
       hadFetch
         ? sendCdp(state.id, "Fetch.disable").catch(() => {})
         : Promise.resolve(),
@@ -4995,19 +5548,93 @@ async function armFilePickers(session, tab) {
     return;
   }
   tab.pickersArmed = true;
+  // A frame that does not answer has the request before any input it is sent, so it is not waited for.
+  let limit = null;
+  const longEnough = new Promise((resolve) => {
+    limit = setTimeout(resolve, ARM_FRAMES_MS);
+  });
+  const frames = [...tab.childSessions.values()].map((child) =>
+    catchFileChoosers(tab, child.sessionId, true).catch(() => {}),
+  );
   await Promise.all([
-    sendCdp(tab.id, "Page.setInterceptFileChooserDialog", {
-      enabled: true,
-    }).catch((e) => {
+    catchFileChoosers(tab, null, true).catch((e) => {
       console.warn(
         "[ChromeControlMCP] file chooser interception unavailable:",
         e,
       );
     }),
-    sendCdp(tab.id, "Runtime.evaluate", {
-      expression: filePickerArmScript(true),
-    }).catch(() => {}),
+    runInPickerDocuments(tab, filePickerArmScript(true)),
+    Promise.race([Promise.all(frames), longEnough]),
   ]);
+  clearTimeout(limit);
+}
+
+// How long a command that may open a chooser waits for the frames of other sites to say that theirs
+// will be caught.
+const ARM_FRAMES_MS = 250;
+
+// Have the file choosers of the page (@p sessionId null), or of a frame with a process of its own,
+// caught or shown. Each process answers for its own documents only.
+function catchFileChoosers(tab, sessionId, enabled) {
+  if (sessionId && enabled) {
+    tab.choosersCaughtIn.add(sessionId);
+  }
+  return sendCdp(
+    tab.id,
+    "Page.setInterceptFileChooserDialog",
+    { enabled },
+    sessionId,
+  );
+}
+
+// The documents that may ask for a file with showOpenFilePicker, as script contexts: the page, and
+// the frames of its own origin. Chrome refuses it to any other.
+function pickerDocuments(tab) {
+  const documents = [...tab.contexts.values()].filter(
+    (context) => context.main && !context.sessionId,
+  );
+  const page =
+    documents.find((context) => context.frameId === tab.mainFrameId) ||
+    documents[0];
+  return documents.filter((context) => context.origin === page.origin);
+}
+
+async function runInPickerDocuments(tab, expression) {
+  const places = pickerDocuments(tab).map(({ id }) => ({ contextId: id }));
+  await Promise.all(
+    (places.length > 0 ? places : [{}]).map((place) =>
+      sendCdp(tab.id, "Runtime.evaluate", { expression, ...place }, null).catch(
+        () => {},
+      ),
+    ),
+  );
+}
+
+// Give a page its own showOpenFilePicker back once the debugger is gone from it. A call the stand-in had
+// caught would wait for an answer nobody can give, and so would the user's own next click.
+async function restorePagePickers(tabId) {
+  try {
+    await raceDeadline(
+      Promise.resolve(
+        chrome.scripting.executeScript({
+          target: { tabId, allFrames: true },
+          world: "MAIN",
+          func: pickerRestoreFn,
+          args: [PICKER_STATE_KEY],
+        }),
+      ),
+      INJECTION_MS,
+    );
+  } catch (_e) {
+    // chrome://, the Web Store, a page that does not answer: nothing to put back, or no way to.
+  }
+}
+
+function pickerRestoreFn(key) {
+  const state = window[key];
+  if (state && typeof state.restore === "function") {
+    state.restore();
+  }
 }
 
 function scheduleFilePickerDisarm(session) {
@@ -5027,25 +5654,29 @@ async function disarmFilePickers(tab) {
     return;
   }
   tab.pickersArmed = false;
+  const caughtIn = [...tab.choosersCaughtIn];
+  tab.choosersCaughtIn.clear();
   if (!tab.attached) {
     return; // detaching ended the interception with the attachment
   }
   await Promise.all([
-    sendCdp(tab.id, "Page.setInterceptFileChooserDialog", {
-      enabled: false,
-    }).catch(() => {}),
-    sendCdp(tab.id, "Runtime.evaluate", {
-      expression: filePickerArmScript(false),
-    }).catch(() => {}),
+    ...[null, ...caughtIn].map((sessionId) =>
+      catchFileChoosers(tab, sessionId, false).catch(() => {}),
+    ),
+    runInPickerDocuments(tab, filePickerArmScript(false)),
   ]);
 }
 
 // A page asked for a file and was caught. Kept on the tab for browser_upload to answer, and
-// reported on the reply of the command that caused it.
+// reported on the reply of the command that caused it. `frameId` is the frame that asked, "" for
+// the page itself, and `sessionId` the debugger session it answers in.
 function noteFileChooser(session, tab, chooser) {
+  dropFileChooser(tab);
   tab.fileChooser = Object.assign({ at: Date.now() }, chooser);
+  holdChooserInput(tab, tab.fileChooser);
   session.chooserDuringCommand = {
     tab_id: tab.id,
+    ...(chooser.frameId ? { frame_id: chooser.frameId } : {}),
     kind: chooser.kind,
     multiple: chooser.multiple,
     folder: chooser.directory,
@@ -5055,6 +5686,65 @@ function noteFileChooser(session, tab, chooser) {
         "(no ref needed) to give it the file" +
         (chooser.multiple ? "s." : "."),
   };
+}
+
+function noteInputChooser(session, tab, params, sessionId) {
+  if (!params || !Number.isInteger(params.backendNodeId)) {
+    return;
+  }
+  const asked = String(params.frameId || "");
+  const own = (sessionId && tab.sessionToFrame.get(sessionId)) || "";
+  noteFileChooser(session, tab, {
+    kind: "input",
+    backendNodeId: params.backendNodeId,
+    sessionId: sessionId || null,
+    frameId: asked === tab.mainFrameId ? "" : asked || own,
+    multiple: params.mode === "selectMultiple",
+    directory: params.mode === "uploadFolder",
+  });
+}
+
+let caughtChooserCount = 0;
+
+// Many a page makes its file input for the one click and puts it in no document. The dialog Chrome
+// would have shown keeps such an input alive. Caught, nothing does, and the next garbage collection
+// leaves nobody to give the files to: so the debugger holds the input until it is answered.
+function holdChooserInput(tab, chooser) {
+  if (chooser.kind !== "input") {
+    return;
+  }
+  caughtChooserCount += 1;
+  chooser.group = "ccmcp-chooser-" + caughtChooserCount;
+  void sendCdp(
+    tab.id,
+    "DOM.resolveNode",
+    { backendNodeId: chooser.backendNodeId, objectGroup: chooser.group },
+    chooser.sessionId,
+    true,
+  ).catch(() => {});
+}
+
+// The caught chooser of the frame the command is in. When another frame has opened one since the command
+// was let in there, nobody has asked yet whether that frame may be given anything.
+function chooserHere(tab) {
+  const here = tab.actingFrame ? tab.actingFrame.frameId : "";
+  const chooser = tab.fileChooser;
+  return chooser && (chooser.frameId || "") === here ? chooser : null;
+}
+
+// The tab's caught chooser is answered, or another took its place.
+function dropFileChooser(tab) {
+  const chooser = tab.fileChooser;
+  tab.fileChooser = null;
+  if (chooser && chooser.group && tab.attached) {
+    void sendCdp(
+      tab.id,
+      "Runtime.releaseObjectGroup",
+      { objectGroup: chooser.group },
+      chooser.sessionId,
+      true,
+    ).catch(() => {});
+  }
 }
 
 // What one clipboard may hold. Text and markup are each bounded on their own; files share the
@@ -5169,13 +5859,16 @@ async function restorePageClipboard(tabId, { attached }) {
       chrome.scripting &&
       typeof chrome.scripting.executeScript === "function"
     ) {
-      await Promise.resolve(
-        chrome.scripting.executeScript({
-          target: { tabId, allFrames: true },
-          world: "MAIN",
-          func: clipboardRestoreFn,
-          args: [CLIPBOARD_STATE_KEY],
-        }),
+      await raceDeadline(
+        Promise.resolve(
+          chrome.scripting.executeScript({
+            target: { tabId, allFrames: true },
+            world: "MAIN",
+            func: clipboardRestoreFn,
+            args: [CLIPBOARD_STATE_KEY],
+          }),
+        ),
+        INJECTION_MS,
       ).catch(() => {});
     }
   } catch (_e) {
@@ -5218,12 +5911,26 @@ async function callOnPage(tabId, fnSource, args) {
   return call.result.value;
 }
 
+// What @p ask, a question about the focus put to the page, answers: from the document that has the
+// keyboard when that is one of a frame the page's own scripts cannot reach. `there` runs what
+// follows from it in the same place.
+async function whereFocusIs(turn, policy, ask) {
+  assertTurn(turn);
+  const got = (await ask()) || {};
+  const frame = got.crossFrame ? await focusedFrame(turn.tab, policy) : null;
+  if (!frame) {
+    return { got, there: (fn) => fn(turn) };
+  }
+  const there = (fn) => inFrameContext(turn, frame, fn);
+  return { got: (await there(ask)) || {}, there };
+}
+
 // The agent's copy or cut, from wherever the page has focus. Nothing selected leaves the clipboard
 // as it was, as a real copy does.
-async function copyForAgent(session, tabId, cut) {
-  const tab = tabStateOf(session, tabId);
-  const got =
-    (await callOnPage(
+async function copyForAgent(turn, cut, policy) {
+  const { session, tab, tabId } = turn;
+  const { got, there } = await whereFocusIs(turn, policy, () =>
+    callOnPage(
       tabId,
       "function(cut,maxText,maxHtml){return (" +
         agentCopyFn.toString() +
@@ -5233,14 +5940,15 @@ async function copyForAgent(session, tabId, cut) {
         clipboardCaptureFn.toString() +
         ",cut,maxText,maxHtml);}",
       [cut, MAX_CLIPBOARD_TEXT_CHARS, MAX_CLIPBOARD_HTML_CHARS],
-    )) || {};
+    ),
+  );
   const op = cut ? "cut" : "copy";
   if (got.crossFrame) {
     return {
       [op]: false,
       note:
-        "Focus is inside a frame from another site, which cannot be copied from. Select text " +
-        "in the page itself, or use browser_read for its text.",
+        "Focus is inside a frame that cannot be reached, so nothing was copied. Select text in " +
+        "the page itself, or use browser_read for its text.",
     };
   }
   if (got.password) {
@@ -5268,7 +5976,7 @@ async function copyForAgent(session, tabId, cut) {
   if (cut && got.editable && got.from === "selection") {
     // The page did not handle the cut itself, so the selection goes as a trusted key would take
     // it -- through the page's own beforeinput, like any deletion.
-    await dispatchKey(tabId, KEY_DEFS.backspace, 0);
+    await there((inside) => dispatchKey(inside, KEY_DEFS.backspace, 0));
     removed = true;
   }
   return Object.assign(
@@ -5280,26 +5988,26 @@ async function copyForAgent(session, tabId, cut) {
 // Insert @p text as typed input. A text field takes it in one piece, line breaks and all. A rich
 // region gets it line by line with Shift+Enter between: a plain Enter is "send" in every chat box,
 // and pasting must never send anything.
-async function insertPastedText(tabId, text, field) {
+async function insertPastedText(turn, text, field) {
   if (field) {
-    await sendCdp(tabId, "Input.insertText", { text });
+    await sendInput(turn, "Input.insertText", { text });
     return;
   }
   const lines = text.split(/\r\n|\r|\n/);
   for (let i = 0; i < lines.length; i += 1) {
     if (i > 0) {
-      await dispatchKey(tabId, KEY_DEFS.enter, MODIFIER_BITS.shift);
+      await dispatchKey(turn, KEY_DEFS.enter, MODIFIER_BITS.shift);
     }
     if (lines[i]) {
-      await sendCdp(tabId, "Input.insertText", { text: lines[i] });
+      await sendInput(turn, "Input.insertText", { text: lines[i] });
     }
   }
 }
 
 // The agent's paste, into whatever the page has focus. @p plain drops markup and files, as
 // "paste without formatting" does.
-async function pasteForAgent(session, tabId, plain) {
-  const tab = tabStateOf(session, tabId);
+async function pasteForAgent(turn, plain, policy) {
+  const { session, tab, tabId } = turn;
   const clip = clipboardOf(session, tab.agent);
   if (!clip) {
     return {
@@ -5320,8 +6028,8 @@ async function pasteForAgent(session, tabId, plain) {
           data: file.data,
         })),
   };
-  const got =
-    (await callOnPage(
+  const { got, there } = await whereFocusIs(turn, policy, () =>
+    callOnPage(
       tabId,
       "function(clip){return (" +
         agentPasteFn.toString() +
@@ -5329,7 +6037,8 @@ async function pasteForAgent(session, tabId, plain) {
         clipboardTargetFn.toString() +
         ",clip);}",
       [offered],
-    )) || {};
+    ),
+  );
   const where = got.target ? { target: got.target } : {};
   if (got.handled === "page") {
     return Object.assign(
@@ -5338,15 +6047,17 @@ async function pasteForAgent(session, tabId, plain) {
     );
   }
   if (got.editable && offered.text) {
-    await insertPastedText(tabId, offered.text, got.field === true);
+    await there((inside) =>
+      insertPastedText(inside, offered.text, got.field === true),
+    );
     return Object.assign(
       {
         pasted: true,
         taken_by: "inserted",
-        // A frame from another site cannot be looked into, so whether its focused element took the
-        // text is not known here; the reply says only what was done.
+        // Whether the focused element of a frame that could not be looked into took the text is not
+        // known here; the reply says only what was done.
         note: got.crossFrame
-          ? "Focus is inside a frame from another site, which cannot be looked into: the text " +
+          ? "Focus is inside a frame that cannot be looked into: the text " +
             "was typed into whatever has focus there (formatting and files cannot reach it). " +
             "Check the result with browser_screenshot."
           : undefined,
@@ -5366,16 +6077,16 @@ async function pasteForAgent(session, tabId, plain) {
   );
 }
 
-async function runClipboardOp(session, tabId, op) {
+async function runClipboardOp(turn, op, policy) {
   switch (op) {
     case "copy":
-      return copyForAgent(session, tabId, false);
+      return copyForAgent(turn, false, policy);
     case "cut":
-      return copyForAgent(session, tabId, true);
+      return copyForAgent(turn, true, policy);
     case "paste":
-      return pasteForAgent(session, tabId, false);
+      return pasteForAgent(turn, false, policy);
     case "pastePlain":
-      return pasteForAgent(session, tabId, true);
+      return pasteForAgent(turn, true, policy);
     default:
       throw new Error("Unknown clipboard operation: " + op);
   }
@@ -5383,9 +6094,9 @@ async function runClipboardOp(session, tabId, op) {
 
 // Select a ref'd element's contents, so copy and cut take that element rather than whatever
 // happened to be selected.
-async function selectForClipboard(tabId, backendNodeId) {
-  const objectId = await resolveNodeObjectId(tabId, backendNodeId);
-  const selected = await callOnNode(tabId, objectId, function () {
+async function selectForClipboard(turn, backendNodeId) {
+  const objectId = await resolveNodeObjectId(turn.tabId, backendNodeId);
+  const selected = await actOnNode(turn, objectId, function () {
     const el = this;
     const win = el.ownerDocument.defaultView;
     if (
@@ -5413,7 +6124,8 @@ async function selectForClipboard(tabId, backendNodeId) {
 
 // browser_clipboard. The clipboard is always the agent's that holds the tab.
 async function handleClipboard(session, tabId, args) {
-  const tab = tabStateOf(session, tabId);
+  const turn = turnOf(session, tabId);
+  const { tab } = turn;
   const agent = tab.agent || "";
   const action = String(args.action || "");
   if (action === "write") {
@@ -5492,24 +6204,24 @@ async function handleClipboard(session, tabId, args) {
   if (typeof args.backendNodeId === "number") {
     requireSnapshotTab(session, tabId);
     if (action === "paste") {
-      await handleFocus(session, tabId, args);
+      await handleFocus(session, tabId, args, turn);
     } else {
-      await selectForClipboard(tabId, args.backendNodeId);
+      await selectForClipboard(turn, args.backendNodeId);
     }
   }
   if (action === "copy" || action === "cut") {
     return Object.assign(
       { ok: true, action },
-      await runClipboardOp(session, tabId, action),
+      await runClipboardOp(turn, action, commandOriginPolicy(args)),
     );
   }
   if (action === "paste") {
     return Object.assign(
       { ok: true, action },
       await runClipboardOp(
-        session,
-        tabId,
+        turn,
         args.plain === true ? "pastePlain" : "paste",
+        commandOriginPolicy(args),
       ),
     );
   }
@@ -5532,18 +6244,25 @@ async function answerPageClipboard(session, tab, params) {
   if (id === null || !Number.isInteger(params.executionContextId)) {
     return;
   }
+  // To the page, whatever the command is using just now: script contexts are numbered per process,
+  // and in a frame of another site the same number is a document that never asked.
   const settle = (ok, value) =>
-    sendCdp(tab.id, "Runtime.callFunctionOn", {
-      executionContextId: params.executionContextId,
-      functionDeclaration:
-        "function(key,id,ok,value){var s=window[key];if(s){s.settle(id,ok,value);}}",
-      arguments: [
-        { value: CLIPBOARD_STATE_KEY },
-        { value: id },
-        { value: ok },
-        { value: value === undefined ? null : value },
-      ],
-    }).catch(() => {});
+    sendCdp(
+      tab.id,
+      "Runtime.callFunctionOn",
+      {
+        executionContextId: params.executionContextId,
+        functionDeclaration:
+          "function(key,id,ok,value){var s=window[key];if(s){s.settle(id,ok,value);}}",
+        arguments: [
+          { value: CLIPBOARD_STATE_KEY },
+          { value: id },
+          { value: ok },
+          { value: value === undefined ? null : value },
+        ],
+      },
+      null,
+    ).catch(() => {});
   if (!(tab.inputUntil > Date.now()) || !session.tabs.has(tab.id)) {
     return settle(false);
   }
@@ -5650,7 +6369,15 @@ function markCdpObjectGroupDirty(tabId, sessionId = null) {
   }
 }
 
-function sendCdp(tabId, method, params, sessionIdOverride = undefined) {
+// With @p aside the question is one that nothing waits for, and that it goes unanswered is no reason to
+// give up sooner on what is asked next.
+function sendCdp(
+  tabId,
+  method,
+  params,
+  sessionIdOverride = undefined,
+  aside = false,
+) {
   let sessionId = null;
   if (sessionIdOverride !== undefined) {
     sessionId = sessionIdOverride || null;
@@ -5658,6 +6385,9 @@ function sendCdp(tabId, method, params, sessionIdOverride = undefined) {
     const held = holderOf(tabId);
     if (held && held.tab && held.tab.activeCdpSessionId) {
       sessionId = held.tab.activeCdpSessionId;
+    }
+    if (held && held.tab.activeRealm && method === "Runtime.evaluate") {
+      ({ method, params } = evaluateIn(held.tab.activeRealm, params));
     }
   }
   if (
@@ -5668,7 +6398,276 @@ function sendCdp(tabId, method, params, sessionIdOverride = undefined) {
     markCdpObjectGroupDirty(tabId, sessionId);
   }
   const target = sessionId ? { tabId, sessionId } : { tabId };
-  return chrome.debugger.sendCommand(target, method, params || {});
+  return answeredInTime(
+    target,
+    method,
+    params || {},
+    chrome.debugger.sendCommand(target, method, params || {}),
+    aside,
+  );
+}
+
+// How @p params, a Runtime.evaluate's, are put to one document of a process that holds several: by a
+// script context of it, or by an object that lives in it. A context named already is kept.
+function evaluateIn(realm, params) {
+  if (realm.contextId === undefined) {
+    const { expression, returnByValue, awaitPromise, objectGroup } = params;
+    return {
+      method: "Runtime.callFunctionOn",
+      params: {
+        objectId: realm.objectId,
+        functionDeclaration: "function(){return (" + expression + "\n);}",
+        returnByValue,
+        awaitPromise,
+        objectGroup,
+      },
+    };
+  }
+  return {
+    method: "Runtime.evaluate",
+    params: { contextId: realm.contextId, ...params },
+  };
+}
+
+// What is left of a command that was given up on goes on, with nobody waiting for it, until its next
+// question fails; and the tab may be another command's by then.
+const COMMAND_OVER = "Command cancelled.";
+
+// The turn a command has at a tab, taken as it starts, before it waits for anything: which command
+// it is, and the debugger session its input goes to. Input is sent by it, and frames are gone into
+// by it, so that one that is over does neither: what was meant for a frame would be done to the page
+// the next command is using, at a point nobody meant there.
+function turnOf(session, tabId) {
+  const tab = tabStateOf(session, tabId);
+  return {
+    session,
+    tab,
+    tabId,
+    command: session.command || { over: false },
+    sessionId: tab.activeCdpSessionId || null,
+  };
+}
+
+function assertTurn({ command }) {
+  if (command.over) {
+    throw new Error(COMMAND_OVER);
+  }
+}
+
+// Send input for the command @p turn is of, to where its input goes.
+async function sendInput(turn, method, params) {
+  assertTurn(turn);
+  return await sendCdp(turn.tabId, method, params, turn.sessionId);
+}
+
+// Run @p fn with the tab's commands going to @p place: some of the fields of PAGE_PLACE. It is given
+// the turn to send input by from there.
+async function withPlace(turn, place, fn) {
+  assertTurn(turn);
+  const { tab } = turn;
+  const before = Object.fromEntries(
+    Object.keys(place).map((field) => [field, tab[field]]),
+  );
+  const era = tab.placeEra;
+  let leave = null;
+  const open = new Promise((resolve) => {
+    leave = resolve;
+  });
+  tab.placesOpen.add(open);
+  Object.assign(tab, place);
+  try {
+    return await fn({ ...turn, sessionId: tab.activeCdpSessionId || null });
+  } finally {
+    if (tab.placeEra === era) {
+      Object.assign(tab, before);
+    }
+    tab.placesOpen.delete(open);
+    leave();
+  }
+}
+
+// Where a tab's commands go when nothing says otherwise: the page.
+const PAGE_PLACE = {
+  activeCdpSessionId: null,
+  activeFrameId: "",
+  activeRealm: null,
+  actingFrame: null,
+};
+
+function takePlaceBack(tab) {
+  tab.placeEra += 1;
+  tab.placesOpen.clear();
+  Object.assign(tab, PAGE_PLACE);
+}
+
+// How long a command waits for the one before it to be done with the frame it was in.
+const PLACE_LEAVE_MS = 1000;
+
+// A command that was given up on may still be waiting for a frame to answer, and until it has, the
+// tab's commands go to that frame: a key meant for the page was reported as pressed in it.
+async function placeLeft(tab) {
+  const end = Date.now() + PLACE_LEAVE_MS;
+  while (tab.placesOpen.size > 0) {
+    const left = end - Date.now();
+    if (left <= 0) {
+      takePlaceBack(tab);
+      return;
+    }
+    await raceDeadline(Promise.all([...tab.placesOpen]), left);
+  }
+}
+
+// Run @p fn with the scripts it has the page run put to the document @p realm names: { contextId }
+// or { objectId }.
+function withRealm(turn, realm, fn) {
+  return withPlace(turn, { activeRealm: realm }, fn);
+}
+
+// -- a page that does not answer ----------------------------------------------
+//
+// Chrome keeps back every command meant for a page while the page's next address has not answered,
+// and while a script of its own keeps it busy: for good, if neither ever ends. One server that takes
+// a connection and says nothing, or one endless loop, held the command that met it and every one
+// after it, for whatever tab, until the bridge gave the whole extension up. So every command is
+// watched, and fails once the page has been silent for long enough to say so.
+
+// How often a command that is still unanswered looks at why.
+const SILENCE_LOOK_MS = 500;
+// How long a page may be silent, when no address is being waited for (NAV_TIMEOUT_MS is for that).
+const PAGE_BUSY_MS = 20000;
+// The same for a command that reads or draws all of the page, which a very large one takes long over.
+const PAGE_LONG_MS = 45000;
+const LONG_COMMANDS = new Set([
+  "Accessibility.getFullAXTree",
+  "DOMSnapshot.captureSnapshot",
+  "Page.captureScreenshot",
+  "Page.printToPDF",
+]);
+// The commands the page itself answers, which show whether it does. Chrome answers some of the
+// others for it.
+const PAGE_COMMANDS = /^(?:Runtime|DOM|DOMSnapshot|Accessibility)\./;
+// How long a page that is being left is given to show that it answers at all, and how long a script
+// or a style sheet put into a page is waited for.
+const PAGE_PING_MS = 1500;
+const INJECTION_MS = 1000;
+
+const PAGE_WAITING_TEXT =
+  "The tab is waiting for the server of its next address, which has not answered, and nothing in " +
+  "it can be read or used until it does. Wait with browser_wait_for, or take the tab elsewhere " +
+  "with browser_navigate.";
+const PAGE_BUSY_TEXT =
+  "The page does not answer: a script of its own is keeping it busy, or something it opened, such " +
+  "as the print dialog, is holding it up. What was asked of it may still happen. browser_navigate " +
+  "takes the tab elsewhere; other tabs work as before.";
+
+class PageSilentError extends Error {}
+
+async function navigationPending(tabId) {
+  const tab = await chrome.tabs.get(tabId).catch(() => null);
+  return Boolean(tab && tab.pendingUrl);
+}
+
+// @p answer, Chrome's to @p method, or a PageSilentError when the page keeps it waiting too long.
+// A frame with a session of its own is held to the same times, but what it does says nothing about
+// the page around it.
+function answeredInTime({ tabId, sessionId }, method, params, answer, aside) {
+  const held = holderOf(tabId);
+  if (!held) {
+    return answer;
+  }
+  const { tab } = held;
+  const asked = Date.now();
+  // One that waits for something in the page to happen is late without the page being silent.
+  const speaks =
+    !sessionId && PAGE_COMMANDS.test(method) && params.awaitPromise !== true;
+  // A page known to be silent is not given longer because of what it is asked.
+  const long =
+    LONG_COMMANDS.has(method) && (Boolean(sessionId) || tab.silentSince === 0);
+  const call = {};
+  if (long && !sessionId) {
+    tab.longCommands.add(call);
+  }
+  return new Promise((resolve, reject) => {
+    let timer = null;
+    let settled = false;
+    const look = async () => {
+      const pending = await navigationPending(tabId);
+      if (settled) {
+        return;
+      }
+      if (speaks && tab.silentSince === 0) {
+        tab.silentSince = asked;
+      } else if (tab.silentSince > 0 && tab.awaitsAddress && !pending) {
+        tab.silentSince = Date.now(); // the new page is there, and has its own time to answer
+      }
+      tab.awaitsAddress = pending;
+      const since = (!sessionId && tab.silentSince) || asked;
+      const allowed = pending
+        ? NAV_TIMEOUT_MS
+        : long || (!sessionId && tab.longCommands.size > 0)
+          ? PAGE_LONG_MS
+          : PAGE_BUSY_MS;
+      const now = Date.now();
+      // A page that was busy may be free again: each command finds out for itself.
+      const tried = pending || tab.leaving || now - asked >= PAGE_PING_MS;
+      if (tried && now - since >= allowed) {
+        settled = true;
+        if (!sessionId && !aside) {
+          tab.silentSince = since; // whatever it was asked, it is known not to answer
+        }
+        reject(
+          new PageSilentError(pending ? PAGE_WAITING_TEXT : PAGE_BUSY_TEXT),
+        );
+        return;
+      }
+      timer = setTimeout(look, SILENCE_LOOK_MS);
+    };
+    const end = (settle, value) => {
+      clearTimeout(timer);
+      tab.longCommands.delete(call);
+      if (speaks) {
+        tab.silentSince = 0;
+        tab.awaitsAddress = false;
+      }
+      if (!settled) {
+        settled = true;
+        settle(value);
+      }
+    };
+    timer = setTimeout(look, SILENCE_LOOK_MS);
+    Promise.resolve(answer).then(
+      (value) => end(resolve, value),
+      (error) => end(reject, error),
+    );
+  });
+}
+
+// The commands that take a tab off the page it is on.
+const LEAVING_COMMANDS = new Set(["navigate", "back", "forward", "reload"]);
+
+// Make sure the page in @p tab holds nothing up, because it is about to be left: end the load it is
+// waiting for, which going elsewhere cancels anyway, and find out whether it answers at all. If it
+// does not, what is still asked of it before it goes is not waited for. Its script ends with it;
+// Chrome lets no extension end one sooner.
+async function freePage(tab) {
+  const tabId = tab.id;
+  // Past sendCdp, which would wait as long as for a page that is to be used. A refusal is an answer.
+  const answers = async (method, params = {}) => {
+    const asked = chrome.debugger.sendCommand({ tabId }, method, params);
+    const answer = await raceDeadline(
+      Promise.resolve(asked).catch(() => null),
+      PAGE_PING_MS,
+    );
+    return answer.timedOut !== true;
+  };
+  if (await navigationPending(tabId)) {
+    await answers("Page.stopLoading");
+  }
+  if (await answers("Runtime.evaluate", { expression: "0" })) {
+    tab.silentSince = 0;
+  } else if (tab.silentSince === 0) {
+    tab.silentSince = Date.now() - PAGE_BUSY_MS;
+  }
 }
 
 // Every objectId CDP hands back is a RETAINED handle: it pins the JS wrapper -- and the DOM node
@@ -5732,6 +6731,16 @@ async function enableChildFrameDomains(tabId, sessionId) {
     sendCdp(tabId, "Accessibility.enable", {}, sessionId).catch(() => {}),
     sendCdp(tabId, "Page.enable", {}, sessionId).catch(() => {}),
     sendCdp(tabId, "Runtime.enable", {}, sessionId).catch(() => {}),
+    sendCdp(tabId, "Network.enable", {}, sessionId).catch(() => {}),
+    // Each process of a tab decides for itself whether the page has the focus. One that finds out
+    // with the first press takes the focus for the page as a whole, and with two at it, one field
+    // in seven lost what a click had just given it.
+    sendCdp(
+      tabId,
+      "Emulation.setFocusEmulationEnabled",
+      { enabled: true },
+      sessionId,
+    ).catch(() => {}),
     sendCdp(
       tabId,
       "Page.addScriptToEvaluateOnNewDocument",
@@ -5758,38 +6767,94 @@ async function enableChildFrameDomains(tabId, sessionId) {
   ]);
 }
 
-async function withFrameSession(tab, sessionId, frameId, fn) {
-  const prevSession = tab.activeCdpSessionId;
-  const prevFrame = tab.activeFrameId;
-  tab.activeCdpSessionId = sessionId || null;
-  tab.activeFrameId = frameId || "";
-  try {
-    return await fn();
-  } finally {
-    tab.activeCdpSessionId = prevSession;
-    tab.activeFrameId = prevFrame;
-  }
+function withFrameSession(turn, sessionId, frameId, fn) {
+  return withPlace(
+    turn,
+    { activeCdpSessionId: sessionId || null, activeFrameId: frameId || "" },
+    fn,
+  );
 }
 
-function findFrameInTree(rootTree, frameId) {
-  if (!rootTree || !frameId) {
-    return null;
-  }
-  const stack = [rootTree];
-  while (stack.length > 0) {
-    const node = stack.pop();
-    if (!node || !node.frame) {
-      continue;
-    }
-    if (String(node.frame.id) === frameId) {
-      return node.frame;
-    }
-    const children = node.childFrames || [];
-    for (let i = children.length - 1; i >= 0; i -= 1) {
-      stack.push(children[i]);
-    }
+// Run @p fn with the debugger session of @p frameTarget as the tab's active one: that of a frame with
+// a process of its own, or of the one it is inside.
+function inFrameTarget(turn, frameTarget, fn) {
+  return withFrameSession(
+    turn,
+    frameTarget.sessionId,
+    frameTarget.child ? frameTarget.child.frameId : "",
+    fn,
+  );
+}
+
+// Null for a command that failed, unless the page does not answer at all: that is worth saying.
+function unlessSilent(error) {
+  if (error instanceof PageSilentError) {
+    throw error;
   }
   return null;
+}
+
+// The script context of a frame's own document, which for a frame that shares a process is not the
+// one its session speaks for, in a world of ours: the page's scripts cannot reach in.
+async function frameWorld(tab, frame) {
+  const known = [...tab.contexts.values()].find(
+    (context) =>
+      context.name === READ_WORLD &&
+      context.frameId === frame.frameId &&
+      context.sessionId === (frame.sessionId || ""),
+  );
+  return known ? known.id : await makeWorld(tab, frame);
+}
+
+// The same, of @p frame itself: Chrome gives the world there is, if there is one.
+async function makeWorld(tab, { frameId, sessionId }) {
+  const world = await sendCdp(
+    tab.id,
+    "Page.createIsolatedWorld",
+    { frameId, worldName: READ_WORLD },
+    sessionId,
+  ).catch(unlessSilent);
+  if (!world || typeof world.executionContextId !== "number") {
+    throw transientReadError(
+      "Could not read the frame; it may be navigating, or gone.",
+    );
+  }
+  return world.executionContextId;
+}
+
+// The branch of a frame tree that starts at @p frameId, or null.
+function findFrameInTree(rootTree, frameId) {
+  const stack = rootTree && frameId ? [rootTree] : [];
+  while (stack.length > 0) {
+    const tree = stack.pop();
+    if (!tree || !tree.frame) {
+      continue;
+    }
+    if (String(tree.frame.id) === frameId) {
+      return tree;
+    }
+    stack.push(...(tree.childFrames || []));
+  }
+  return null;
+}
+
+// A frame in the process of a frame of another site: only the session of that one knows of it. The
+// frame that one is for, and the branch of its tree: { child, tree }, or null.
+async function findFrameInChildren(tab, frameId) {
+  const found = await Promise.all(
+    [...tab.childSessions.values()].map(async (child) => {
+      const asked = await raceDeadline(
+        sendCdp(tab.id, "Page.getFrameTree", {}, child.sessionId).catch(
+          () => null,
+        ),
+        INLINE_FRAME_CAPTURE_MS,
+      );
+      const got = asked.timedOut ? null : asked.value;
+      const tree = findFrameInTree(got && got.frameTree, frameId);
+      return tree ? { child, tree } : null;
+    }),
+  );
+  return found.find(Boolean) || null;
 }
 
 async function resolveFrameTarget(session, tabId, rawFrameId) {
@@ -5817,7 +6882,7 @@ async function resolveFrameTarget(session, tabId, rawFrameId) {
     };
   }
   const treeRes = await sendCdp(tabId, "Page.getFrameTree", {}, null).catch(
-    () => null,
+    unlessSilent,
   );
   const rootTree = treeRes && treeRes.frameTree ? treeRes.frameTree : null;
   if (rootTree && rootTree.frame && String(rootTree.frame.id) === frameId) {
@@ -5830,15 +6895,20 @@ async function resolveFrameTarget(session, tabId, rawFrameId) {
       frame: rootTree.frame,
     };
   }
-  const matched = findFrameInTree(rootTree, frameId);
+  const inPage = findFrameInTree(rootTree, frameId);
+  const matched = inPage
+    ? { child: null, tree: inPage }
+    : await findFrameInChildren(tab, frameId);
   if (matched) {
+    const { child: host, tree } = matched;
     return {
       isRoot: false,
       frameId,
-      sessionId: null,
-      child: null,
+      sessionId: host ? host.sessionId : null,
+      child: host,
       sameProcess: true,
-      frame: matched,
+      frame: tree.frame,
+      tree,
     };
   }
   throw new Error(
@@ -5848,23 +6918,394 @@ async function resolveFrameTarget(session, tabId, rawFrameId) {
   );
 }
 
-function enforceFrameOriginPolicy(frameTarget, args) {
-  const framePolicy = mergeOriginPolicies(
-    managedOriginPolicy,
-    args && args.origin_policy,
-  );
-  if (!framePolicy.active) {
+// The origin policy a command runs under: Chrome's managed policy and the server's, merged.
+function commandOriginPolicy(args) {
+  return mergeOriginPolicies(managedOriginPolicy, args && args.origin_policy);
+}
+
+// Why a page at @p url may not be shown under @p policy, or null when it may. A blob: document
+// belongs to the origin named inside its url. A page with no web origin of its own (about:blank)
+// is nobody's to protect.
+function pageDenial(url, policy) {
+  if (!policy.active || typeof url !== "string") {
+    return null;
+  }
+  const page = url.replace(/^(?:blob|filesystem|view-source):/i, "");
+  return /^https?:\/\//i.test(page) ? checkOriginPolicy(page, policy) : null;
+}
+
+async function tabDenial(tabId, policy) {
+  if (!policy.active) {
+    return null;
+  }
+  const tab = await chrome.tabs.get(tabId).catch(() => null);
+  return pageDenial(tab ? tab.url : "", policy);
+}
+
+// Refuse a finished command whose tab is on a page the policy denies. The check made before a
+// command ran cannot see where the command led: a link, a redirect or a script can move the tab
+// to a denied site while it runs, and the reply would carry that site's address, title and
+// content. The addresses inside the reply are checked as well as the tab's own, so a denied page
+// passed through on the way somewhere else is caught too.
+async function refuseDeniedResult(session, tabId, result, policy) {
+  if (!policy.active || tabId === null) {
     return;
   }
-  const frameUrl =
-    (frameTarget.child && frameTarget.child.url) ||
-    (frameTarget.frame && frameTarget.frame.url) ||
-    "";
-  if (frameUrl && /^https?:\/\//i.test(frameUrl)) {
-    const denied = checkOriginPolicy(frameUrl, framePolicy);
-    if (denied) {
-      throw new Error(denied);
+  const reply = result && typeof result === "object" ? result : {};
+  const denied =
+    (await tabDenial(resolveHeldTabId(session, tabId), policy)) ||
+    [reply, reply.snapshot, reply.changes]
+      .map((part) => pageDenial(part && part.url, policy))
+      .find(Boolean);
+  if (denied) {
+    throw new Error(
+      denied +
+        " The action ran, and tab " +
+        tabId +
+        " is now on that page, so nothing of it is shown. Go back, navigate elsewhere, or " +
+        "close the tab.",
+    );
+  }
+}
+
+// How long a question put to a frame waits for one, which may be hung while the page is not.
+const FRAME_ANSWER_MS = 500;
+
+// The frame of another site a debugger session is for, or undefined for the page's own.
+function childOfSession(tab, sessionId) {
+  return tab.childSessions.get(tab.sessionToFrame.get(sessionId));
+}
+
+// What becomes of @p ask, a question put to the process of @p child (see childOfSession): { value },
+// { error }, or { timedOut: true } when it takes too long. A frame that is late with an answer is
+// asked nothing more until it has given that: each further question would hold up the page's own
+// again, and wait in the frame to be answered all the same.
+async function askFrame(child, ask) {
+  if (child && child.unanswered) {
+    return { timedOut: true };
+  }
+  const answer = ask().then(
+    (value) => ({ value }),
+    (error) => ({ error }),
+  );
+  const got = await raceDeadline(answer, FRAME_ANSWER_MS);
+  if (!got.timedOut) {
+    return got.value;
+  }
+  if (child) {
+    child.unanswered = answer;
+    void answer.then(() => {
+      if (child.unanswered === answer) {
+        child.unanswered = null;
+      }
+    });
+  }
+  return { timedOut: true };
+}
+
+// The name of the script world of ours that frames are read in.
+const READ_WORLD = "chrome_control_mcp_read";
+
+const FRAME_ADDRESS_UNKNOWN =
+  "The frame's address, or that of one it is inside, could not be read, so the origin policy " +
+  "cannot be applied to it; try again.";
+
+// Ask @p child, a frame of another site, for @p what by @p ask, as askFrame does. What it says too late
+// is kept as that, until something becomes of its frames: one that is always late would otherwise be a
+// frame nobody ever hears about. If something has while it was asked, there is no telling whether its
+// answer is from before that.
+async function askAndKeep(child, what, ask) {
+  const { changes } = child;
+  const got = await askFrame(child, () => {
+    const said = ask();
+    said.then(
+      (value) => {
+        if (child.changes === changes) {
+          child.late.set(what, value);
+        }
+      },
+      () => {},
+    );
+    return said;
+  });
+  if (!got.timedOut) {
+    child.late.delete(what);
+  }
+  return got;
+}
+
+// The world of ours in @p frame, which is @p child, one of another site, or in its process: what
+// becomes of the question, as of askFrame. It is asked for though it is known, to find out that the
+// frame answers before the tab's commands go to it. An answer that came late says so as well, once.
+async function worldOfChild(tab, child, frame) {
+  const what = "world " + frame.frameId;
+  const late = child.late.get(what);
+  child.late.delete(what);
+  return late
+    ? { value: late }
+    : await askAndKeep(child, what, () => makeWorld(tab, frame));
+}
+
+// The frames that the process of @p sessionId, null for the page's, has in it, as Chrome says.
+async function treeOfFrames(tab, sessionId, aside = false) {
+  const { itself } = tab;
+  const { changes } = itself;
+  const ask = "Page.getFrameTree";
+  const got = await sendCdp(tab.id, ask, {}, sessionId, aside);
+  const tree = (got && got.frameTree) || null;
+  if (sessionId === null && tab.attached && itself.changes === changes) {
+    itself.tree = tree;
+  }
+  return tree;
+}
+
+// The same of the page, or null when it does not say. With @p quick it is given no more than a moment,
+// and one that is too busy is taken at what it last said, if nothing has become of its frames since.
+async function treeOfPage(tab, quick) {
+  if (!quick) {
+    return await treeOfFrames(tab, null).catch(() => null);
+  }
+  const { value, timedOut } = await askFrame(tab.itself, () =>
+    treeOfFrames(tab, null, true),
+  );
+  return (timedOut ? tab.itself.tree : value) || null;
+}
+
+// The same of @p child, a frame of another site.
+async function treeOfChild(tab, child) {
+  return (
+    child.late.get("tree") ||
+    (await askAndKeep(child, "tree", () => treeOfFrames(tab, child.sessionId)))
+      .value ||
+    null
+  );
+}
+
+// What becomes of the frames in a process, by its events: which there are, and what is in them. That one
+// loads or has another size is nothing to them, nor is a script world that is not a page's own, as ours
+// are.
+const FRAMES_CHANGE =
+  /^(?:Page\.(?:frame(?:Attached|Detached|Navigated)|navigatedWithinDocument|documentOpened)$|Runtime\.executionContext)/;
+
+// Have the page say which frames are in it, and again when something becomes of them meanwhile: where a
+// policy is in force that is to be known before the page is too busy with something to say.
+async function learnFrames(tab) {
+  const { itself } = tab;
+  if (!itself.watched || itself.asking) {
+    return;
+  }
+  itself.asking = true;
+  for (let seen = -1; seen !== itself.changes && tab.attached;) {
+    seen = itself.changes;
+    await treeOfFrames(tab, null, true).catch(() => null);
+  }
+  itself.asking = false;
+}
+
+// A policy is in force on @p tab.
+function watchFrames(tab) {
+  if (!tab.itself.watched) {
+    tab.itself.watched = true;
+    void learnFrames(tab);
+  }
+}
+
+// Something has become of the frames in the process of @p sessionId, "" for the page's: what it said of
+// them before is not so any more.
+function framesChanged(tab, sessionId, params) {
+  const { auxData } = (params && params.context) || {};
+  if (auxData && auxData.isDefault === false) {
+    return;
+  }
+  if (sessionId) {
+    const child = childOfSession(tab, sessionId);
+    if (child) {
+      child.changes += 1;
+      child.late.clear();
     }
+    return;
+  }
+  const { itself } = tab;
+  itself.changes += 1;
+  itself.tree = null;
+  void learnFrames(tab);
+}
+
+// What @p policy has against each frame of the tab, as a function from a frame's id to the reason, or
+// to null for a frame that may be looked into. Its `gone` says of an id that no frame has it now, its
+// `outside` what there is against the frames around one, but for its own address, and its `among` what
+// there is against any of those in the process a session speaks for. A frame goes with every one it is
+// inside: about:blank and srcdoc say nothing of whose they are, and a sandboxed document's origin is
+// nobody's. The addresses are what Chrome says at this moment, so a script context that was there
+// before the call is either of a page they speak for, or gone.
+//
+// With @p quick a page that is busy is not waited for: what it last said of its frames holds while Chrome
+// reports nothing of them. When it has yet to say, it is known by the address Chrome last gave for it,
+// and the frames in its process not at all.
+async function frameDenials(tab, policy, { quick = false } = {}) {
+  if (!policy.active) {
+    return Object.assign(() => null, {
+      gone: () => false,
+      outside: () => null,
+      among: () => null,
+    });
+  }
+  const children = [...tab.childSessions.values()].filter(
+    (child) => child.sessionId,
+  );
+  const [page, ...inside] = await Promise.all([
+    treeOfPage(tab, quick),
+    ...children.map((child) => treeOfChild(tab, child)),
+  ]);
+  const frames = new Map();
+  const note = (tree, around) => {
+    const id = String(tree.frame.id);
+    frames.set(id, { url: String(tree.frame.url || ""), around });
+    for (const inner of tree.childFrames || []) {
+      note(inner, [id]);
+    }
+  };
+  if (page && page.frame) {
+    note(page, []);
+  } else if (quick && tab.mainFrameId && tab.pageUrl) {
+    frames.set(tab.mainFrameId, { url: tab.pageUrl, around: [] });
+  }
+  children.forEach((child, i) => {
+    // Without word of which frame holds it, it goes with every one that may: those in the process
+    // around it. While that does not say which they are, one of them is unknown, as "" is.
+    const holder = children.findIndex(
+      (each) => each.frameId === child.parentFrameId,
+    );
+    const beside = holder < 0 ? page : inside[holder];
+    const around = child.holderFrameId
+      ? [child.holderFrameId]
+      : beside
+        ? frameIdsIn(beside)
+        : [child.parentFrameId, ""];
+    if (inside[i] && inside[i].frame) {
+      note(inside[i], around);
+    } else if (child.url) {
+      frames.set(child.frameId, { url: child.url, around });
+    } else {
+      frames.delete(child.frameId); // what the page last said of it is of before it had a process
+    }
+  });
+  const denial = (id, asked = new Set()) => {
+    const frame = frames.get(id);
+    if (!frame) {
+      return FRAME_ADDRESS_UNKNOWN;
+    }
+    if (asked.has(id)) {
+      return null;
+    }
+    asked.add(id);
+    return (
+      pageDenial(frame.url, policy) ||
+      frame.around.map((each) => denial(each, asked)).find(Boolean) ||
+      null
+    );
+  };
+  // While one of the processes has not said which frames it holds, any may be in there.
+  const told = Boolean(page && page.frame) && inside.every(Boolean);
+  const gone = (id) => told && !frames.has(id) && !tab.childSessions.has(id);
+  const outside = (id) => {
+    const { around } = frames.get(id) || { around: [""] };
+    return around.map((each) => denial(each)).find(Boolean) || null;
+  };
+  const among = (sessionId) => {
+    const at = children.findIndex((child) => child.sessionId === sessionId);
+    const tree = sessionId === "" ? page : inside[at];
+    const ids = tree ? frameIdsIn(tree) : [""];
+    return ids.map((each) => denial(each)).find(Boolean) || null;
+  };
+  return Object.assign((id) => denial(id), { gone, outside, among });
+}
+
+const RECORD_DENIED =
+  "The origin policy blocks the frame this came from, or that frame is gone and its address does " +
+  "not say whose it was.";
+
+// What @p policy has against each of @p records, of a tab's, as a function from one (see RECORDED_OF)
+// to the reason, or to null for one that may be told. A frame has words and requests of its own,
+// whatever address these go to: they are as much that frame's as what it shows. One that is still
+// there is judged as it is when it is looked into, and the address its document had then as well; of
+// one that has gone only that is left. What may be of any frame in a process is told when all of those
+// may be looked into, and all that were there then. What the page itself did needs no asking about frames, and the page may be too
+// busy to answer.
+async function recordDenials(tab, policy, records) {
+  if (!policy.active) {
+    return () => null;
+  }
+  const { mainFrameId } = tab;
+  const isOfPage = (frameId) => frameId === mainFrameId;
+  const ofFrames = records.some((record) => {
+    const { frameId, process } = RECORDED_OF.get(record) || {};
+    return process !== undefined || (frameId && !isOfPage(frameId));
+  });
+  const denied = ofFrames
+    ? await frameDenials(tab, policy, { quick: true })
+    : null;
+  // A document is known by its script's origin, whatever its frame holds by now. That of a sandboxed one
+  // says nothing: it is known by its frame for as long as it is there.
+  const deniedDocument = (context) => {
+    const { sessionId, id, origin, frameId } = context;
+    if (/^https?:/i.test(origin)) {
+      return pageDenial(origin, policy);
+    }
+    return tab.contexts.get(contextKey(sessionId, id)) === context
+      ? denied(frameId)
+      : RECORD_DENIED;
+  };
+  return (record) => {
+    const { frameId, url, process, contexts } = RECORDED_OF.get(record) || {};
+    const byAddress = pageDenial(record.url, policy) || pageDenial(url, policy);
+    if (byAddress) {
+      return byAddress;
+    }
+    if (process !== undefined) {
+      return (
+        denied.among(process) ||
+        contexts.map(deniedDocument).find(Boolean) ||
+        null
+      );
+    }
+    if (frameId && isOfPage(frameId)) {
+      return pageDenial(tab.pageUrl, policy);
+    }
+    if (frameId && !denied.gone(frameId)) {
+      return denied(frameId);
+    }
+    return /^(?:blob:)?https?:/i.test(url || "") ? null : RECORD_DENIED;
+  };
+}
+
+// What a reply says of @p dialog, one of a tab's records: all of it, or only that there was one, of
+// what kind and how it was answered, when @p policy withholds the rest.
+async function toldOfDialog(tab, dialog, policy) {
+  if (!dialog || !(await recordDenials(tab, policy, [dialog]))(dialog)) {
+    return dialog;
+  }
+  const { message: _message, url: _url, ...rest } = dialog;
+  return { ...rest, blocked_by_policy: true };
+}
+
+async function enforceFrameOriginPolicy(
+  tab,
+  frameTarget,
+  args,
+  { quick } = {},
+) {
+  const policy = commandOriginPolicy(args);
+  if (!policy.active) {
+    return;
+  }
+  const denied = frameTarget.isRoot
+    ? pageDenial((frameTarget.frame && frameTarget.frame.url) || "", policy)
+    : (await frameDenials(tab, policy, { quick }))(frameTarget.frameId);
+  if (denied) {
+    throw denied === FRAME_ADDRESS_UNKNOWN
+      ? transientReadError(denied)
+      : new Error(denied);
   }
 }
 
@@ -5981,13 +7422,9 @@ function translateQuadToTopViewport(quad, boxes) {
   return [left, top, right, top, right, bottom, left, bottom];
 }
 
-async function scrollFrameOwnerIntoView(tab, tabId, frameId) {
-  if (!frameId) {
-    return;
-  }
-  const chain = tab
-    ? frameChainToRoot(tab, frameId)
-    : [{ frameId, ownerSessionId: null }];
+async function scrollFrameOwnerIntoView(turn, frameId) {
+  const { tab, tabId } = turn;
+  const chain = frameChainToRoot(tab, frameId);
   // Scroll outermost iframe first, then nested iframes inward so each child owner is reachable.
   for (let i = chain.length - 1; i >= 0; i -= 1) {
     const step = chain[i];
@@ -5999,7 +7436,7 @@ async function scrollFrameOwnerIntoView(tab, tabId, frameId) {
         step.ownerSessionId,
       );
       const backendNodeId = owner && owner.backendNodeId;
-      if (typeof backendNodeId === "number") {
+      if (typeof backendNodeId === "number" && !turn.command.over) {
         await sendCdp(
           tabId,
           "DOM.scrollIntoViewIfNeeded",
@@ -6023,6 +7460,8 @@ async function scrollFrameOwnerIntoView(tab, tabId, frameId) {
 async function enableSessionDomains(session, state) {
   const tabId = state.id;
   state.networkInstrumented = false;
+  state.mainFrameId = "";
+  state.itself.tree = null;
   // Wave 1: required CDP domains enabled in parallel (any failure aborts attach).
   // Runtime carries console calls and uncaught exceptions; Log carries browser-level
   // diagnostics (blocked mixed-content, CSP violations, failed subresources). Both are read-only.
@@ -6033,10 +7472,14 @@ async function enableSessionDomains(session, state) {
     sendCdp(tabId, "Network.enable"),
     sendCdp(tabId, "Runtime.enable"),
     sendCdp(tabId, "Log.enable"),
+    // Which frame is the page itself: later on it may be too busy to say.
+    outermostFrame(state, ""),
   ]);
   state.networkInstrumented = true;
   state.inflightRequests.clear();
   state.lastNetworkActivityMs = Date.now();
+  const { url } = await chrome.tabs.get(tabId);
+  state.pageUrl = typeof url === "string" ? url : "";
   // Wave 2: optional focus emulation, bindings, init scripts, and current-document installs in
   // parallel (10 independent CDP calls -> 1 round-trip wave).
   const pickerShim = filePickerShimScript();
@@ -6059,9 +7502,7 @@ async function enableSessionDomains(session, state) {
     sendCdp(tabId, "Page.addScriptToEvaluateOnNewDocument", {
       source: pickerShim,
     }).catch(() => {}),
-    sendCdp(tabId, "Runtime.evaluate", {
-      expression: pickerShim,
-    }).catch(() => {}),
+    runInPickerDocuments(state, pickerShim),
     sendCdp(tabId, "Runtime.addBinding", { name: CLIPBOARD_BINDING }).catch(
       () => {},
     ),
@@ -6094,9 +7535,17 @@ async function enableSessionDomains(session, state) {
     ).catch(() => {}),
     ensurePresenceCss(tabId),
   ]);
+  if (state.routes.length > 0) {
+    // Not optional: a page whose requests its caller believes are answered here would send them.
+    await syncInterception(state);
+  }
 }
 
+// Have the debugger attached to a tab the session holds, and the tab show that. A command that is
+// canceled while this is under way ends here, before it has done anything.
 async function ensureAttached(session, tabId) {
+  const { command } = session;
+  const begun = Boolean(command) && !command.over;
   if (session.ended) {
     // A command that outlived its session (endSession) attaches to nothing and draws nothing: the
     // stand-down is handing its tabs back, and may not have reached this one yet.
@@ -6121,6 +7570,9 @@ async function ensureAttached(session, tabId) {
   if (state.lastPresenceGen !== session.commandGeneration) {
     state.lastPresenceGen = session.commandGeneration;
     await refreshControlPresence(tabId);
+  }
+  if (begun && command.over) {
+    throw new Error(COMMAND_OVER);
   }
 }
 
@@ -6148,9 +7600,16 @@ async function attachTab(session, state) {
   // never retries the domain -- so the tab runs on with its dialog auto-answer and its epoch
   // invalidation quietly absent, reporting success throughout.
   try {
+    if (state.leaving) {
+      await freePage(state);
+    }
     await enableSessionDomains(session, state);
   } catch (error) {
     await chrome.debugger.detach({ tabId }).catch(() => {});
+    // The frames it named went with it.
+    state.childSessions.clear();
+    state.sessionToFrame.clear();
+    state.contexts.clear();
     throw new Error(
       "Cannot prepare the tab for control: " +
         String(error && error.message ? error.message : error),
@@ -6163,6 +7622,7 @@ async function attachTab(session, state) {
     throw new Error("Tab " + tabId + " is no longer held.");
   }
   state.attached = true;
+  void learnFrames(state);
 }
 
 // Whether this extension already holds a debugger attachment to the tab that no live record knows
@@ -6186,11 +7646,13 @@ async function ownStaleAttachment(tabId) {
 // lists that had drifted: the onDetach path did not retire the command generation, did not clear
 // the captured User-Agent, and did not drop a half-delivered upload. None of those has a visible
 // symptom at the moment it goes wrong, which is why the divergence survived.
-function releaseTabState(session, state) {
+function releaseTabState(session, state, { went = false } = {}) {
   // Retire whatever a polling handler (browser_wait_for, browser_download) is watching, so it
   // abandons instead of driving a tab nothing is attached to any more. Wake cancelWaiters if this
   // tab is the one the in-flight command is acting on.
-  if (session.actedTabId === state.id) {
+  if (went) {
+    // Nothing watches the page that is left but the wait for the next one.
+  } else if (session.actedTabId === state.id) {
     bumpCommandGeneration(session);
   } else {
     session.commandGeneration++;
@@ -6211,8 +7673,7 @@ function releaseTabState(session, state) {
   state.childSessions.clear();
   state.sessionToFrame.clear();
   state.dirtyChildObjectGroups.clear();
-  state.activeCdpSessionId = null;
-  state.activeFrameId = "";
+  takePlaceBack(state);
   state.presenceKey = null;
   state.storageContext = null;
   state.lastShot = null; // and any screenshot coordinates are against a dead render
@@ -6221,11 +7682,18 @@ function releaseTabState(session, state) {
   state.lastDialog = null; // nor does a prior page's dialog report
   state.inflightRequests.clear(); // network-idle tracking does not carry across attachments
   state.consoleEntries = []; // what a page we no longer drive said is not this session's record
+  state.contexts.clear();
+  state.goneFrameChanges.clear();
+  state.frameErrors.clear();
   state.consoleDropped = 0;
   state.networkEntries = [];
   state.networkDetails.clear();
   state.networkDropped = 0;
   state.networkPending.clear();
+  state.preflights.clear();
+  state.promised = [];
+  state.framesRouted.clear();
+  state.routedRequests.clear();
   state.heldKeys.clear();
   state.emulationFlags = {
     media: false,
@@ -6243,6 +7711,7 @@ function releaseTabState(session, state) {
   state.lastFetchError = null; // nor does an interception failure from a page we no longer drive
   state.fileChooser = null; // a caught picker was the detached page's
   state.pickersArmed = false; // the interception ended with the attachment
+  state.choosersCaughtIn.clear();
   state.lastPresenceGen = -1;
   stopWarmFrames(state.id, { sendStop: false });
   if (state.disarmTimer) {
@@ -6279,7 +7748,7 @@ function discardRecording(session) {
 // The user opening DevTools, cancelling Chrome's "started debugging this browser" bar, or the tab
 // closing, detaches us. The tab stays held -- the next command that needs it attaches again -- but
 // everything known about its page is released now, exactly as a deliberate detach releases it.
-chrome.debugger.onDetach.addListener((source) => {
+chrome.debugger.onDetach.addListener((source, reason) => {
   if (!source) {
     return;
   }
@@ -6290,11 +7759,15 @@ chrome.debugger.onDetach.addListener((source) => {
   if (held) {
     held.tab.attached = false;
     setTabControlBadge(source.tabId, false); // control ended; clear the toolbar badge
-    releaseTabState(held.session, held.tab);
-    // The frame drawn on the page outlives the attachment; take it off without one. So does the
-    // clipboard stand-in, which has nothing to answer it now.
+    releaseTabState(held.session, held.tab, {
+      // Gone to a page the debugger may not attach to, as it was told to; the command goes on to say so.
+      went: held.tab.leaving !== "" && reason === "target_closed",
+    });
+    // The frame drawn on the page outlives the attachment; take it off without one. So do the
+    // stand-ins for the clipboard and the file picker, which have nothing to answer them now.
     void removeControlPresenceWithoutDebugger(source.tabId);
     void restorePageClipboard(source.tabId, { attached: false });
+    void restorePagePickers(source.tabId);
   }
 });
 
@@ -6305,10 +7778,466 @@ function recordFetchError(tab, e) {
   tab.lastFetchError = String(e && e.message ? e.message : e);
 }
 
+// Have Chrome hold the requests this tab's armed credentials and rules are about, and no others.
+// Rejects when the page's own session refuses: whoever asked must not believe it is in place.
+async function syncInterception(tab) {
+  const patterns = tab.httpAuthCreds
+    ? [{ urlPattern: "*" }]
+    : routePatterns(tab.routes);
+  const routed = tab.routes.length > 0;
+  if (patterns.length > 0) {
+    await sendCdp(
+      tab.id,
+      "Fetch.enable",
+      { handleAuthRequests: Boolean(tab.httpAuthCreds), patterns },
+      null,
+    );
+  } else {
+    await sendCdp(tab.id, "Fetch.disable", {}, null);
+  }
+  tab.fetchEnabled = patterns.length > 0;
+  if (!routed) {
+    tab.promised = [];
+  }
+  await Promise.all([
+    routeAround(tab, null, routed),
+    ...[...tab.childSessions.values()].map((child) =>
+      interceptInFrame(tab, child.sessionId, false),
+    ),
+  ]);
+}
+
+// What comes out of a cache or a service worker never becomes a request a rule could see, so
+// while there are rules both are passed over. And a frame of another site is stopped as it starts,
+// before it asks for anything, until the rules are in place there too (interceptInFrame). Chrome
+// stops workers along with it whatever the filter says, and only one that is attached can be let
+// go (letWorkerGo): with frames alone in the filter every worker hung.
+async function routeAround(tab, sessionId, routed) {
+  await Promise.all([
+    sendCdp(
+      tab.id,
+      "Network.setCacheDisabled",
+      { cacheDisabled: routed },
+      sessionId,
+    ),
+    sendCdp(
+      tab.id,
+      "Network.setBypassServiceWorker",
+      { bypass: routed },
+      sessionId,
+    ),
+    sendCdp(
+      tab.id,
+      "Target.setAutoAttach",
+      {
+        autoAttach: true,
+        waitForDebuggerOnStart: routed,
+        flatten: true,
+        filter: routed
+          ? [
+              { type: "browser", exclude: true },
+              { type: "tab", exclude: true },
+              {},
+            ]
+          : [{ type: "iframe", exclude: false }],
+      },
+      sessionId,
+    ),
+  ]).catch((e) => recordFetchError(tab, e));
+}
+
+// A worker needs no rules of its own: what it asks for is held in the session of its page.
+async function letWorkerGo(tab, sessionId) {
+  await sendCdp(tab.id, "Runtime.runIfWaitingForDebugger", {}, sessionId).catch(
+    (e) => recordFetchError(tab, e),
+  );
+  await sendCdp(tab.id, "Target.detachFromTarget", { sessionId }, null).catch(
+    () => {
+      // Still attached, which costs it nothing.
+    },
+  );
+}
+
+// The rules, in the session of a frame of another site. Credentials are never armed there: they
+// are for the page's own site.
+async function interceptInFrame(tab, sessionId, waiting) {
+  const routed = tab.routes.length > 0;
+  try {
+    if (routed) {
+      await sendCdp(
+        tab.id,
+        "Fetch.enable",
+        { patterns: routePatterns(tab.routes) },
+        sessionId,
+      );
+      await routeAround(tab, sessionId, true);
+    } else if (tab.framesRouted.has(sessionId)) {
+      await sendCdp(tab.id, "Fetch.disable", {}, sessionId);
+      await routeAround(tab, sessionId, false);
+    }
+    if (routed) {
+      tab.framesRouted.add(sessionId);
+    } else {
+      tab.framesRouted.delete(sessionId);
+    }
+  } catch (e) {
+    recordFetchError(tab, e);
+  }
+  if (waiting) {
+    await sendCdp(
+      tab.id,
+      "Runtime.runIfWaitingForDebugger",
+      {},
+      sessionId,
+    ).catch((e) => recordFetchError(tab, e));
+  }
+}
+
+function utf8Base64(text) {
+  return bytesToBase64(new TextEncoder().encode(text));
+}
+
+function answerPausedRequest(source, tab, params) {
+  const sessionId = source.sessionId || null;
+  const requestId = params && params.requestId;
+  const reply = routeRequest(tab, params, utf8Base64);
+  if (reply.how && params.networkId) {
+    tab.routedRequests.set(params.networkId, reply.how);
+    if (tab.routedRequests.size > MAX_NETWORK_ENTRIES) {
+      tab.routedRequests.delete(tab.routedRequests.keys().next().value);
+    }
+  }
+  sendCdp(
+    source.tabId,
+    reply.method,
+    { requestId, ...reply.params },
+    sessionId,
+  ).catch((e) => {
+    recordFetchError(tab, e);
+    if (reply.how) {
+      // An answer Chrome would not take must not turn into a request to the server.
+      void sendCdp(
+        source.tabId,
+        "Fetch.failRequest",
+        { requestId, errorReason: "Failed" },
+        sessionId,
+      ).catch(() => {});
+    }
+  });
+}
+
+function frameOf(pending) {
+  return pending.frame ? { frame_id: pending.frame.frameId } : {};
+}
+
+// One Network event: what the page is waiting for (browser_wait_for network_idle) and what it asked
+// for (browser_network). @p frame is null for the page and { sessionId, frameId } for a frame of
+// another site, whose requests are logged but not waited for: an advertisement that never stops
+// asking would keep its page from ever being idle.
+function noteNetwork(tab, method, params, frame) {
+  const active = () => {
+    if (!frame) {
+      tab.lastNetworkActivityMs = Date.now();
+    }
+  };
+  // Network-activity tracking for browser_wait_for network_idle. A request starting records its
+  // id; finishing/failing drops it. Set semantics are what make a REDIRECT harmless: the hop
+  // re-sends requestWillBeSent under the same requestId and only one completion ever arrives, so
+  // a count would keep a phantom request in flight for the life of the document. An event without
+  // an id is not recorded -- an entry nothing can ever remove would wedge idle permanently.
+  if (method === "Network.requestWillBeSent") {
+    if (params && params.requestId) {
+      if (!frame) {
+        if (tab.inflightRequests.size >= 2048) {
+          const oldestReq = tab.inflightRequests.values().next();
+          if (!oldestReq.done) {
+            tab.inflightRequests.delete(oldestReq.value);
+          }
+        }
+        tab.inflightRequests.add(params.requestId);
+      }
+      const requestUrl = params.request ? String(params.request.url || "") : "";
+      // Inline content is not network activity, and there is a lot of it: the media element's
+      // own controls alone load dozens of data: URLs for their icons, which filled the whole ring
+      // and pushed out every request the page actually made. A data: or blob: URL is bytes the
+      // page already had -- no connection, no server, no status worth reporting -- so it is
+      // tracked for network_idle above (it does complete, and idle must wait for it) and left out
+      // of the log below.
+      if (isInlineRequestUrl(requestUrl)) {
+        active();
+        return;
+      }
+      // A redirect re-fires this event for the SAME requestId, carrying the response that
+      // redirected. Overwriting the pending entry here lost that hop entirely: a form POST that
+      // 302s was logged only as the GET that followed, which defeats the one thing the tool is
+      // for -- confirming that a form actually posted. Log the hop before replacing it.
+      const redirect = params.redirectResponse;
+      const superseded = tab.networkPending.get(params.requestId);
+      if (redirect && superseded) {
+        const mime = boundedText(redirect.mimeType, 64);
+        const entry = {
+          method: superseded.method,
+          url: superseded.url,
+          type: superseded.type,
+          status: Number(redirect.status) || 0,
+          // Where it went. Without this a 302 is a status with no destination, and the entry
+          // that follows looks like an unrelated request to a different URL.
+          redirected_to: boundedText(requestUrl, MAX_ENTRY_URL_CHARS),
+          ...frameOf(superseded),
+          ms: Math.max(0, Date.now() - superseded.startedMs),
+          timestamp_ms: Date.now(),
+        };
+        if (mime) {
+          entry.mime_type = mime;
+        }
+        recordNetwork(tab, entry, superseded.of);
+      }
+      // Held until the response arrives, because CDP reports the method and URL here and the
+      // status there. Capped: a page that starts requests it never finishes must not grow this
+      // map for ever, and the oldest pending entry is the one least likely to still complete.
+      const pending = {
+        frame,
+        of: ownerOf(tab, params, frame),
+        requestId: boundedText(params.requestId, 64),
+        method: boundedText(params.request ? params.request.method : "", 16),
+        url: boundedText(
+          params.request ? params.request.url : "",
+          MAX_ENTRY_URL_CHARS,
+        ),
+        type: boundedText(params.type, 32),
+        requestHeaders: sanitizeHeaders(
+          params.request && params.request.headers,
+        ),
+        startedMs: Date.now(),
+      };
+      setBounded(
+        tab.networkPending,
+        params.requestId,
+        pending,
+        MAX_PENDING_REQUESTS,
+      );
+    }
+    active();
+    return;
+  }
+  // A request is logged when its RESPONSE arrives, not when its body finishes loading. Two
+  // measured reasons, both of which produced an empty log:
+  //
+  // The document's own request completes the navigation it caused, and the navigation clears the
+  // pending map -- so waiting for loadingFinished lost the single most useful entry in the log,
+  // every time.
+  //
+  // A fetch() whose body is never read never finishes loading at all. The response arrives, the
+  // status is known, and loadingFinished does not come; the request sat in flight for the life of
+  // the session. The fixture's own 404 probe is exactly that shape.
+  //
+  // `ms` is therefore time-to-response rather than time-to-last-byte, which is the number worth
+  // having anyway: it is what the server took, not what the body cost to stream.
+  if (method === "Network.responseReceived") {
+    const pending =
+      params && params.requestId
+        ? tab.networkPending.get(params.requestId)
+        : null;
+    if (pending && params.response) {
+      tab.networkPending.delete(params.requestId);
+      const mime = boundedText(params.response.mimeType, 64);
+      const entry = {
+        request_id: pending.requestId || boundedText(params.requestId, 64),
+        method: pending.method,
+        url: pending.url,
+        type: pending.type,
+        status: Number(params.response.status) || 0,
+        ...frameOf(pending),
+        ms: Math.max(0, Date.now() - pending.startedMs),
+        timestamp_ms: Date.now(),
+      };
+      if (mime) {
+        entry.mime_type = mime;
+      }
+      recordNetwork(
+        tab,
+        entry,
+        pending.of,
+        {
+          request_headers: pending.requestHeaders || {},
+          response_headers: sanitizeHeaders(params.response.headers),
+          status_text: boundedText(params.response.statusText || "", 128),
+          protocol: boundedText(params.response.protocol || "", 32),
+          // Whose request it was, which is who still has its body.
+          session_id: frame ? frame.sessionId : null,
+        },
+        params.requestId,
+      );
+    }
+    return;
+  }
+  if (
+    method === "Network.loadingFinished" ||
+    method === "Network.loadingFailed"
+  ) {
+    if (params && params.requestId) {
+      if (!frame) {
+        tab.inflightRequests.delete(params.requestId);
+      }
+      // A request still pending here never got a response: it failed outright (DNS, refused,
+      // blocked). One that did get a response was logged and removed at that point, so reaching
+      // this with an entry still in the map IS the failure case.
+      const pending = tab.networkPending.get(params.requestId);
+      if (pending) {
+        tab.networkPending.delete(params.requestId);
+        if (method === "Network.loadingFailed") {
+          recordNetwork(
+            tab,
+            {
+              request_id:
+                pending.requestId || boundedText(params.requestId, 64),
+              method: pending.method,
+              url: pending.url,
+              type: pending.type,
+              // A request that never got a response has no status; saying 0 would read as a server
+              // answering 0. The error text is the answer in that case.
+              status: null,
+              failed: true,
+              ...frameOf(pending),
+              error:
+                boundedText(params.errorText, MAX_ENTRY_TEXT_CHARS) || "failed",
+              ms: Math.max(0, Date.now() - pending.startedMs),
+              timestamp_ms: Date.now(),
+            },
+            pending.of,
+            {
+              request_headers: pending.requestHeaders || {},
+              response_headers: {},
+            },
+            params.requestId,
+          );
+        }
+      }
+    }
+    active();
+    return;
+  }
+}
+
 // The dialog kinds Chrome reports on Page.javascriptDialogOpening. A value outside this set is
 // metadata we could not read, and an unreadable dialog must not be answered as an "alert" --
 // that default ACCEPTS. Anything unrecognized is normalized to a type that dismisses.
 const DIALOG_TYPES = new Set(["alert", "confirm", "prompt", "beforeunload"]);
+
+// Script contexts are numbered per process, so each is known by its session ("" for the page's) too.
+function contextKey(sessionId, ...ids) {
+  return [sessionId || "", ...ids].join("|");
+}
+
+const CONSOLE_EVENTS = new Set([
+  "Runtime.consoleAPICalled",
+  "Runtime.exceptionThrown",
+]);
+
+// What a script logged or threw: one of the page's process, or of that of @p frame, a frame of
+// another site ({ sessionId, frameId }).
+function noteConsole(tab, method, params, frame) {
+  if (method === "Runtime.consoleAPICalled") {
+    const args = Array.isArray(params && params.args) ? params.args : [];
+    const at = topFrameOf(params && params.stackTrace);
+    const frames = topFramesOf(params && params.stackTrace);
+    const entry = {
+      level: boundedText(params && params.type, 16) || "log",
+      text: boundedText(
+        args.map(consoleArgText).filter(Boolean).join(" "),
+        MAX_ENTRY_TEXT_CHARS,
+      ),
+      timestamp_ms: Date.now(),
+    };
+    if (at) {
+      entry.at = at;
+    }
+    if (frames) {
+      entry.frames = frames;
+    }
+    const contextId = params && params.executionContextId;
+    recordConsole(tab, entry, { contextId, frame });
+    return;
+  }
+  // An uncaught exception or an unhandled promise rejection. This is the one an agent most needs:
+  // a click that "did nothing" usually did throw.
+  if (method === "Runtime.exceptionThrown") {
+    const details = (params && params.exceptionDetails) || {};
+    const thrown = details.exception || {};
+    const at =
+      topFrameOf(details.stackTrace) ||
+      (details.url
+        ? boundedText(details.url, MAX_ENTRY_URL_CHARS) +
+          ":" +
+          ((Number(details.lineNumber) || 0) + 1)
+        : null);
+    const frames = topFramesOf(details.stackTrace);
+    const entry = {
+      level: "error",
+      // The exception's own description carries the class and message ("TypeError: x is not a
+      // function"); details.text is usually just "Uncaught".
+      text: boundedText(
+        thrown.description || details.text || "uncaught exception",
+        MAX_ENTRY_TEXT_CHARS,
+      ),
+      source: "exception",
+      timestamp_ms: Date.now(),
+    };
+    if (at) {
+      entry.at = at;
+    }
+    if (frames) {
+      entry.frames = frames;
+    }
+    // What throws a mere value is told of without a context.
+    const contextId = details.executionContextId;
+    const of =
+      contextId === undefined
+        ? ofAnyIn(tab, frame ? frame.sessionId : "")
+        : undefined;
+    recordConsole(tab, entry, { contextId, frame, of });
+  }
+}
+
+// Keep track of the page's script contexts and its frames': whose each is, and which is the document's
+// own (`main`) rather than an extension's. `counted` is what readPageChanges last had from it.
+function noteContext(tab, sessionId, method, { context, executionContextId }) {
+  if (method === "Runtime.executionContextCreated" && context) {
+    const about = context.auxData || {};
+    tab.contexts.set(contextKey(sessionId, context.id), {
+      id: context.id,
+      sessionId: sessionId || "",
+      name: String(context.name || ""),
+      origin: String(context.origin || ""),
+      frameId: String(about.frameId || ""),
+      main: about.isDefault === true,
+      counted: 0,
+    });
+  } else if (method === "Runtime.executionContextDestroyed") {
+    dropContexts(
+      tab,
+      (key) => key === contextKey(sessionId, executionContextId),
+    );
+  } else if (method === "Runtime.executionContextsCleared") {
+    dropContexts(tab, (_key, one) => one.sessionId === (sessionId || ""));
+  }
+}
+
+function dropContexts(tab, isGone) {
+  for (const [key, context] of tab.contexts) {
+    if (!isGone(key, context)) {
+      continue;
+    }
+    tab.contexts.delete(key);
+    if (context.counted > 0) {
+      // That it went is a change as well.
+      const { sessionId, counted } = context;
+      const before = tab.goneFrameChanges.get(sessionId) || 0;
+      tab.goneFrameChanges.set(sessionId, before + counted + 1);
+    }
+  }
+}
+
 // How much of a dialog's page-written message an action's reply carries.
 const MAX_DIALOG_MESSAGE_CHARS = 200;
 
@@ -6319,7 +8248,9 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
   // Same routing as onDetach: the event belongs to whichever session holds that
   // attachment, and to that session's record of the tab. Resolved once here and used for the
   // whole body, including the callbacks below that run after this listener has returned.
-  const held = attachedHolderOf(source.tabId);
+  const held = ATTACHING_EVENTS.test(method)
+    ? attachingHolderOf(source.tabId)
+    : attachedHolderOf(source.tabId);
   if (!held) {
     return;
   }
@@ -6341,20 +8272,43 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
           ? tab.sessionToFrame.get(source.sessionId)
           : tab.mainFrameId || "";
       const url = typeof targetInfo.url === "string" ? targetInfo.url : "";
-      tab.childSessions.set(frameId, {
+      const child = {
         sessionId: childSessionId,
         targetId: frameId,
         frameId,
+        // The frame the session around it belongs to; `holderFrameId` is the one its <iframe> is in,
+        // which may share that one's process. An older Chrome does not say, and it is "".
         parentFrameId,
+        holderFrameId: String(targetInfo.parentFrameId || ""),
         url,
         origin: originOf(url),
         domEpoch: 0,
         spaNavCount: 0,
         presenceCssEpoch: -1,
         lastSnapshotEpoch: null,
-      });
+        ready: null,
+        // The question it has not answered yet, once it is late with that (see askFrame), and what it
+        // said too late, by what it was asked (see askAndKeep), and how often something became of the
+        // frames in it.
+        unanswered: null,
+        late: new Map(),
+        changes: 0,
+      };
+      tab.childSessions.set(frameId, child);
       tab.sessionToFrame.set(childSessionId, frameId);
-      void enableChildFrameDomains(source.tabId, childSessionId);
+      // Settles once the frame answers for itself and has said which frames are inside it, which
+      // must find it recorded above.
+      child.ready = enableChildFrameDomains(source.tabId, childSessionId);
+      if (tab.pickersArmed) {
+        void catchFileChoosers(tab, childSessionId, true).catch(() => {});
+      }
+      void interceptInFrame(
+        tab,
+        childSessionId,
+        params.waitingForDebugger === true,
+      );
+    } else if (childSessionId) {
+      void letWorkerGo(tab, childSessionId);
     }
     return;
   }
@@ -6366,8 +8320,18 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
     const frameId =
       (childSessionId && tab.sessionToFrame.get(childSessionId)) || targetId;
     if (childSessionId) {
+      tab.framesRouted.delete(childSessionId);
+      tab.choosersCaughtIn.delete(childSessionId);
+      // What the frame was still waiting for will not be answered now.
+      for (const [id, pending] of tab.networkPending) {
+        if (pending.frame && pending.frame.sessionId === childSessionId) {
+          tab.networkPending.delete(id);
+        }
+      }
       tab.sessionToFrame.delete(childSessionId);
       tab.dirtyChildObjectGroups.delete(childSessionId);
+      dropContexts(tab, (_key, one) => one.sessionId === childSessionId);
+      tab.goneFrameChanges.delete(childSessionId);
     }
     if (frameId) {
       const existing = tab.childSessions.get(frameId);
@@ -6376,6 +8340,7 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
         tab.dirtyChildObjectGroups.delete(existing.sessionId);
       }
       tab.childSessions.delete(frameId);
+      tab.frameErrors.delete(frameId);
     }
     return;
   }
@@ -6389,6 +8354,60 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
     if (child && typeof targetInfo.url === "string") {
       child.url = targetInfo.url;
       child.origin = originOf(targetInfo.url);
+      framesChanged(tab, child.sessionId, params);
+    }
+    return;
+  }
+  // A request held for browser_route or browser_http_auth, in the page or in a frame of another
+  // site. It is answered in the session that holds it, whichever frame a command is acting in.
+  if (method === "Fetch.requestPaused") {
+    answerPausedRequest(source, tab, params);
+    return;
+  }
+  // A script or a link sends a frame of the page's process elsewhere. The new page comes later than
+  // the reply to the click that asked for it, which is to say that something is changing.
+  if (method === "Page.frameRequestedNavigation") {
+    const sessionId = source.sessionId || "";
+    const frameId = String((params && params.frameId) || "");
+    if (
+      [...tab.contexts.values()].some(
+        (context) =>
+          context.sessionId === sessionId &&
+          context.frameId === frameId &&
+          context.counted > 0,
+      )
+    ) {
+      const before = tab.goneFrameChanges.get(sessionId) || 0;
+      tab.goneFrameChanges.set(sessionId, before + 1);
+    }
+    return;
+  }
+  if (FRAMES_CHANGE.test(method)) {
+    framesChanged(tab, source.sessionId || "", params);
+  }
+  if (method === "Page.frameNavigated" || method === "Page.frameDetached") {
+    const gone = params && (params.frame ? params.frame.id : params.frameId);
+    if (gone && tab.fileChooser && tab.fileChooser.frameId === gone) {
+      dropFileChooser(tab); // what the frame asked for went with its document
+    }
+  }
+  if (method.startsWith("Runtime.executionContext")) {
+    noteContext(tab, source.sessionId, method, params || {});
+    const made = params && params.context;
+    if (
+      made &&
+      tab.pickersArmed &&
+      !source.sessionId &&
+      pickerDocuments(tab).some(({ id }) => id === made.id)
+    ) {
+      // A document that came while pickers are caught: the page's own next click may ask in it.
+      void sendCdp(
+        source.tabId,
+        "Runtime.evaluate",
+        { expression: filePickerArmScript(true), contextId: made.id },
+        null,
+        true,
+      ).catch(() => {});
     }
     return;
   }
@@ -6425,15 +8444,17 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
       }
     }
     if (method === "Page.fileChooserOpened") {
-      if (params && Number.isInteger(params.backendNodeId)) {
-        noteFileChooser(session, tab, {
-          kind: "input",
-          backendNodeId: params.backendNodeId,
-          frameId: childFrameId,
-          multiple: params.mode === "selectMultiple",
-          directory: params.mode === "uploadFolder",
-        });
-      }
+      noteInputChooser(session, tab, params, source.sessionId);
+    } else if (method.startsWith("Network.")) {
+      noteNetwork(tab, method, params, {
+        sessionId: source.sessionId,
+        frameId: childFrameId,
+      });
+    } else if (CONSOLE_EVENTS.has(method) && childFrameId) {
+      noteConsole(tab, method, params, {
+        sessionId: source.sessionId,
+        frameId: childFrameId,
+      });
     } else if (method === "Page.javascriptDialogOpening") {
       const rawChildType =
         params && typeof params.type === "string" ? params.type : "";
@@ -6459,14 +8480,7 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
   }
   // The page asked for a file while its pickers were being caught (see armFilePickers).
   if (method === "Page.fileChooserOpened") {
-    if (params && Number.isInteger(params.backendNodeId)) {
-      noteFileChooser(session, tab, {
-        kind: "input",
-        backendNodeId: params.backendNodeId,
-        multiple: params.mode === "selectMultiple",
-        directory: params.mode === "uploadFolder",
-      });
-    }
+    noteInputChooser(session, tab, params, null);
     return;
   }
   if (method === "Runtime.bindingCalled") {
@@ -6477,7 +8491,11 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
     if (params && params.name === PICKER_BINDING) {
       // Only honour the binding while pickers are actively armed during an agent command:
       // an unsolicited page call outside that window must not overwrite tab.fileChooser.
-      if (!tab.pickersArmed) {
+      // Nor may a frame that Chrome gives no picker ask for one: it would be given the file.
+      const asked = pickerDocuments(tab).find(
+        ({ id }) => id === params.executionContextId,
+      );
+      if (!tab.pickersArmed || !asked) {
         return;
       }
       let multiple;
@@ -6488,6 +8506,9 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
       }
       noteFileChooser(session, tab, {
         kind: "picker",
+        contextId: asked.id,
+        sessionId: null,
+        frameId: asked.frameId === tab.mainFrameId ? "" : asked.frameId,
         multiple,
         directory: false,
       });
@@ -6508,217 +8529,12 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
     void refreshControlPresence(source.tabId, true);
     return;
   }
-  // Network-activity tracking for browser_wait_for network_idle. A request starting records its
-  // id; finishing/failing drops it. Set semantics are what make a REDIRECT harmless: the hop
-  // re-sends requestWillBeSent under the same requestId and only one completion ever arrives, so
-  // a count would keep a phantom request in flight for the life of the document. An event without
-  // an id is not recorded -- an entry nothing can ever remove would wedge idle permanently.
-  if (method === "Network.requestWillBeSent") {
-    if (params && params.requestId) {
-      if (tab.inflightRequests.size >= 2048) {
-        const oldestReq = tab.inflightRequests.values().next();
-        if (!oldestReq.done) {
-          tab.inflightRequests.delete(oldestReq.value);
-        }
-      }
-      tab.inflightRequests.add(params.requestId);
-      const requestUrl = params.request ? String(params.request.url || "") : "";
-      // Inline content is not network activity, and there is a lot of it: the media element's
-      // own controls alone load dozens of data: URLs for their icons, which filled the whole ring
-      // and pushed out every request the page actually made. A data: or blob: URL is bytes the
-      // page already had -- no connection, no server, no status worth reporting -- so it is
-      // tracked for network_idle above (it does complete, and idle must wait for it) and left out
-      // of the log below.
-      if (isInlineRequestUrl(requestUrl)) {
-        tab.lastNetworkActivityMs = Date.now();
-        return;
-      }
-      // A redirect re-fires this event for the SAME requestId, carrying the response that
-      // redirected. Overwriting the pending entry here lost that hop entirely: a form POST that
-      // 302s was logged only as the GET that followed, which defeats the one thing the tool is
-      // for -- confirming that a form actually posted. Log the hop before replacing it.
-      const redirect = params.redirectResponse;
-      const superseded = tab.networkPending.get(params.requestId);
-      if (redirect && superseded) {
-        const mime = boundedText(redirect.mimeType, 64);
-        const entry = {
-          method: superseded.method,
-          url: superseded.url,
-          type: superseded.type,
-          status: Number(redirect.status) || 0,
-          // Where it went. Without this a 302 is a status with no destination, and the entry
-          // that follows looks like an unrelated request to a different URL.
-          redirected_to: boundedText(requestUrl, MAX_ENTRY_URL_CHARS),
-          ms: Math.max(0, Date.now() - superseded.startedMs),
-          timestamp_ms: Date.now(),
-        };
-        if (mime) {
-          entry.mime_type = mime;
-        }
-        recordNetwork(tab, entry);
-      }
-      // Held until the response arrives, because CDP reports the method and URL here and the
-      // status there. Capped: a page that starts requests it never finishes must not grow this
-      // map for ever, and the oldest pending entry is the one least likely to still complete.
-      if (tab.networkPending.size >= MAX_PENDING_REQUESTS) {
-        const oldest = tab.networkPending.keys().next();
-        if (!oldest.done) {
-          tab.networkPending.delete(oldest.value);
-        }
-      }
-      tab.networkPending.set(params.requestId, {
-        requestId: boundedText(params.requestId, 64),
-        method: boundedText(params.request ? params.request.method : "", 16),
-        url: boundedText(
-          params.request ? params.request.url : "",
-          MAX_ENTRY_URL_CHARS,
-        ),
-        type: boundedText(params.type, 32),
-        requestHeaders: sanitizeHeaders(
-          params.request && params.request.headers,
-        ),
-        startedMs: Date.now(),
-      });
-    }
-    tab.lastNetworkActivityMs = Date.now();
+  if (method.startsWith("Network.")) {
+    noteNetwork(tab, method, params, null);
     return;
   }
-  // A request is logged when its RESPONSE arrives, not when its body finishes loading. Two
-  // measured reasons, both of which produced an empty log:
-  //
-  // The document's own request completes the navigation it caused, and the navigation clears the
-  // pending map -- so waiting for loadingFinished lost the single most useful entry in the log,
-  // every time.
-  //
-  // A fetch() whose body is never read never finishes loading at all. The response arrives, the
-  // status is known, and loadingFinished does not come; the request sat in flight for the life of
-  // the session. The fixture's own 404 probe is exactly that shape.
-  //
-  // `ms` is therefore time-to-response rather than time-to-last-byte, which is the number worth
-  // having anyway: it is what the server took, not what the body cost to stream.
-  if (method === "Network.responseReceived") {
-    const pending =
-      params && params.requestId
-        ? tab.networkPending.get(params.requestId)
-        : null;
-    if (pending && params.response) {
-      tab.networkPending.delete(params.requestId);
-      const mime = boundedText(params.response.mimeType, 64);
-      const entry = {
-        request_id: pending.requestId || boundedText(params.requestId, 64),
-        method: pending.method,
-        url: pending.url,
-        type: pending.type,
-        status: Number(params.response.status) || 0,
-        ms: Math.max(0, Date.now() - pending.startedMs),
-        timestamp_ms: Date.now(),
-      };
-      if (mime) {
-        entry.mime_type = mime;
-      }
-      recordNetwork(tab, entry, {
-        request_headers: pending.requestHeaders || {},
-        response_headers: sanitizeHeaders(params.response.headers),
-        status_text: boundedText(params.response.statusText || "", 128),
-        protocol: boundedText(params.response.protocol || "", 32),
-      });
-    }
-    return;
-  }
-  if (
-    method === "Network.loadingFinished" ||
-    method === "Network.loadingFailed"
-  ) {
-    if (params && params.requestId) {
-      tab.inflightRequests.delete(params.requestId);
-      // A request still pending here never got a response: it failed outright (DNS, refused,
-      // blocked). One that did get a response was logged and removed at that point, so reaching
-      // this with an entry still in the map IS the failure case.
-      const pending = tab.networkPending.get(params.requestId);
-      if (pending) {
-        tab.networkPending.delete(params.requestId);
-        if (method === "Network.loadingFailed") {
-          recordNetwork(
-            tab,
-            {
-              request_id:
-                pending.requestId || boundedText(params.requestId, 64),
-              method: pending.method,
-              url: pending.url,
-              type: pending.type,
-              // A request that never got a response has no status; saying 0 would read as a server
-              // answering 0. The error text is the answer in that case.
-              status: null,
-              failed: true,
-              error:
-                boundedText(params.errorText, MAX_ENTRY_TEXT_CHARS) || "failed",
-              ms: Math.max(0, Date.now() - pending.startedMs),
-              timestamp_ms: Date.now(),
-            },
-            {
-              request_headers: pending.requestHeaders || {},
-              response_headers: {},
-            },
-          );
-        }
-      }
-    }
-    tab.lastNetworkActivityMs = Date.now();
-    return;
-  }
-  // What the page's own script logged.
-  if (method === "Runtime.consoleAPICalled") {
-    const args = Array.isArray(params && params.args) ? params.args : [];
-    const at = topFrameOf(params && params.stackTrace);
-    const frames = topFramesOf(params && params.stackTrace);
-    const entry = {
-      level: boundedText(params && params.type, 16) || "log",
-      text: boundedText(
-        args.map(consoleArgText).filter(Boolean).join(" "),
-        MAX_ENTRY_TEXT_CHARS,
-      ),
-      timestamp_ms: Date.now(),
-    };
-    if (at) {
-      entry.at = at;
-    }
-    if (frames) {
-      entry.frames = frames;
-    }
-    recordConsole(tab, entry);
-    return;
-  }
-  // An uncaught exception or an unhandled promise rejection. This is the one an agent most needs:
-  // a click that "did nothing" usually did throw.
-  if (method === "Runtime.exceptionThrown") {
-    const details = (params && params.exceptionDetails) || {};
-    const thrown = details.exception || {};
-    const at =
-      topFrameOf(details.stackTrace) ||
-      (details.url
-        ? boundedText(details.url, MAX_ENTRY_URL_CHARS) +
-          ":" +
-          ((Number(details.lineNumber) || 0) + 1)
-        : null);
-    const frames = topFramesOf(details.stackTrace);
-    const entry = {
-      level: "error",
-      // The exception's own description carries the class and message ("TypeError: x is not a
-      // function"); details.text is usually just "Uncaught".
-      text: boundedText(
-        thrown.description || details.text || "uncaught exception",
-        MAX_ENTRY_TEXT_CHARS,
-      ),
-      source: "exception",
-      timestamp_ms: Date.now(),
-    };
-    if (at) {
-      entry.at = at;
-    }
-    if (frames) {
-      entry.frames = frames;
-    }
-    recordConsole(tab, entry);
+  if (CONSOLE_EVENTS.has(method)) {
+    noteConsole(tab, method, params, null);
     return;
   }
   // What the BROWSER says about the page: a blocked mixed-content load, a CSP violation, a
@@ -6744,7 +8560,9 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
     if (frames) {
       entry.frames = frames;
     }
-    recordConsole(tab, entry);
+    const { networkRequestId } = raw;
+    const of = networkRequestId && ownerOfRequest(tab, networkRequestId);
+    recordConsole(tab, entry, { about: addressesIn(raw), of });
     return;
   }
   // HTTP-auth interception (browser_http_auth). While Fetch is enabled we MUST answer every
@@ -6784,16 +8602,12 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
         };
       }
     }
-    sendCdp(source.tabId, "Fetch.continueWithAuth", {
-      requestId: params.requestId,
-      authChallengeResponse: response,
-    }).catch((e) => recordFetchError(tab, e));
-    return;
-  }
-  if (method === "Fetch.requestPaused") {
-    sendCdp(source.tabId, "Fetch.continueRequest", {
-      requestId: params.requestId,
-    }).catch((e) => recordFetchError(tab, e));
+    sendCdp(
+      source.tabId,
+      "Fetch.continueWithAuth",
+      { requestId: params.requestId, authChallengeResponse: response },
+      null,
+    ).catch((e) => recordFetchError(tab, e));
     return;
   }
   // A real document swap (top-frame Page.frameNavigated) replaces the renderer document and
@@ -6816,6 +8630,18 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
     return;
   }
   if (topFrameNav) {
+    // An address that could not be loaded leaves Chrome's own page in its place, which an action
+    // that led there has to say (see changesSince): the reason is on the request that failed.
+    tab.loadError = params.frame.unreachableUrl
+      ? tab.networkEntries.findLast(
+          (entry) => entry.failed && entry.url === params.frame.unreachableUrl,
+        )?.error || "net::ERR_FAILED"
+      : "";
+    tab.silentSince = 0;
+    tab.awaitsAddress = false;
+    tab.longCommands.clear();
+    tab.promised = [];
+    tab.pageUrl = params.frame.unreachableUrl || String(params.frame.url || "");
     tab.domEpoch++; // the document changed: any prior ref_index is stale
     tab.lastCapture = null;
     tab.presenceKey = null;
@@ -6823,9 +8649,15 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
     tab.pendingDialogPolicy = null;
     tab.mainFrameId = params.frame.id ? String(params.frame.id) : "";
     tab.storageContext = null;
-    tab.childSessions.clear();
-    tab.sessionToFrame.clear();
-    tab.dirtyChildObjectGroups.clear();
+    if (params.type !== "BackForwardCacheRestore") {
+      tab.childSessions.clear();
+      tab.sessionToFrame.clear();
+      tab.dirtyChildObjectGroups.clear();
+      dropContexts(tab, (_key, one) => one.sessionId !== "");
+      tab.goneFrameChanges.clear();
+    }
+    // Otherwise a page Chrome had kept whole is back, and Chrome named its frames of other sites before it:
+    // those known now are its own, as it had said that the last page's were gone.
     // A new document: any in-flight request from the old page is moot -- reset so a request
     // that never reported completion cannot keep network_idle from ever resolving.
     tab.inflightRequests.clear();
@@ -6836,13 +8668,12 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
     // what the last page loaded is still true, and every entry names its own URL.
     tab.networkPending.clear();
     tab.lastNetworkActivityMs = Date.now();
-    // Armed HTTP-auth credentials were meant for the page being left; disarm them and disable
-    // Fetch interception so the new document does not pay urlPattern:"*" overhead or leak creds.
-    tab.httpAuthCreds = null;
-    tab.authAttempted.clear();
-    if (tab.fetchEnabled) {
-      tab.fetchEnabled = false;
-      void sendCdp(source.tabId, "Fetch.disable").catch(() => {});
+    // Armed HTTP-auth credentials were meant for the page being left; disarm them and stop holding
+    // requests for them, so the new document does not pay urlPattern:"*" overhead or leak creds.
+    if (tab.httpAuthCreds) {
+      tab.httpAuthCreds = null;
+      tab.authAttempted.clear();
+      syncInterception(tab).catch((e) => recordFetchError(tab, e));
     }
     // Release any keys held via browser_press_key(state:"down") before navigation clears them.
     if (tab.heldKeys && tab.heldKeys.size > 0) {
@@ -6860,8 +8691,6 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
     }
     // A file input the old document asked to fill is gone with it.
     tab.fileChooser = null;
-    // Inject extension overlay CSS (CSP-exempt, top-frame only) into the new document.
-    void ensurePresenceCss(source.tabId);
     // The new document draws its own frame as it is created (enableSessionDomains). Re-drawing
     // from here raced it, landing in the old document or before the new one could take it.
     return;
@@ -6894,11 +8723,16 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
     tab.pendingDialogPolicy = null; // one-shot: never carry an armed response to a later dialog
   }
   const answer = { accept };
+  const of = {
+    frameId: String((params && params.frameId) || ""),
+    url: frameUrl,
+  };
   tab.lastDialogOpened = {
     type,
     message: message.slice(0, MAX_DIALOG_MESSAGE_CHARS),
     accepted: accept,
   };
+  RECORDED_OF.set(tab.lastDialogOpened, of);
   if (accept && typeof promptText === "string") {
     answer.promptText = promptText;
   }
@@ -6906,27 +8740,25 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
   // dialog was already gone, the session detached mid-answer), and the page then stays PAUSED --
   // every later command on the tab blocks to the transport deadline. Reporting that dialog as
   // handled would hide the one fact that explains it, and the one-shot arm is already spent.
+  const answered = (how) => {
+    tab.lastDialog = {
+      type,
+      message: boundedMessage,
+      url: boundedFrameUrl,
+      ...how,
+    };
+    RECORDED_OF.set(tab.lastDialog, of);
+  };
   sendCdp(source.tabId, "Page.handleJavaScriptDialog", answer, null).then(
-    () => {
-      tab.lastDialog = {
-        type,
-        message: boundedMessage,
-        accepted: accept,
-        url: boundedFrameUrl,
-      };
-    },
-    (e) => {
-      tab.lastDialog = {
-        type,
-        message: boundedMessage,
+    () => answered({ accepted: accept }),
+    (e) =>
+      answered({
         accepted: null,
-        url: boundedFrameUrl,
         answer_failed: boundedText(
           String(e && e.message ? e.message : e),
           MAX_ENTRY_TEXT_CHARS,
         ),
-      };
-    },
+      }),
   );
 });
 
@@ -7252,20 +9084,24 @@ async function handleListFrames(session, tabId, args) {
     tab.mainFrameId = mainFrameId;
   }
   const childTrees = new Map();
+  const silent = new Set();
   if (tab.childSessions.size > 0) {
     const entries = [...tab.childSessions.entries()];
     const nested = await Promise.all(
       entries.map(([, child]) =>
-        sendCdp(tabId, "Page.getFrameTree", {}, child.sessionId).catch(
-          () => null,
+        askFrame(child, () =>
+          sendCdp(tabId, "Page.getFrameTree", {}, child.sessionId),
         ),
       ),
     );
     for (let i = 0; i < entries.length; i += 1) {
       const [frameId] = entries[i];
-      const tree = nested[i] && nested[i].frameTree;
+      const { value } = nested[i];
+      const tree = value && value.frameTree;
       if (tree) {
         childTrees.set(frameId, tree);
+      } else {
+        silent.add(frameId);
       }
     }
   }
@@ -7287,15 +9123,164 @@ async function handleListFrames(session, tabId, args) {
     MAX_LIST_FRAMES,
     { fullUrls },
   );
+  const policy = commandOriginPolicy(args);
+  const denied = await frameDenials(tab, policy);
   return {
-    frames: listed.frames,
+    frames: listed.frames.map((listing) => {
+      // What is in one that did not say in time is not here.
+      const frame = silent.has(listing.frame_id)
+        ? { ...listing, unanswered: true }
+        : listing;
+      // Judged as it was listed, too: it may have gone elsewhere since.
+      if (!denied(frame.frame_id) && !pageDenial(frame.url, policy)) {
+        return frame;
+      }
+      // A frame may call itself what it likes. Whose it is, the document around it says.
+      const { url: _url, name: _name, origin, ...rest } = frame;
+      const told = denied.outside(frame.frame_id) ? {} : { origin };
+      return { ...rest, ...told, blocked_by_policy: true };
+    }),
     count: listed.count,
     ...(listed.truncated ? { truncated: true } : {}),
     ...(listed.urlsShortened ? { urls_shortened: true } : {}),
   };
 }
 
-async function captureOopifSnapshot(session, tab, frameTarget) {
+// A capture without the documents @p policy denies, and how many those were.
+function allowedDocuments(snapshot, axTree, policy) {
+  return policy.active
+    ? withoutDeniedDocuments(snapshot, axTree, (url) =>
+        Boolean(pageDenial(url, policy)),
+      )
+    : { snapshot, axTree, dropped: 0 };
+}
+
+// @p axTree, a capture's, with those of the frames that share its process in their places, and what of
+// them is not there. Chrome gives their layout with the page's and their trees only when each is
+// asked for. A frame with no box to speak of is a tracker and is passed over.
+async function withHeldFrames(tabId, sessionId, snapshot, axTree) {
+  const shown = heldDocuments(snapshot).filter((held) => held.shown);
+  const taken = shown.slice(0, MAX_INLINE_FRAMES);
+  const omitted = shown.slice(MAX_INLINE_FRAMES);
+  const trees = await Promise.all(
+    taken.map(({ frameId }) =>
+      sendCdp(
+        tabId,
+        "Accessibility.getFullAXTree",
+        { frameId },
+        sessionId,
+      ).catch(() => null),
+    ),
+  );
+  const frames = [];
+  taken.forEach((held, i) => {
+    const tree = trees[i];
+    const root = tree && tree.nodes && tree.nodes[0];
+    const ids = snapshot.documents[held.at].nodes.backendNodeId || [];
+    // The frame may have gone on to another page since its layout was read.
+    if (root && ids.includes(root.backendDOMNodeId)) {
+      frames.push({ owner: held.owner, tree });
+    } else {
+      omitted.push(held);
+    }
+  });
+  return {
+    axTree: withFrameTrees(axTree, frames),
+    omitted: omitted.map((held) => held.url),
+  };
+}
+
+// How a document is asked for its layout: the styles SNAPSHOT_STYLES names ride along with the
+// geometry read rather than costing a call of their own.
+const SNAPSHOT_PARAMS = { computedStyles: SNAPSHOT_STYLES };
+
+// The records one captured document yields: its accessibility nodes joined to their geometry,
+// then the media, hidden file inputs and frames the accessibility tree says nothing of. @p shown
+// is that document's viewport (see viewportState), or null when it was not read. `extracted` is
+// null for a capture too minimal to hold node names, and `box` gives a node's layout box by its
+// backendNodeId.
+//
+// @p framed: the document is a frame's, which has the page around it behind it.
+// @p invisible is what buildInvisibleSet says of the document, when there was more to go by than
+// @p snapshot has.
+function recordsOf(
+  snapshot,
+  axTree,
+  shown,
+  maxNodes,
+  framed = false,
+  invisible = buildInvisibleSet(snapshot, framed),
+) {
+  const boundsByBackend = buildBoundsMap(snapshot);
+  const placed = placedBackends(snapshot);
+  const rect = shown && shown.ok ? visibleRect(shown) : null;
+  const built = buildNodes(
+    axTree,
+    boundsByBackend,
+    buildActionableMap(snapshot),
+    rect ? { rect, placed } : null,
+    buildPlaceholderMap(snapshot),
+    buildHrefMap(snapshot),
+    { maxNodes, invisible },
+  );
+  const extracted = extractSnapshotMediaAndFileInputs(
+    snapshot,
+    built.nodes,
+    maxNodes,
+  );
+  const nodes =
+    extracted === null
+      ? built.nodes
+      : built.nodes.concat(
+          extracted.mediaNodes,
+          extracted.fileNodes,
+          extracted.iframeNodes || [],
+        );
+  return {
+    nodes,
+    truncated: built.truncated || Boolean(extracted && extracted.truncated),
+    extracted,
+    // Where the viewport is, and which elements are wholly outside it: browser_snapshot's
+    // viewport filter, browser_find's ordering and the elision of long outlines read these. A
+    // capture whose viewport could not be read carries none, and is read as an older extension's.
+    finish() {
+      if (rect) {
+        markOffscreen(this.nodes, placed, rect);
+      }
+      // Zero-area nodes were already filtered in axNodeToCapture; stripping `bounds` cuts ~45% of
+      // wire JSON serialized over native messaging.
+      for (const node of this.nodes) {
+        delete node.bounds;
+      }
+      return this.nodes;
+    },
+    // Of the elements of a frame that is itself not shown, nothing is told: where they would be is
+    // not known, and a frame in there is not shown either.
+    box: (backend) =>
+      (placed.has(backend) && boundsByBackend.get(backend)) || null,
+    // Whether nobody can see what an <iframe> holds.
+    hides: (backend) => invisible.has(backend),
+  };
+}
+
+function viewportFields(shown) {
+  return shown && shown.ok
+    ? {
+        viewport: {
+          scrollX: shown.scrollX,
+          scrollY: shown.scrollY,
+          width: shown.width,
+          height: shown.height,
+          scale: shown.scale,
+        },
+      }
+    : {};
+}
+
+// Capture one out-of-process frame through its own debugger session. The session is named on
+// every call rather than made the tab's active one: several frames are captured at once, and one
+// must never answer for another. `box` is handed back beside the reply for the frames inside it.
+async function captureOopif(session, tab, frameTarget, maxNodes, policy) {
   const tabId = tab.id;
   const { frameId, sessionId, child } = frameTarget;
   const startGen =
@@ -7304,63 +9289,38 @@ async function captureOopifSnapshot(session, tab, frameTarget) {
       : null;
   const startTabEpoch = tab.domEpoch;
   const startFrameEpoch = child.domEpoch;
-  const [snapshot, axTree, shown, frameTree] = await raceWithCancel(
+  const [rawSnapshot, rawAxTree, shown, frameTree] = await raceWithCancel(
     session,
     startGen,
-    withFrameSession(tab, sessionId, frameId, () =>
-      Promise.all([
-        sendCdp(tabId, "DOMSnapshot.captureSnapshot", {
-          computedStyles: ["cursor"],
-        }),
-        sendCdp(tabId, "Accessibility.getFullAXTree", {}),
-        viewportState(tabId),
-        sendCdp(tabId, "Page.getFrameTree", {}).catch(() => null),
-      ]),
-    ),
+    Promise.all([
+      sendCdp(tabId, "DOMSnapshot.captureSnapshot", SNAPSHOT_PARAMS, sessionId),
+      sendCdp(tabId, "Accessibility.getFullAXTree", {}, sessionId),
+      viewportState(tabId, sessionId),
+      sendCdp(tabId, "Page.getFrameTree", {}, sessionId).catch(() => null),
+    ]),
     "Snapshot cancelled.",
   );
-  const boundsByBackend = buildBoundsMap(snapshot);
-  const wiredByBackend = buildActionableMap(snapshot);
-  const placeholderByBackend = buildPlaceholderMap(snapshot);
-  const hrefByBackend = buildHrefMap(snapshot);
-  const mainBackends = mainDocumentBackends(snapshot);
-  const viewportArg =
-    shown && shown.ok ? { rect: visibleRect(shown), mainBackends } : null;
-  const built = buildNodes(
-    axTree,
-    boundsByBackend,
-    wiredByBackend,
-    viewportArg,
-    placeholderByBackend,
-    hrefByBackend,
+  const allowed = allowedDocuments(rawSnapshot, rawAxTree, policy);
+  const { snapshot, dropped } = allowed;
+  const { axTree, omitted } = await raceWithCancel(
+    session,
+    startGen,
+    withHeldFrames(tabId, sessionId, snapshot, allowed.axTree),
+    "Snapshot cancelled.",
   );
-  const extracted = extractSnapshotMediaAndFileInputs(snapshot, built.nodes);
-  const nodes =
-    extracted !== null
-      ? built.nodes.concat(
-          extracted.mediaNodes,
-          extracted.fileNodes,
-          extracted.iframeNodes || [],
-        )
-      : built.nodes;
-  const truncated =
-    built.truncated || Boolean(extracted && extracted.truncated);
-  if (shown && shown.ok) {
-    markOffscreen(nodes, mainBackends, visibleRect(shown));
-  }
-  for (let i = 0; i < nodes.length; i += 1) {
-    delete nodes[i].bounds;
-  }
-  let iframesOmitted = false;
-  let omittedFrames = [];
+  const records = recordsOf(snapshot, axTree, shown, maxNodes, true);
+  const nodes = records.finish();
+  let iframesOmitted = omitted.length > 0;
+  let omittedFrames = capFrameUrls(omitted, null).frames;
   let omittedFramesTruncated = false;
-  const sameProcessDocs = ((snapshot && snapshot.documents) || []).length;
+  const sameProcessDocs = ((rawSnapshot && rawSnapshot.documents) || []).length;
   if (frameTree && frameTree.frameTree) {
-    const cut = collectOmittedFrames(snapshot, frameTree.frameTree);
-    omittedFrames = cut.frames;
+    const cut = collectOmittedFrames(rawSnapshot, frameTree.frameTree);
+    omittedFrames = [...omittedFrames, ...cut.frames];
     omittedFramesTruncated = cut.truncated;
     const totalFrames = countFrames(frameTree.frameTree);
-    iframesOmitted = omittedFrames.length > 0 || totalFrames > sameProcessDocs;
+    iframesOmitted ||= cut.frames.length > 0 || totalFrames > sameProcessDocs;
+    child.inside = frameIdsIn(frameTree.frameTree);
   }
   if (
     tab.domEpoch !== startTabEpoch ||
@@ -7383,90 +9343,458 @@ async function captureOopifSnapshot(session, tab, frameTarget) {
     (frameTree && frameTree.frameTree && frameTree.frameTree.frame.name) ||
     "";
   return {
-    frameId,
-    url: frameUrl,
-    title: frameTitle,
-    nodes,
-    truncated,
-    iframesOmitted,
-    omittedFrames,
-    omittedFramesTruncated,
-    ...(shown && shown.ok
-      ? {
-          viewport: {
-            scrollX: shown.scrollX,
-            scrollY: shown.scrollY,
-            width: shown.width,
-            height: shown.height,
-            scale: shown.scale,
-          },
-        }
-      : {}),
+    box: records.box,
+    hides: records.hides,
+    dropped,
+    reply: {
+      frameId,
+      frameDocument: frameDocumentOf(child),
+      url: frameUrl,
+      title: frameTitle,
+      nodes,
+      truncated: records.truncated,
+      iframesOmitted,
+      omittedFrames,
+      omittedFramesTruncated,
+      ...viewportFields(shown),
+    },
   };
 }
 
-async function captureSameProcessFrameSnapshot(session, tab, frameTarget) {
+// Whether nobody looking at the page can see what is in @p child, a frame with a process of its own:
+// the <iframe> that holds it, or one further out, is not to be seen itself. Each document on the way
+// is judged as in a snapshot of the whole page; one that will not answer in time says nothing.
+async function isHiddenFrame(tab, child) {
+  const holders = [];
+  for (
+    let at = child;
+    at && holders.length < MAX_INLINE_FRAME_DEPTH;
+    at = tab.childSessions.get(at.parentFrameId)
+  ) {
+    holders.push({
+      frameId: at.frameId,
+      parent: tab.childSessions.get(at.parentFrameId) || null,
+    });
+  }
+  const looks = await Promise.all(
+    holders.map(({ frameId, parent }) => {
+      const sessionId = parent ? parent.sessionId : null;
+      return raceDeadline(
+        Promise.all([
+          sendCdp(tab.id, "DOM.getFrameOwner", { frameId }, sessionId),
+          sendCdp(
+            tab.id,
+            "DOMSnapshot.captureSnapshot",
+            SNAPSHOT_PARAMS,
+            sessionId,
+          ),
+        ]).then(
+          ([{ backendNodeId }, snapshot]) =>
+            !holderHasRoom(snapshot, backendNodeId) ||
+            buildInvisibleSet(snapshot, Boolean(parent)).has(backendNodeId),
+          () => false,
+        ),
+        INLINE_FRAME_CAPTURE_MS,
+      );
+    }),
+  );
+  return looks.some(({ value }) => value === true);
+}
+
+// Say of the text in @p nodes, records of a frame that is itself not to be seen, that it is not.
+// What can be used is left as it is: hidden controls are what many pages put over their own.
+function markUnseen(nodes) {
+  for (const node of nodes) {
+    if (node.name && !node.interactable) {
+      node.invisible = true;
+    }
+  }
+}
+
+// Which document of a frame with a session of its own it is showing, in a word that no other has.
+function frameDocumentOf(child) {
+  return child.sessionId + ":" + child.domEpoch;
+}
+
+// The out-of-process frames attached directly under @p parentId ("" for the page itself).
+function childFramesUnder(tab, parentId) {
+  return [...tab.childSessions.values()].filter((child) => {
+    const held = tab.childSessions.has(child.parentFrameId)
+      ? child.parentFrameId
+      : "";
+    return Boolean(child.sessionId) && held === parentId;
+  });
+}
+
+// Capture the out-of-process frames inside a document already captured, and those inside them:
+// they are other targets, which no read of the page reaches, though to whoever is looking at the
+// page they are part of it. Each comes back with the <iframe> that holds it, so its content is
+// shown where it stands. A frame with no box to speak of is a tracker and is passed over; one the
+// policy denies is only counted; one that will not answer in time is named as left out, rather
+// than holding up the page. @p budget is how many records they may add between them.
+async function captureChildFrames(session, tab, root, policy, budget) {
+  const frames = [];
+  const omitted = [];
+  let blocked = 0;
+  let level = [root];
+  for (let depth = 0; depth < MAX_INLINE_FRAME_DEPTH; depth += 1) {
+    const found = await Promise.all(
+      level.flatMap((parent) =>
+        childFramesUnder(tab, parent.under).map(async (child) => {
+          const owner = await sendCdp(
+            tab.id,
+            "DOM.getFrameOwner",
+            { frameId: child.frameId },
+            parent.sessionId,
+          ).catch(() => null);
+          const ownerId = owner && owner.backendNodeId;
+          const box = parent.box(ownerId);
+          return box &&
+            box.width >= MIN_INLINE_FRAME_PX &&
+            box.height >= MIN_INLINE_FRAME_PX
+            ? {
+                child,
+                parent,
+                ownerId,
+                offscreen: parent.offscreen || parent.isOffscreen(ownerId),
+                hidden: parent.hidden || parent.hides(ownerId),
+              }
+            : null;
+        }),
+      ),
+    );
+    const shown = found.filter(Boolean);
+    const allowed = shown.filter(({ child }) => !pageDenial(child.url, policy));
+    blocked += shown.length - allowed.length;
+    // The ones in view first, so a cap cuts what the user is not looking at.
+    allowed.sort((a, b) => Number(a.offscreen) - Number(b.offscreen));
+    const taken = allowed.splice(0, MAX_INLINE_FRAMES - frames.length);
+    omitted.push(...allowed.map(({ child }) => child.url));
+    const captured = await Promise.all(
+      taken.map(({ child }) =>
+        raceDeadline(
+          Promise.resolve(child.ready)
+            .then(() =>
+              captureOopif(
+                session,
+                tab,
+                { frameId: child.frameId, sessionId: child.sessionId, child },
+                budget,
+                policy,
+              ),
+            )
+            .then((got) => {
+              child.silent = false; // however late
+              return got;
+            })
+            .catch((error) => {
+              if (/cancelled/i.test(String(error && error.message))) {
+                throw error;
+              }
+              return null;
+            }),
+          child.silent ? SILENT_FRAME_CAPTURE_MS : INLINE_FRAME_CAPTURE_MS,
+        ),
+      ),
+    );
+    level = [];
+    captured.forEach((result, i) => {
+      const { child, parent, ownerId, offscreen, hidden } = taken[i];
+      if (result.timedOut) {
+        child.silent = true; // so that it does not keep every look waiting as long
+      }
+      const got = result.timedOut ? null : result.value;
+      if (!got) {
+        omitted.push(child.url);
+        return;
+      }
+      // Asked of the document that came back: the frame may have moved since it was attached.
+      if (pageDenial(got.reply.url, policy)) {
+        blocked += 1;
+        return;
+      }
+      const nodes = got.reply.nodes.slice(0, budget);
+      budget -= nodes.length;
+      if (offscreen) {
+        for (const node of nodes) {
+          node.offscreen = true;
+        }
+      }
+      if (hidden) {
+        markUnseen(nodes);
+      }
+      blocked += got.dropped;
+      frames.push({
+        frameId: child.frameId,
+        frameDocument: got.reply.frameDocument,
+        parentFrameId: parent.frameId,
+        ownerBackendNodeId: ownerId,
+        url: got.reply.url,
+        title: got.reply.title,
+        nodes,
+        truncated: got.reply.truncated || nodes.length < got.reply.nodes.length,
+      });
+      level.push({
+        frameId: child.frameId,
+        under: child.frameId,
+        sessionId: child.sessionId,
+        box: got.box,
+        hides: got.hides,
+        offscreen,
+        hidden,
+        isOffscreen: offscreenLookup(nodes),
+      });
+    });
+    if (level.length === 0) {
+      break;
+    }
+  }
+  return { frames, omitted, blocked };
+}
+
+function offscreenLookup(nodes) {
+  const off = new Set(
+    nodes.filter((node) => node.offscreen).map((node) => node.backendNodeId),
+  );
+  return (backend) => off.has(backend);
+}
+
+// Every frame id that is part of the tab, so the server can drop the refs of a frame that is gone.
+// Left out when there are too many to list, which it reads as "keep them all".
+const MAX_LIVE_FRAME_IDS = 200;
+
+function liveFrameIds(tab, frameTree) {
+  const ids = [
+    ...new Set([
+      ...tab.childSessions.keys(),
+      ...[...tab.childSessions.values()].flatMap((child) => child.inside || []),
+      ...frameIdsIn(frameTree && frameTree.frameTree),
+    ]),
+  ];
+  return ids.length <= MAX_LIVE_FRAME_IDS ? { liveFrameIds: ids } : {};
+}
+
+function frameIdsIn(frameTree) {
+  const ids = [];
+  const stack = frameTree ? [frameTree] : [];
+  while (stack.length > 0) {
+    const node = stack.pop();
+    if (node && node.frame && node.frame.id) {
+      ids.push(String(node.frame.id));
+    }
+    stack.push(...((node && node.childFrames) || []));
+  }
+  return ids;
+}
+
+// What the frames inside a capture add to its reply: their content when the server asked for it
+// (include_frames; one older than 1.19.0 does not, and would not show them), and either way which
+// ones it does not have. `page` is { frameId, under, sessionId, box, hides, nodes, hidden } of the
+// capture they are in, where `under` is the frame its session belongs to (see childFramesUnder), and
+// `hidden` whether that is itself not to be seen.
+async function frameFields(session, tab, args, page, budget, seen) {
+  const policy = commandOriginPolicy(args);
+  let frames = [];
+  let missing;
+  let blocked = 0;
+  if (args && args.include_frames === true) {
+    const got = await captureChildFrames(
+      session,
+      tab,
+      {
+        frameId: page.frameId,
+        under: page.under,
+        sessionId: page.sessionId,
+        box: page.box,
+        hides: page.hides,
+        offscreen: false,
+        hidden: page.hidden === true,
+        isOffscreen: offscreenLookup(page.nodes),
+      },
+      policy,
+      budget,
+    );
+    ({ frames, blocked } = got);
+    missing = got.omitted;
+  } else {
+    missing = childFramesUnder(tab, page.under).map((child) => child.url);
+  }
+  const included = new Set(frames.map((frame) => stripFragment(frame.url)));
+  const cut = capFrameUrls(
+    [...seen.frames, ...missing].filter((url) => !pageDenial(url, policy)),
+    included,
+  );
+  return {
+    ...(frames.length > 0 ? { frames } : {}),
+    ...(blocked > 0 ? { blockedFrames: blocked } : {}),
+    iframesOmitted: cut.frames.length > 0 || seen.uncounted > frames.length,
+    omittedFrames: cut.frames,
+    omittedFramesTruncated: cut.truncated || seen.truncated,
+  };
+}
+
+async function captureOopifSnapshot(session, tab, frameTarget, args) {
+  const [{ box, hides, reply, dropped }, hidden] = await Promise.all([
+    captureOopif(
+      session,
+      tab,
+      frameTarget,
+      captureBudget(args),
+      commandOriginPolicy(args),
+    ),
+    isHiddenFrame(tab, frameTarget.child),
+  ]);
+  if (hidden) {
+    markUnseen(reply.nodes);
+  }
+  const inside = await frameFields(
+    session,
+    tab,
+    args,
+    {
+      frameId: frameTarget.frameId,
+      under: frameTarget.frameId,
+      sessionId: frameTarget.sessionId,
+      box,
+      hides,
+      nodes: reply.nodes,
+      hidden,
+    },
+    captureBudget(args),
+    {
+      frames: reply.omittedFrames,
+      truncated: reply.omittedFramesTruncated,
+      uncounted: Number(
+        reply.iframesOmitted && reply.omittedFrames.length === 0,
+      ),
+    },
+  );
+  if (dropped > 0) {
+    inside.blockedFrames = (inside.blockedFrames || 0) + dropped;
+  }
+  return { ...reply, ...inside };
+}
+
+// How many records a capture may hold: what the server asked for, up to MAX_SEARCH_NODES.
+function captureBudget(args) {
+  const asked = suppliedNumber(args && args.max_nodes);
+  return Number.isInteger(asked) && asked > 0
+    ? Math.min(asked, MAX_SEARCH_NODES)
+    : MAX_CAPTURE_NODES;
+}
+
+// The address of the document a capture of one frame has, or null when its tree is not of the same
+// document: the frame went to another page between the two reads. It may not be the page the frame
+// was on when it was asked for, and is what the reply is judged by (see refuseDeniedResult).
+function frameDocumentUrl(snapshot, axTree) {
+  const doc = snapshot && snapshot.documents && snapshot.documents[0];
+  const root = axTree && axTree.nodes && axTree.nodes[0];
+  const ids = (doc && doc.nodes && doc.nodes.backendNodeId) || [];
+  return root && ids.includes(root.backendDOMNodeId)
+    ? String(snapshot.strings[doc.documentURL] || "")
+    : null;
+}
+
+async function captureSameProcessFrameSnapshot(
+  session,
+  tab,
+  frameTarget,
+  args,
+) {
   const tabId = tab.id;
-  const { frameId, frame } = frameTarget;
+  const { frameId, frame, sessionId, child } = frameTarget;
   const startGen =
     session && typeof session.commandGeneration === "number"
       ? session.commandGeneration
       : null;
   const startEpoch = tab.domEpoch;
-  const [rawSnapshot, axTree, info] = await raceWithCancel(
+  const startFrameEpoch = child ? child.domEpoch : null;
+  const [rawSnapshot, rawAxTree, info, hidden] = await raceWithCancel(
     session,
     startGen,
     Promise.all([
-      sendCdp(tabId, "DOMSnapshot.captureSnapshot", {
-        computedStyles: ["cursor"],
-      }),
-      sendCdp(tabId, "Accessibility.getFullAXTree", { frameId }),
+      sendCdp(tabId, "DOMSnapshot.captureSnapshot", SNAPSHOT_PARAMS, sessionId),
+      sendCdp(tabId, "Accessibility.getFullAXTree", { frameId }, sessionId),
       tabInfo(tabId),
+      child ? isHiddenFrame(tab, child) : false,
     ]),
     "Snapshot cancelled.",
   );
-  const snapshot = filterSnapshotToFrame(rawSnapshot, frameId);
-  const boundsByBackend = buildBoundsMap(snapshot);
-  const wiredByBackend = buildActionableMap(snapshot);
-  const placeholderByBackend = buildPlaceholderMap(snapshot);
-  const hrefByBackend = buildHrefMap(snapshot);
-  const built = buildNodes(
-    axTree,
-    boundsByBackend,
-    wiredByBackend,
-    null,
-    placeholderByBackend,
-    hrefByBackend,
-  );
-  const extracted = extractSnapshotMediaAndFileInputs(snapshot, built.nodes);
-  const nodes =
-    extracted !== null
-      ? built.nodes.concat(
-          extracted.mediaNodes,
-          extracted.fileNodes,
-          extracted.iframeNodes || [],
-        )
-      : built.nodes;
-  const truncated =
-    built.truncated || Boolean(extracted && extracted.truncated);
-  for (let i = 0; i < nodes.length; i += 1) {
-    delete nodes[i].bounds;
+  const captured = filterSnapshotToFrame(rawSnapshot, frameId);
+  const url = frameDocumentUrl(captured, rawAxTree);
+  if (url === null) {
+    throw new Error(
+      "The frame navigated while the snapshot was being taken; take another snapshot.",
+    );
   }
-  if (tab.domEpoch !== startEpoch) {
+  const allowed = allowedDocuments(
+    captured,
+    rawAxTree,
+    commandOriginPolicy(args),
+  );
+  const { axTree, omitted } = await raceWithCancel(
+    session,
+    startGen,
+    withHeldFrames(tabId, sessionId, allowed.snapshot, allowed.axTree),
+    "Snapshot cancelled.",
+  );
+  const records = recordsOf(
+    allowed.snapshot,
+    axTree,
+    null,
+    captureBudget(args),
+    true,
+    buildInvisibleSet(rawSnapshot, Boolean(sessionId)),
+  );
+  const nodes = records.finish();
+  if (hidden) {
+    markUnseen(nodes);
+  }
+  // Those of other sites hang from the session, not from this frame: the ones elsewhere on the page
+  // have no box in this capture, and are passed over for it.
+  const inside =
+    args && args.include_frames === true
+      ? await frameFields(
+          session,
+          tab,
+          args,
+          {
+            frameId,
+            under: child ? child.frameId : "",
+            sessionId,
+            box: records.box,
+            hides: records.hides,
+            nodes,
+            hidden,
+          },
+          captureBudget(args),
+          { frames: omitted, truncated: false, uncounted: 0 },
+        )
+      : {
+          iframesOmitted: omitted.length > 0,
+          omittedFrames: capFrameUrls(omitted, null).frames,
+          omittedFramesTruncated: false,
+        };
+  if (allowed.dropped > 0) {
+    inside.blockedFrames = (inside.blockedFrames || 0) + allowed.dropped;
+  }
+  if (
+    tab.domEpoch !== startEpoch ||
+    (child && child.domEpoch !== startFrameEpoch)
+  ) {
     throw new Error(
       "The page navigated while the snapshot was being taken; take another snapshot.",
     );
   }
-  tab.lastSnapshotEpoch = tab.domEpoch;
+  (child || tab).lastSnapshotEpoch = (child || tab).domEpoch;
   return {
     frameId,
-    url: (frame && frame.url) || info.url,
-    title: axRootTitle(axTree) || (frame && frame.name) || "",
+    ...(child ? { frameDocument: frameDocumentOf(child) } : {}),
+    url: url || (frame && frame.url) || info.url,
+    title: axRootTitle(rawAxTree) || (frame && frame.name) || "",
     nodes,
-    truncated,
-    iframesOmitted: false,
-    omittedFrames: [],
-    omittedFramesTruncated: false,
+    truncated: records.truncated,
+    ...inside,
   };
 }
 
@@ -7481,27 +9809,17 @@ async function captureSnapshot(session, tabId, args) {
       tabId,
       requestedFrame,
     );
-    const framePolicy = mergeOriginPolicies(
-      managedOriginPolicy,
-      args && args.origin_policy,
-    );
-    if (framePolicy.active) {
-      const frameUrl =
-        (frameTarget.child && frameTarget.child.url) ||
-        (frameTarget.frame && frameTarget.frame.url) ||
-        "";
-      if (frameUrl && /^https?:\/\//i.test(frameUrl)) {
-        const denied = checkOriginPolicy(frameUrl, framePolicy);
-        if (denied) {
-          throw new Error(denied);
-        }
-      }
+    await enforceFrameOriginPolicy(tab, frameTarget, args);
+    if (frameTarget.sameProcess) {
+      return await captureSameProcessFrameSnapshot(
+        session,
+        tab,
+        frameTarget,
+        args,
+      );
     }
     if (frameTarget.sessionId) {
-      return await captureOopifSnapshot(session, tab, frameTarget);
-    }
-    if (frameTarget.sameProcess) {
-      return await captureSameProcessFrameSnapshot(session, tab, frameTarget);
+      return await captureOopifSnapshot(session, tab, frameTarget, args);
     }
   }
   // The capture runs independent CDP reads concurrently in one wave. A top-frame navigation part
@@ -7518,9 +9836,12 @@ async function captureSnapshot(session, tabId, args) {
   // Fast reuse path for back-to-back read-only snapshot/find calls on an unchanged single-document
   // page: verify via one 2 ms in-page probe that zero DOM or visibility-style mutations, scrolls,
   // resizes, pinches, DPR changes, title changes, or URL changes occurred since the cached capture.
+  const maxNodes = captureBudget(args);
   const cached = tab.lastCapture;
   if (
     cached &&
+    cached.maxNodes === maxNodes &&
+    tab.childSessions.size === 0 &&
     cached.epoch === startEpoch &&
     cached.changeCount !== null &&
     cached.sameProcessDocs <= 1 &&
@@ -7553,16 +9874,12 @@ async function captureSnapshot(session, tabId, args) {
   // available, avoiding a second wave of DOM.getDocument / querySelectorAll / describeNode calls.
   // Raced against session.commandGeneration so an incoming {type:"cancel"} aborts a wedged
   // massive-DOM capture promptly instead of leaving the relay waiting until timeout.
-  const [snapshot, axTree, vpAndChanges, info, frameTree] =
+  const [rawSnapshot, rawAxTree, vpAndChanges, info, frameTree] =
     await raceWithCancel(
       session,
       startGen,
       Promise.all([
-        sendCdp(tabId, "DOMSnapshot.captureSnapshot", {
-          // cursor is what tells a styled div apart from scenery; it rides along with the geometry
-          // read rather than costing a call of its own.
-          computedStyles: ["cursor"],
-        }),
+        sendCdp(tabId, "DOMSnapshot.captureSnapshot", SNAPSHOT_PARAMS),
         sendCdp(tabId, "Accessibility.getFullAXTree", {}),
         viewportAndChangesState(tabId),
         tabInfo(tabId),
@@ -7571,84 +9888,80 @@ async function captureSnapshot(session, tabId, args) {
       "Snapshot cancelled.",
     );
   const { shown, pageChange } = vpAndChanges;
-  const boundsByBackend = buildBoundsMap(snapshot);
-  const wiredByBackend = buildActionableMap(snapshot);
-  const placeholderByBackend = buildPlaceholderMap(snapshot);
-  const hrefByBackend = buildHrefMap(snapshot);
-  const mainBackends = mainDocumentBackends(snapshot);
-  const viewportArg = shown.ok
-    ? { rect: visibleRect(shown), mainBackends }
-    : null;
-  const built = buildNodes(
-    axTree,
-    boundsByBackend,
-    wiredByBackend,
-    viewportArg,
-    placeholderByBackend,
-    hrefByBackend,
+  const allowed = allowedDocuments(
+    rawSnapshot,
+    rawAxTree,
+    commandOriginPolicy(args),
   );
-  const extracted = extractSnapshotMediaAndFileInputs(snapshot, built.nodes);
-  let nodes;
-  let truncated;
-  if (extracted !== null) {
-    nodes = built.nodes.concat(
-      extracted.mediaNodes,
-      extracted.fileNodes,
-      extracted.iframeNodes || [],
-    );
-    truncated = built.truncated || extracted.truncated;
-  } else {
+  const { snapshot, dropped } = allowed;
+  const { axTree, omitted } = await raceWithCancel(
+    session,
+    startGen,
+    withHeldFrames(tabId, null, snapshot, allowed.axTree),
+    "Snapshot cancelled.",
+  );
+  const records = recordsOf(snapshot, axTree, shown, maxNodes);
+  let { truncated } = records;
+  if (records.extracted === null) {
     // Fallback for minimal mock snapshots that omit DOMSnapshot documents[*].nodes.nodeName.
     const doc = await sendCdp(tabId, "DOM.getDocument", { depth: 0 });
     const rootNodeId = doc && doc.root && doc.root.nodeId;
     const [media, fileInputs] = await Promise.all([
-      collectMediaNodes(tabId, built.nodes, rootNodeId),
-      collectFileInputs(tabId, built.nodes, rootNodeId),
+      collectMediaNodes(tabId, records.nodes, rootNodeId),
+      collectFileInputs(tabId, records.nodes, rootNodeId),
     ]);
-    const withMedia = built.nodes.concat(media.nodes);
-    const remainingBudget = Math.max(0, MAX_CAPTURE_NODES - withMedia.length);
+    const withMedia = records.nodes.concat(media.nodes);
+    const remainingBudget = Math.max(0, maxNodes - withMedia.length);
     const keptFileInputs =
       fileInputs.nodes.length > remainingBudget
         ? fileInputs.nodes.slice(0, remainingBudget)
         : fileInputs.nodes;
-    nodes = withMedia.concat(keptFileInputs);
+    records.nodes = withMedia.concat(keptFileInputs);
     truncated =
-      built.truncated ||
+      truncated ||
       media.truncated ||
       fileInputs.truncated ||
       keptFileInputs.length < fileInputs.nodes.length;
   }
-  // Where the viewport is, and which elements are wholly outside it: browser_snapshot's viewport
-  // filter, browser_find's ordering and the elision of long outlines read these. A capture whose
-  // viewport could not be read carries none, and is read as an older extension's.
-  if (shown.ok) {
-    markOffscreen(nodes, mainBackends, visibleRect(shown));
-  }
-  // Zero-area nodes were already filtered in axNodeToCapture and offscreen status was already
-  // computed above; stripping `bounds` cuts ~45% of wire JSON serialized over native messaging.
-  for (let i = 0; i < nodes.length; i += 1) {
-    delete nodes[i].bounds;
-  }
-  // getFullAXTree + DOMSnapshot cover the main frame and its SAME-process subframes.
-  // Cross-origin (out-of-process) iframes live in separate targets this single pass does
-  // not reach, so their content is absent. Detect that (more frames exist than
-  // same-process documents) and flag it, so the model is told the capture is partial
-  // instead of concluding those elements do not exist.
-  let iframesOmitted;
-  let omittedFrames = [];
-  let omittedFramesTruncated = false;
-  const sameProcessDocs = ((snapshot && snapshot.documents) || []).length;
+  const nodes = records.finish();
+  // That is the main frame and the frames of its process. A cross-site
+  // iframe is a target of its own, which Page.getFrameTree does not list either: the debugger
+  // sessions attached to them are what says they are there. Their content is captured beside the
+  // page's, and any that is not is flagged, so the model is told the capture is partial instead
+  // of concluding those elements do not exist.
+  const sameProcessDocs = ((rawSnapshot && rawSnapshot.documents) || []).length;
+  const seen = { frames: [], truncated: false, uncounted: 0 };
   if (frameTree && frameTree.frameTree) {
-    const cut = collectOmittedFrames(snapshot, frameTree.frameTree);
-    omittedFrames = cut.frames;
-    omittedFramesTruncated = cut.truncated;
-    const totalFrames = countFrames(frameTree.frameTree);
-    // Flag omission from either signal: the named http(s) frames, or a frame-count excess
-    // (covers non-http frames the URL list intentionally skips).
-    iframesOmitted = omittedFrames.length > 0 || totalFrames > sameProcessDocs;
+    const cut = collectOmittedFrames(rawSnapshot, frameTree.frameTree);
+    seen.frames = cut.frames;
+    seen.truncated = cut.truncated;
+    // A frame-count excess covers non-http frames the URL list intentionally skips.
+    seen.uncounted = countFrames(frameTree.frameTree) - sameProcessDocs;
   } else {
     // If the frame tree is unavailable, do not claim completeness we cannot verify.
-    iframesOmitted = true;
+    seen.uncounted = Infinity;
+  }
+  if (omitted.length > 0) {
+    seen.frames = [...omitted, ...seen.frames];
+    seen.uncounted = Infinity; // said to be partial even when none of them has an address to name
+  }
+  const inside = await frameFields(
+    session,
+    tab,
+    args,
+    {
+      frameId: "",
+      under: "",
+      sessionId: null,
+      box: records.box,
+      hides: records.hides,
+      nodes,
+    },
+    maxNodes,
+    seen,
+  );
+  if (dropped > 0) {
+    inside.blockedFrames = (inside.blockedFrames || 0) + dropped;
   }
   if (startGen !== null && session.commandGeneration !== startGen) {
     throw new Error("Snapshot cancelled.");
@@ -7667,24 +9980,18 @@ async function captureSnapshot(session, tabId, args) {
     title: info.title,
     nodes,
     truncated,
-    iframesOmitted,
-    omittedFrames,
-    omittedFramesTruncated,
-    ...(shown.ok
-      ? {
-          viewport: {
-            scrollX: shown.scrollX,
-            scrollY: shown.scrollY,
-            width: shown.width,
-            height: shown.height,
-            scale: shown.scale,
-          },
-        }
-      : {}),
+    ...inside,
+    ...liveFrameIds(tab, frameTree),
+    ...viewportFields(shown),
   };
+  // The probe that proves a capture still current asks the page alone, not the frames in it.
   tab.lastCapture =
-    shown.ok && pageChange && Number.isFinite(pageChange.count)
+    shown.ok &&
+    pageChange &&
+    Number.isFinite(pageChange.count) &&
+    tab.childSessions.size === 0
       ? {
+          maxNodes,
           epoch: tab.domEpoch,
           at: Date.now(),
           changeCount: pageChange.count,
@@ -7713,7 +10020,8 @@ async function captureSnapshot(session, tabId, args) {
 // widgets, payment frames) that is where the content lives. Reporting the omission is what keeps
 // a partial read from being read as "the page has nothing on it". http(s) frames are named so the
 // model can navigate to one; a frame tree we could not read claims no completeness at all.
-async function readOmittedFrames(tabId) {
+async function readOmittedFrames(tab, frameId, policy) {
+  const tabId = tab.id;
   let tree;
   try {
     tree = await sendCdp(tabId, "Page.getFrameTree", {});
@@ -7724,17 +10032,28 @@ async function readOmittedFrames(tabId) {
       omittedFramesTruncated: false,
     };
   }
-  const urls = [];
+  // A cross-site frame is a target of its own, which the frame tree does not list.
+  return omittedFramesUnder(
+    (tree && tree.frameTree && tree.frameTree.childFrames) || [],
+    childFramesUnder(tab, frameId),
+    policy,
+  );
+}
+
+function omittedFramesUnder(trees, apart, policy) {
+  const urls = apart.map((child) => child.url);
   // Count the frames structurally rather than inferring from the URL list: a frame with no
   // reportable url (about:blank, srcdoc) still holds content this read did not cover.
-  let subframes = 0;
-  for (const child of (tree && tree.frameTree && tree.frameTree.childFrames) ||
-    []) {
+  let subframes = apart.length;
+  for (const child of trees) {
     subframes += countFrames(child);
     collectFrameUrls(child, urls);
   }
   // No same-process document covers a read, so every subframe URL is omitted from it.
-  const cut = capFrameUrls(urls, null);
+  const cut = capFrameUrls(
+    urls.filter((url) => !pageDenial(url, policy)),
+    null,
+  );
   return {
     iframesOmitted: subframes > 0,
     omittedFrames: cut.frames,
@@ -7743,6 +10062,7 @@ async function readOmittedFrames(tabId) {
 }
 
 async function handleRead(session, tabId, args) {
+  const turn = turnOf(session, tabId);
   const format = readFormat(args);
   const scope = readScope(args);
   const { offset, maxChars } = readWindow(args);
@@ -7753,6 +10073,9 @@ async function handleRead(session, tabId, args) {
   const frameTarget = requestedFrame
     ? await resolveFrameTarget(session, tabId, requestedFrame)
     : null;
+  if (frameTarget) {
+    await enforceFrameOriginPolicy(tab, frameTarget, args);
+  }
   const runRead = async () => {
     const startEpoch = tab.domEpoch;
     const startFrameEpoch =
@@ -7761,7 +10084,7 @@ async function handleRead(session, tabId, args) {
       requireSnapshotTab(
         session,
         tabId,
-        frameTarget ? frameTarget.frameId : "",
+        frameTarget && frameTarget.child ? frameTarget.child.frameId : "",
       );
     }
     const callArgs = [
@@ -7773,19 +10096,10 @@ async function handleRead(session, tabId, args) {
       PRESENCE_IDS,
       Boolean(args && args.all === true),
     ];
-    let contextId;
-    if (frameTarget && frameTarget.sameProcess && scope !== "ref") {
-      const world = await sendCdp(
-        tabId,
-        "Page.createIsolatedWorld",
-        {
-          frameId: frameTarget.frameId,
-          worldName: "chrome_control_mcp_read",
-        },
-        null,
-      );
-      contextId = world && world.executionContextId;
-    }
+    const contextId =
+      frameTarget && frameTarget.sameProcess && scope !== "ref"
+        ? await frameWorld(tab, frameTarget)
+        : undefined;
     const evalParams = {
       expression:
         "(" +
@@ -7814,12 +10128,16 @@ async function handleRead(session, tabId, args) {
       readPromise,
       tabInfo(tabId).catch(() => null),
       frameTarget && frameTarget.sameProcess
-        ? Promise.resolve({
-            iframesOmitted: false,
-            omittedFrames: [],
-            omittedFramesTruncated: false,
-          })
-        : readOmittedFrames(tabId),
+        ? omittedFramesUnder(
+            frameTarget.tree.childFrames || [],
+            [],
+            commandOriginPolicy(args),
+          )
+        : readOmittedFrames(
+            tab,
+            (frameTarget && frameTarget.frameId) || "",
+            commandOriginPolicy(args),
+          ),
     ]);
     const value = res && res.result ? res.result.value : null;
     if (value && value.missing === true) {
@@ -7907,15 +10225,9 @@ async function handleRead(session, tabId, args) {
     }
     return reply;
   };
-  if (frameTarget && frameTarget.sessionId) {
-    return await withFrameSession(
-      tab,
-      frameTarget.sessionId,
-      frameTarget.frameId,
-      runRead,
-    );
-  }
-  return await runRead();
+  return frameTarget && !frameTarget.isRoot
+    ? await inFrameTarget(turn, frameTarget, runRead)
+    : await runRead();
 }
 
 // -- screenshot (vision): a PNG of the active tab over CDP --------------------
@@ -7936,14 +10248,19 @@ async function handleRead(session, tabId, args) {
 // `ok` is false when the page could not be read: callers must fail closed on it rather than
 // trust the placeholder values, so that two failed reads (shot + click) can never compare
 // equal and wave a blind coordinate click through.
-async function viewportState(tabId) {
-  const res = await sendCdp(tabId, "Runtime.evaluate", {
-    expression:
-      "({dpr: window.devicePixelRatio, sx: window.scrollX, sy: window.scrollY, href: location.href," +
-      " title: document.title, iw: window.innerWidth, ih: window.innerHeight," +
-      " vs: visualViewport.scale, vl: visualViewport.offsetLeft, vt: visualViewport.offsetTop})",
-    returnByValue: true,
-  }).catch(() => null);
+async function viewportState(tabId, sessionId = undefined) {
+  const res = await sendCdp(
+    tabId,
+    "Runtime.evaluate",
+    {
+      expression:
+        "({dpr: window.devicePixelRatio, sx: window.scrollX, sy: window.scrollY, href: location.href," +
+        " title: document.title, iw: window.innerWidth, ih: window.innerHeight," +
+        " vs: visualViewport.scale, vl: visualViewport.offsetLeft, vt: visualViewport.offsetTop})",
+      returnByValue: true,
+    },
+    sessionId,
+  ).catch(() => null);
   const v = res && res.result && res.result.value ? res.result.value : null;
   // A scroll offset or pinch the page did not report is not zero: taken as zero, it would move
   // every hit test and coordinate conversion onto whatever sits at the unscrolled, unpinched spot.
@@ -8223,7 +10540,8 @@ async function captureScreenshotWithFrames(tabId, params) {
 // Resolve the element's top-level viewport quad for browser_screenshot ref=..., translating
 // OOPIF element coordinates through any enclosing iframe owners so Page.captureScreenshot
 // always runs on the top-level target instead of failing inside a child OOPIF session.
-async function resolveScreenshotZoomQuad(session, tab, tabId, args) {
+async function resolveScreenshotZoomQuad(turn, args) {
+  const { session, tab, tabId } = turn;
   const requestedFrame =
     args && typeof args.frame_id === "string" ? args.frame_id.trim() : "";
   if (requestedFrame) {
@@ -8232,25 +10550,19 @@ async function resolveScreenshotZoomQuad(session, tab, tabId, args) {
       tabId,
       requestedFrame,
     );
-    enforceFrameOriginPolicy(frameTarget, args);
+    await enforceFrameOriginPolicy(tab, frameTarget, args);
     if (frameTarget.sessionId) {
-      requireSnapshotTab(session, tabId, frameTarget.frameId);
-      const localQuad = await withFrameSession(
-        tab,
-        frameTarget.sessionId,
-        frameTarget.frameId,
-        () => boxModelQuad(tabId, args.backendNodeId),
+      const { frameId } = frameTarget.child;
+      requireSnapshotTab(session, tabId, frameId);
+      const localQuad = await inFrameTarget(turn, frameTarget, () =>
+        boxModelQuad(tabId, args.backendNodeId),
       );
       if (!localQuad) {
         throw new Error(
           "The element is not laid out (hidden or gone); take a fresh snapshot.",
         );
       }
-      const offset = await resolveFrameViewportOffset(
-        tab,
-        tabId,
-        frameTarget.frameId,
-      );
+      const offset = await resolveFrameViewportOffset(tab, tabId, frameId);
       if (!offset.ok) {
         throw new Error(
           "Could not locate the element's iframe in the page viewport; take a fresh snapshot.",
@@ -8277,7 +10589,8 @@ async function resolveScreenshotZoomQuad(session, tab, tabId, args) {
 }
 
 async function handleScreenshot(session, tabId, args) {
-  const tab = tabStateOf(session, tabId);
+  const turn = turnOf(session, tabId);
+  const { tab } = turn;
   await ensureAttached(session, tabId);
   const startEpoch = tab.domEpoch;
   const request = screenshotRequest(args);
@@ -8291,7 +10604,7 @@ async function handleScreenshot(session, tabId, args) {
   // a read-only tool), so an element off screen is reported as such rather than scrolled to.
   let zoomQuad = null;
   if (request.byRef) {
-    zoomQuad = await resolveScreenshotZoomQuad(session, tab, tabId, args);
+    zoomQuad = await resolveScreenshotZoomQuad(turn, args);
   }
   // Run independent pre-capture queries in parallel (layout metrics, viewport state, tab info,
   // and hiding the control overlay) to eliminate 2-3 serial round-trips before rasterization.
@@ -8655,21 +10968,35 @@ async function handleScreenshot(session, tabId, args) {
 // text/keys from the model). Actions are dispatched over CDP Input, so they land in the
 // page at the browser level and the user's real mouse/keyboard are untouched.
 
-async function resolveActionPoint(tabId, backendNodeId, opts = {}) {
-  return (await resolveActionTarget(tabId, backendNodeId, null, opts)).point;
+async function resolveActionPoint(turn, backendNodeId, opts = {}) {
+  return (await resolveActionTarget(turn, backendNodeId, null, opts)).point;
 }
 
-async function settleScroll(tabId, flushFrameMs = 250) {
+// The longest a scroll is waited on to be drawn. A page draws within milliseconds, and the wait ends
+// with that frame, so this is only ever spent on a machine too busy to draw: at 250 ms, and on one
+// busy with other work at 1000 ms, a click that scrolled there answered before the page's own scroll
+// handlers had run, and the page read next was one frame old.
+const SCROLL_FRAME_CAP_MS = 3000;
+
+async function settleScroll(
+  tabId,
+  flushFrameMs = SCROLL_FRAME_CAP_MS,
+  realm = null,
+) {
   const compositing = framesForced.has(tabId) || tabIsRecorded(tabId);
   let previous = null;
   let flushedFrame = false;
   for (let poll = 0; poll < SCROLL_SETTLE_POLLS; poll += 1) {
-    const read = await sendCdp(tabId, "Runtime.evaluate", {
+    const where = {
       expression:
         "(function(){var v=window.visualViewport;" +
         "return [window.scrollX, window.scrollY, v.offsetLeft, v.offsetTop];})()",
       returnByValue: true,
-    }).catch(() => null);
+    };
+    const ask = realm
+      ? evaluateIn(realm, where)
+      : { method: "Runtime.evaluate", params: where };
+    const read = await sendCdp(tabId, ask.method, ask.params).catch(() => null);
     const now = read && read.result ? read.result.value : null;
     // A page that will not answer where it is cannot be waited for; the caller's own guards
     // (the on-screen check, and the hit test before a scroll) still apply.
@@ -8734,7 +11061,7 @@ async function whollyInView(tabId, backendNodeId, existingObjectId = null) {
     objectId = resolved && resolved.object && resolved.object.objectId;
   }
   if (!objectId) {
-    return { inView: false, view: null, objectId: null };
+    return { inView: false, view: null, objectId: null, framed: false };
   }
   const answer = await sendCdp(tabId, "Runtime.callFunctionOn", {
     objectId,
@@ -8748,20 +11075,22 @@ async function whollyInView(tabId, backendNodeId, existingObjectId = null) {
       inView: value.inView === true,
       view: value.view && value.view.ok ? value.view : null,
       objectId,
+      framed: value.framed === true,
     };
   }
-  return { inView: value === true, view: null, objectId };
+  return { inView: value === true, view: null, objectId, framed: false };
 }
 
 // Scroll the element into view and return its content quad, centre point, viewport state, and
 // resolved objectId so callers (occlusionAt, handleType, handleSelect, handleScroll) can reuse
 // them without redundant DOM.resolveNode / viewportState round-trips.
 async function resolveActionTarget(
-  tabId,
+  turn,
   backendNodeId,
   existingObjectId = null,
   opts = {},
 ) {
+  const { tabId } = turn;
   if (typeof backendNodeId !== "number") {
     throw new Error(
       "This action needs a valid element ref from the latest snapshot.",
@@ -8773,13 +11102,20 @@ async function resolveActionTarget(
   let view = check.view;
   if (!check.inView) {
     view = null;
-    await sendCdp(tabId, "DOM.scrollIntoViewIfNeeded", { backendNodeId }).catch(
-      () => {},
-    );
+    assertTurn(turn);
+    await sendInput(turn, "DOM.scrollIntoViewIfNeeded", {
+      backendNodeId,
+    }).catch(() => {});
     await settleScroll(
       tabId,
-      typeof opts.flushFrameMs === "number" ? opts.flushFrameMs : 250,
+      typeof opts.flushFrameMs === "number"
+        ? opts.flushFrameMs
+        : SCROLL_FRAME_CAP_MS,
     );
+    if (check.framed) {
+      // The frame it is in may have been scrolled as well, and says so nowhere but in the frame.
+      await settleScroll(tabId, 0, { objectId: check.objectId });
+    }
   }
   // Overlap DOM.getBoxModel with viewportState whenever whollyInView did not already return view.
   const viewPromise = view ? Promise.resolve(view) : viewportState(tabId);
@@ -8816,14 +11152,21 @@ async function resolveActionTarget(
     centre.y > viewHeight
   ) {
     throw new Error(
-      "The element could not be brought on screen (its centre is at " +
+      "The element could not be brought on screen (its center is at " +
         Math.round(centre.x) +
         ", " +
         Math.round(centre.y) +
         "); scroll it into view first.",
     );
   }
-  return { quad, point: centre, view: currentView, objectId: check.objectId };
+  return {
+    quad,
+    border: model.model.border || quad,
+    point: centre,
+    view: currentView,
+    objectId: check.objectId,
+    framed: check.framed,
+  };
 }
 
 // Build the control-presence overlay (frame + badge + prominent pulsing cursor) and position the
@@ -8855,27 +11198,49 @@ function presenceColorNameFor(tabId) {
 
 // Inject the static presence overlay stylesheet via chrome.scripting.insertCSS (top frame only,
 // exempt from page Content-Security-Policy style-src directives), cached once per document epoch.
-async function ensurePresenceCss(tabId) {
+// With a @p documentId it goes into that document, whatever was thought to have it.
+async function ensurePresenceCss(tabId, documentId = "") {
   if (!chrome.scripting || typeof chrome.scripting.insertCSS !== "function") {
     return;
   }
   const held = holderOf(tabId);
-  if (held && held.tab.presenceCssEpoch === held.tab.domEpoch) {
+  if (!documentId && held && held.tab.presenceCssEpoch === held.tab.domEpoch) {
     return;
   }
+  const epoch = held ? held.tab.domEpoch : 0;
   try {
-    await Promise.resolve(
-      chrome.scripting.insertCSS({
-        target: { tabId, allFrames: false },
-        css: PRESENCE_OVERLAY_CSS,
-      }),
+    // Chrome holds it until the tab has a page to put it in, which may be never.
+    const put = await raceDeadline(
+      Promise.resolve(
+        chrome.scripting.insertCSS({
+          target: documentId
+            ? { tabId, documentIds: [documentId] }
+            : { tabId, allFrames: false },
+          css: PRESENCE_OVERLAY_CSS,
+          // The user's own style sheet, whose word is final: no rule of the page's, not even an
+          // important one in a layer, which outranks every rule beside it, takes the frame away.
+          origin: "USER",
+        }),
+      ),
+      held && held.tab.silentSince > 0 ? 0 : INJECTION_MS,
     );
-    if (held) {
-      held.tab.presenceCssEpoch = held.tab.domEpoch;
+    if (held && !put.timedOut) {
+      held.tab.presenceCssEpoch = epoch;
     }
   } catch (_e) {
     // Restricted URLs (chrome://, Web Store) disallow scripting; skip silently.
   }
+}
+
+// A new page gets the sheet when the browser says that the tab has it. The debugger says so sooner,
+// from the page's own process, and a sheet sent on its word went into the page being left: 34 of 40
+// quick pages had the frame and badge on them without their style.
+if (chrome.webNavigation && chrome.webNavigation.onCommitted) {
+  chrome.webNavigation.onCommitted.addListener((details) => {
+    if (details.frameId === 0 && holderOf(details.tabId)) {
+      void ensurePresenceCss(details.tabId, details.documentId);
+    }
+  });
 }
 
 function controlPresenceScript(x, y, look) {
@@ -8897,7 +11262,9 @@ function controlPresenceScript(x, y, look) {
     "var NS='http://www.w3.org/2000/svg';" +
     "function mk(id,tag,ns){var e=document.getElementById(id);if(!e){" +
     "e=ns?document.createElementNS(ns,tag):document.createElement(tag);" +
-    "e.id=id;(document.body||document.documentElement).appendChild(e);}" +
+    // Not shown, nor in the way of the page, until the style sheet is there to say where.
+    "e.id=id;e.setAttribute(ns?'display':'hidden','none');" +
+    "(document.body||document.documentElement).appendChild(e);}" +
     "e.setAttribute('aria-hidden','true');e.setAttribute('role','presentation');" +
     "e.setAttribute('data-ccm-color'," +
     JSON.stringify(safeColor) +
@@ -9071,19 +11438,22 @@ async function removeControlPresenceWithoutDebugger(tabId) {
       chrome.scripting &&
       typeof chrome.scripting.executeScript === "function"
     ) {
-      await Promise.resolve(
-        chrome.scripting.executeScript({
-          target: { tabId, allFrames: false },
-          func: (ids) => {
-            for (const id of ids) {
-              const node = document.getElementById(id);
-              if (node) {
-                node.remove();
+      await raceDeadline(
+        Promise.resolve(
+          chrome.scripting.executeScript({
+            target: { tabId, allFrames: false },
+            func: (ids) => {
+              for (const id of ids) {
+                const node = document.getElementById(id);
+                if (node) {
+                  node.remove();
+                }
               }
-            }
-          },
-          args: [PRESENCE_IDS],
-        }),
+            },
+            args: [PRESENCE_IDS],
+          }),
+        ),
+        INJECTION_MS,
       ).catch(() => {});
     }
   } catch (_e) {
@@ -9150,11 +11520,16 @@ function setTabControlBadge(tabId, on) {
   }
 }
 
-async function dispatchMouse(tabId, type, x, y, extra) {
+// A button let go of is owed to whatever saw it pressed, whoever has the tab now.
+async function dispatchMouse(turn, type, x, y, extra) {
+  if (type !== "mouseReleased") {
+    assertTurn(turn);
+  }
   await sendCdp(
-    tabId,
+    turn.tabId,
     "Input.dispatchMouseEvent",
     Object.assign({ type, x, y }, extra || {}),
+    turn.sessionId,
   );
 }
 
@@ -9162,7 +11537,8 @@ async function dispatchMouse(tabId, type, x, y, extra) {
 // press/release pair repeats with an incrementing clickCount, which is how Chrome derives
 // dblclick (2) and tripleclick (3). The agent cursor is moved there first. All events are
 // pipelined in order on the CDP session so the click lands in 1 round-trip wave instead of 4.
-async function clickAt(tabId, x, y, opts) {
+async function clickAt(turn, x, y, opts) {
+  assertTurn(turn);
   opts = opts || {};
   // Through the same refusing helpers its callers use, rather than a third private copy of the
   // rule that quietly answered an unnamed button with a left click.
@@ -9171,18 +11547,18 @@ async function clickAt(tabId, x, y, opts) {
   const clickCount = clickCountOf(opts.clickCount);
   const modifiers = opts.modifiers || 0;
   const sent = [
-    moveAgentCursor(tabId, x, y),
-    dispatchMouse(tabId, "mouseMoved", x, y, { modifiers }),
+    moveAgentCursor(turn.tabId, x, y),
+    dispatchMouse(turn, "mouseMoved", x, y, { modifiers }),
   ];
   for (let c = 1; c <= clickCount; c++) {
     sent.push(
-      dispatchMouse(tabId, "mousePressed", x, y, {
+      dispatchMouse(turn, "mousePressed", x, y, {
         button,
         buttons: mask,
         clickCount: c,
         modifiers,
       }),
-      dispatchMouse(tabId, "mouseReleased", x, y, {
+      dispatchMouse(turn, "mouseReleased", x, y, {
         button,
         buttons: 0,
         clickCount: c,
@@ -9304,7 +11680,8 @@ async function occlusionAt(tabId, x, y, targetBackendId, opts = {}) {
 
 // The first sample point of the element's box where the element itself (or a descendant) is the
 // topmost thing, or -- when none is -- the centre's occlusion, which says what covers it.
-async function reachablePoint(tabId, backendNodeId) {
+async function reachablePoint(turn, backendNodeId) {
+  const { tabId } = turn;
   const deadline = Date.now() + SCROLLBAR_FADE_MS;
   let first = true;
   let knownObjectId = null;
@@ -9313,7 +11690,7 @@ async function reachablePoint(tabId, backendNodeId) {
     // because the page is MOVING, and a box measured before it settled names a point the element
     // has since left.
     const target = await resolveActionTarget(
-      tabId,
+      turn,
       backendNodeId,
       knownObjectId,
     );
@@ -9375,8 +11752,13 @@ async function formatActionCoords(tab, tabId, point) {
   return { frame_x: localX, frame_y: localY };
 }
 
-async function handleClick(session, tabId, args) {
-  const tab = tabStateOf(session, tabId);
+async function handleClick(
+  session,
+  tabId,
+  args,
+  turn = turnOf(session, tabId),
+) {
+  const { tab } = turn;
   await ensureAttached(session, tabId);
   requireSnapshotTab(session, tabId);
   const button = mouseButton(args.button);
@@ -9386,7 +11768,7 @@ async function handleClick(session, tabId, args) {
     point,
     occlusion: occ,
     onlyRoot,
-  } = await reachablePoint(tabId, args.backendNodeId);
+  } = await reachablePoint(turn, args.backendNodeId);
   if (occ) {
     // DOM.getNodeForLocation honours pointer-events, so a node it returns over the target is a
     // node a real user click would hit instead. Dispatching anyway would drive a cookie banner
@@ -9413,7 +11795,7 @@ async function handleClick(session, tabId, args) {
     frame_x: Math.round(point.x),
     frame_y: Math.round(point.y),
   }));
-  await clickAt(tabId, point.x, point.y, { button, clickCount, modifiers });
+  await clickAt(turn, point.x, point.y, { button, clickCount, modifiers });
   const coords = await coordsPromise;
   const reply = {
     ok: true,
@@ -9442,7 +11824,8 @@ async function handleClick(session, tabId, args) {
 // Move-only pointer over a target so :hover/mouseenter UI (menus, tooltips) reveals; the model
 // then re-snapshots to read what appeared. Optional dwell lets hover-intent JS settle.
 async function handleHover(session, tabId, args) {
-  const tab = tabStateOf(session, tabId);
+  const turn = turnOf(session, tabId);
+  const { tab } = turn;
   await ensureAttached(session, tabId);
   // Not every hoverable thing gets a ref. An <a> with no href, or a <div> with only an
   // onmouseenter handler, has no accessibility role that says "interactable", so the snapshot
@@ -9469,7 +11852,7 @@ async function handleHover(session, tabId, args) {
     );
   } else {
     requireSnapshotTab(session, tabId);
-    point = await resolveActionPoint(tabId, args.backendNodeId, {
+    point = await resolveActionPoint(turn, args.backendNodeId, {
       flushFrameMs: 35,
     });
   }
@@ -9484,7 +11867,7 @@ async function handleHover(session, tabId, args) {
   // commit while still queueing a compositor frame ahead of the pointer event.
   const hoverWave = [
     moveAgentCursor(tabId, point.x, point.y),
-    dispatchMouse(tabId, "mouseMoved", point.x, point.y, {
+    dispatchMouse(turn, "mouseMoved", point.x, point.y, {
       modifiers: parseModifiers(args.modifiers),
     }),
   ];
@@ -9508,6 +11891,7 @@ async function handleHover(session, tabId, args) {
 // Drag from a source (ref or x,y) to a target (ref or x,y) with interpolated moves so drag
 // thresholds trigger. hold_ms pauses after press (long-press pickup for sortables/kanban).
 async function handleDrag(session, tabId, args) {
+  const turn = turnOf(session, tabId);
   await ensureAttached(session, tabId);
   // Both endpoints take a ref, and this was the one ref-taking handler that never checked the
   // snapshot. Either ref alone is enough to land the drag on a tab or a document the model
@@ -9563,9 +11947,8 @@ async function handleDrag(session, tabId, args) {
         "browser_drag",
       );
   const from =
-    fromPixel || (await resolveActionPoint(tabId, args.backendNodeId));
-  const to =
-    toPixel || (await resolveActionPoint(tabId, args.to_backendNodeId));
+    fromPixel || (await resolveActionPoint(turn, args.backendNodeId));
+  const to = toPixel || (await resolveActionPoint(turn, args.to_backendNodeId));
   // Resolving a ref scrolls its element into view, and a scroll moves the page under a pixel
   // read before it. A drag that mixes the two is proven only if the render held still.
   if ((fromPixel || toPixel) && (fromRef || toRef)) {
@@ -9575,21 +11958,23 @@ async function handleDrag(session, tabId, args) {
   const hold = boundedMs(args.hold_ms, 0, 5000, "browser_drag hold_ms");
   await Promise.all([
     moveAgentCursor(tabId, from.x, from.y),
-    dispatchMouse(tabId, "mouseMoved", from.x, from.y, {}),
+    dispatchMouse(turn, "mouseMoved", from.x, from.y, {}),
   ]);
-  await dispatchMouse(tabId, "mousePressed", from.x, from.y, {
-    button: "left",
-    buttons: 1,
-    clickCount: 1,
-  });
-  // The button is DOWN from here. Anything that throws mid-drag would otherwise leave the page
-  // holding a pressed button forever -- every later hover reads as a drag and the next click
-  // completes a drag the model never asked for -- so the release always runs.
+  assertTurn(turn);
+  // The button is DOWN once the press is sent, whether or not Chrome says so in time. Anything that
+  // throws from there on would otherwise leave the page holding a pressed button forever -- every
+  // later hover reads as a drag and the next click completes a drag the model never asked for -- so
+  // the release always runs.
   // Release where the pointer actually got to, not at the intended destination: a drag that
   // failed halfway must not drop its payload on the target as though it had arrived.
   let atX = from.x;
   let atY = from.y;
   try {
+    await dispatchMouse(turn, "mousePressed", from.x, from.y, {
+      button: "left",
+      buttons: 1,
+      clickCount: 1,
+    });
     if (hold > 0) {
       await pageDelay(tabId, hold);
     }
@@ -9604,7 +11989,7 @@ async function handleDrag(session, tabId, args) {
       const y = from.y + ((to.y - from.y) * i) / steps;
       const sent = [
         moveAgentCursor(tabId, x, y),
-        dispatchMouse(tabId, "mouseMoved", x, y, {
+        dispatchMouse(turn, "mouseMoved", x, y, {
           button: "left",
           buttons: 1,
         }),
@@ -9629,7 +12014,7 @@ async function handleDrag(session, tabId, args) {
       atY = move.y;
     }
   } finally {
-    await dispatchMouse(tabId, "mouseReleased", atX, atY, {
+    await dispatchMouse(turn, "mouseReleased", atX, atY, {
       button: "left",
       buttons: 0,
       clickCount: 1,
@@ -9715,6 +12100,7 @@ async function currentShot(session, tabId, tool) {
 }
 
 async function handleClickAt(session, tabId, args) {
+  const turn = turnOf(session, tabId);
   await ensureAttached(session, tabId);
   const sx = Number(args.x);
   const sy = Number(args.y);
@@ -9727,7 +12113,7 @@ async function handleClickAt(session, tabId, args) {
   );
   const button = mouseButton(args.button);
   const clickCount = clickCountOf(args.click_count);
-  await clickAt(tabId, point.x, point.y, {
+  await clickAt(turn, point.x, point.y, {
     button,
     clickCount,
     modifiers: parseModifiers(args.modifiers),
@@ -9841,6 +12227,7 @@ async function detectPostTypeFocusChange(tabId, objectId) {
 }
 
 async function handleType(session, tabId, args) {
+  const turn = turnOf(session, tabId);
   await ensureAttached(session, tabId);
   requireSnapshotTab(session, tabId);
   const text = typeof args.text === "string" ? args.text : "";
@@ -9853,11 +12240,11 @@ async function handleType(session, tabId, args) {
       "This action needs a valid element ref from the latest snapshot.",
     );
   }
-  const target = await resolveActionTarget(tabId, args.backendNodeId);
+  const target = await resolveActionTarget(turn, args.backendNodeId);
   const cursorMove = moveAgentCursor(tabId, target.point.x, target.point.y);
   cursorMove.catch(() => {});
   try {
-    await sendCdp(tabId, "DOM.focus", { backendNodeId: args.backendNodeId });
+    await sendInput(turn, "DOM.focus", { backendNodeId: args.backendNodeId });
   } catch (error) {
     await cursorMove.catch(() => {});
     throw new Error(
@@ -9922,7 +12309,7 @@ async function handleType(session, tabId, args) {
     }
     return { focused: true, selected: false };
   };
-  const checked = await callOnNode(tabId, objectId, focusAndClearFn, [
+  const checked = await actOnNode(turn, objectId, focusAndClearFn, [
     args.clear === true,
   ]);
   const isFocused =
@@ -9949,16 +12336,16 @@ async function handleType(session, tabId, args) {
       : false;
   if (useKeystroke) {
     if (shouldDelete) {
-      await dispatchKey(tabId, KEY_DEFS.backspace, 0);
+      await dispatchKey(turn, KEY_DEFS.backspace, 0);
     }
     const chars = Array.from(text);
     for (let i = 0; i < chars.length; i += 1) {
       const ch = chars[i];
       const mapped = keystrokeDefinition(ch);
       if (mapped) {
-        await dispatchKey(tabId, mapped.def, mapped.modifiers);
+        await dispatchKey(turn, mapped.def, mapped.modifiers);
       } else {
-        await sendCdp(tabId, "Input.dispatchKeyEvent", {
+        await sendInput(turn, "Input.dispatchKeyEvent", {
           type: "char",
           text: ch,
         });
@@ -9968,7 +12355,7 @@ async function handleType(session, tabId, args) {
       }
     }
     if (shouldSubmit) {
-      await dispatchKey(tabId, KEY_DEFS.enter, 0);
+      await dispatchKey(turn, KEY_DEFS.enter, 0);
     }
     const shift =
       !shouldSubmit && text.length > 0
@@ -9984,30 +12371,30 @@ async function handleType(session, tabId, args) {
   const inputWave = [];
   if (shouldDelete) {
     inputWave.push(
-      sendCdp(
-        tabId,
+      sendInput(
+        turn,
         "Input.dispatchKeyEvent",
         keyDownEvent(KEY_DEFS.backspace, 0, isMac),
       ),
-      sendCdp(
-        tabId,
+      sendInput(
+        turn,
         "Input.dispatchKeyEvent",
         Object.assign({ type: "keyUp" }, keyEventBase(KEY_DEFS.backspace, 0)),
       ),
     );
   }
   if (text.length > 0) {
-    inputWave.push(sendCdp(tabId, "Input.insertText", { text }));
+    inputWave.push(sendInput(turn, "Input.insertText", { text }));
   }
   if (shouldSubmit) {
     inputWave.push(
-      sendCdp(
-        tabId,
+      sendInput(
+        turn,
         "Input.dispatchKeyEvent",
         keyDownEvent(KEY_DEFS.enter, 0, isMac),
       ),
-      sendCdp(
-        tabId,
+      sendInput(
+        turn,
         "Input.dispatchKeyEvent",
         Object.assign({ type: "keyUp" }, keyEventBase(KEY_DEFS.enter, 0)),
       ),
@@ -10040,6 +12427,7 @@ async function handleType(session, tabId, args) {
 // is a CONSTANT string and value/label/index are passed as CDP argument VALUES (never
 // interpolated into code), so there is no page-content injection surface.
 async function handleSelect(session, tabId, args) {
+  const turn = turnOf(session, tabId);
   await ensureAttached(session, tabId);
   requireSnapshotTab(session, tabId);
   if (typeof args.backendNodeId !== "number") {
@@ -10048,12 +12436,12 @@ async function handleSelect(session, tabId, args) {
     );
   }
   const callArgs = selectCallArgs(args);
-  const target = await resolveActionTarget(tabId, args.backendNodeId);
+  const target = await resolveActionTarget(turn, args.backendNodeId);
   const objectId =
     target.objectId || (await resolveNodeObjectId(tabId, args.backendNodeId));
   const [, result] = await Promise.all([
     moveAgentCursor(tabId, target.point.x, target.point.y),
-    callOnNode(tabId, objectId, selectOptionFn, callArgs),
+    actOnNode(turn, objectId, selectOptionFn, callArgs),
   ]);
   if (!result || !result.ok) {
     throw new Error((result && result.error) || "browser_select failed");
@@ -10092,13 +12480,26 @@ async function resolveNodeObjectId(tabId, backendNodeId) {
 // resolve it before the result comes back, so the outcome is the real one and not "a promise was
 // created". It stays opt-in: the other callers are synchronous and must not pay for it.
 async function callOnNode(tabId, objectId, fn, args, awaitPromise) {
-  const call = await sendCdp(tabId, "Runtime.callFunctionOn", {
+  const params = nodeCall(objectId, fn, args, awaitPromise);
+  const call = await sendCdp(tabId, "Runtime.callFunctionOn", params);
+  return call && call.result && call.result.value;
+}
+
+function nodeCall(objectId, fn, args, awaitPromise) {
+  return {
     objectId,
     functionDeclaration: fn.toString(),
     arguments: (args || []).map((v) => ({ value: v })),
     returnByValue: true,
     awaitPromise: awaitPromise === true,
-  });
+  };
+}
+
+// The same for a function that changes the page. It is input like a key or a click, so it goes where
+// the input of the command @p turn is of goes, and not at all once that command is over.
+async function actOnNode(turn, objectId, fn, args, awaitPromise) {
+  const params = nodeCall(objectId, fn, args, awaitPromise);
+  const call = await sendInput(turn, "Runtime.callFunctionOn", params);
   return call && call.result && call.result.value;
 }
 
@@ -10107,6 +12508,7 @@ async function callOnNode(tabId, objectId, fn, args, awaitPromise) {
 // controls (no visible box needed -- it acts on the ref'd node via a CONSTANT function; the
 // value/checked come in as CDP argument values, never interpolated as code).
 async function handleSetValue(session, tabId, args) {
+  const turn = turnOf(session, tabId);
   await ensureAttached(session, tabId);
   requireSnapshotTab(session, tabId);
   const hasChecked = typeof args.checked === "boolean";
@@ -10122,7 +12524,7 @@ async function handleSetValue(session, tabId, args) {
   }
   const objectId = await resolveNodeObjectId(tabId, args.backendNodeId);
   const target = await resolveActionTarget(
-    tabId,
+    turn,
     args.backendNodeId,
     objectId,
   ).catch(() => null);
@@ -10190,7 +12592,7 @@ async function handleSetValue(session, tabId, args) {
     target
       ? moveAgentCursor(tabId, target.point.x, target.point.y)
       : Promise.resolve(),
-    callOnNode(tabId, objectId, setFn, [
+    actOnNode(turn, objectId, setFn, [
       mode,
       hasValue ? args.value : "",
       hasChecked ? args.checked : false,
@@ -10213,6 +12615,7 @@ async function handleSetValue(session, tabId, args) {
 // radio -- and a text field is set through the element's own value setter, so frameworks that
 // track the value (React's controlled inputs) see the change.
 async function handleFillForm(session, tabId, args) {
+  const turn = turnOf(session, tabId);
   await ensureAttached(session, tabId);
   requireSnapshotTab(session, tabId);
   const fields = Array.isArray(args.fields) ? args.fields : [];
@@ -10256,7 +12659,7 @@ async function handleFillForm(session, tabId, args) {
       "fillFieldFn.call(",
       `(${String(fillFieldFn)}).call(`,
     );
-    const batchCall = await sendCdp(tabId, "Runtime.callFunctionOn", {
+    const batchCall = await sendInput(turn, "Runtime.callFunctionOn", {
       objectId: resolved[0].value,
       functionDeclaration: batchDecl,
       arguments: [
@@ -10297,7 +12700,7 @@ async function handleFillForm(session, tabId, args) {
         { cause: outcome.reason },
       );
     }
-    const r = await callOnNode(tabId, outcome.value, fillFieldFn, [
+    const r = await actOnNode(turn, outcome.value, fillFieldFn, [
       String(field.value),
     ]);
     recordFieldResult(index, r);
@@ -10305,11 +12708,16 @@ async function handleFillForm(session, tabId, args) {
   let submitted = false;
   if (typeof args.submit_backendNodeId === "number") {
     await withFrames(tabId, () =>
-      handleClick(session, tabId, { backendNodeId: args.submit_backendNodeId }),
+      handleClick(
+        session,
+        tabId,
+        { backendNodeId: args.submit_backendNodeId },
+        turn,
+      ),
     );
     submitted = true;
   } else if (args.submit === true) {
-    await withFrames(tabId, () => dispatchKey(tabId, KEY_DEFS.enter, 0));
+    await withFrames(tabId, () => dispatchKey(turn, KEY_DEFS.enter, 0));
     submitted = true;
   }
   const reply = { ok: true, filled: filled.length, fields: filled };
@@ -10322,6 +12730,7 @@ async function handleFillForm(session, tabId, args) {
 // Control an <audio>/<video> element: play/pause/mute/unmute/seek/volume/rate. Returns the
 // resulting media state. Constant function body; the numeric argument arrives as a value.
 async function handleMedia(session, tabId, args) {
+  const turn = turnOf(session, tabId);
   await ensureAttached(session, tabId);
   requireSnapshotTab(session, tabId);
   const action = String(args.action || "").toLowerCase();
@@ -10425,8 +12834,8 @@ async function handleMedia(session, tabId, args) {
       rate: el.playbackRate,
     };
   };
-  const callPromise = callOnNode(
-    tabId,
+  const callPromise = actOnNode(
+    turn,
     objectId,
     mediaFn,
     [action, Number.isFinite(num) ? num : 0],
@@ -10453,15 +12862,25 @@ async function handleMedia(session, tabId, args) {
 // 150 ms drag hold took 10.2 s, and browser_wait_for overran its own 1.5 s timeout to 10.3 s --
 // while the same page's own timers kept time there to the millisecond (50 ms -> 86, 100 -> 101,
 // 250 -> 281, 1000 -> 1003). Every wait about the page is therefore timed by the page.
-async function pageDelay(tabId, ms) {
+// @p sessionId is that of the process to time it, null for the page's; without one it is that of the
+// frame the command is in. For @p aside, see sendCdp.
+async function pageDelay(tabId, ms, sessionId = undefined, aside = false) {
   const wait = Math.max(0, Math.round(Number(ms) || 0));
-  await sendCdp(tabId, "Runtime.evaluate", {
+  const params = {
     expression: `new Promise(function(done){setTimeout(done, ${wait});})`,
     awaitPromise: true,
     // Its own deadline, so a page that blocks its main thread cannot hold the command open for
     // ever: the evaluate is terminated and the wait fails instead of never answering. Generous
     // against the wait itself, since a busy page also delays its own timers.
     timeout: wait + PAGE_DELAY_GRACE_MS,
+  };
+  await sendCdp(tabId, "Runtime.evaluate", params, sessionId, aside);
+}
+
+// The same by this worker's own clock, for when no page's can be relied on.
+function delay(ms) {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
   });
 }
 
@@ -10523,6 +12942,9 @@ async function selectorPresent(tabId, selector, visibleOnly = false) {
 // `needle` inside the renderer, piercing open shadow roots and skipping hidden/script subtrees.
 // Optionally scopes to elements matching `selector` (and `visible`), folds case when
 // `caseSensitive` is false, and skips editable controls when `excludeEditable` is true.
+//
+// `opts.frame`, a script context (see noteContext), looks in the frame it belongs to and nowhere
+// else, provided anyone could see what is there.
 async function bodyContainsText(tabId, needle, opts = {}) {
   const caseSensitive = opts.caseSensitive !== false;
   const excludeEditable = opts.excludeEditable === true;
@@ -10690,24 +13112,38 @@ async function bodyContainsText(tabId, needle, opts = {}) {
     }
     return { matched: false };
   };
-  const res = await sendCdp(tabId, "Runtime.evaluate", {
-    expression: presenceFreeReadScript(
-      "(" +
-        checkFn.toString() +
-        ")(" +
-        JSON.stringify(needle) +
-        "," +
-        (caseSensitive ? "true" : "false") +
-        "," +
-        (excludeEditable ? "true" : "false") +
-        "," +
-        JSON.stringify(selector) +
-        "," +
-        (visibleOnly ? "true" : "false") +
-        ")",
-    ),
-    returnByValue: true,
-  });
+  const expression = presenceFreeReadScript(
+    "(" +
+      checkFn.toString() +
+      ")(" +
+      JSON.stringify(needle) +
+      "," +
+      (caseSensitive ? "true" : "false") +
+      "," +
+      (excludeEditable ? "true" : "false") +
+      "," +
+      JSON.stringify(selector) +
+      "," +
+      (visibleOnly ? "true" : "false") +
+      ")",
+  );
+  const { frame } = opts;
+  const res = frame
+    ? await sendCdp(
+        tabId,
+        "Runtime.evaluate",
+        {
+          expression:
+            UNSEEN_FRAME_TEST + "?{matched:false}:(" + expression + ")",
+          returnByValue: true,
+          contextId: frame.id,
+        },
+        frame.sessionId || null,
+      )
+    : await sendCdp(tabId, "Runtime.evaluate", {
+        expression,
+        returnByValue: true,
+      });
   if (res && res.exceptionDetails) {
     if (selector) {
       throw new Error("Invalid selector for browser_wait_for: " + selector);
@@ -10726,6 +13162,240 @@ async function bodyContainsText(tabId, needle, opts = {}) {
     );
   }
   return val.matched === true;
+}
+
+// Every frame in the page, those in its process, those of other sites, and those in them: { frames }
+// by their script contexts, and { mute }, the ones that cannot be asked. A frame @p policy denies is
+// in neither, unless that is for want of its address.
+async function framesInPage(tab, policy) {
+  const documents = [...tab.contexts.values()].filter(({ main }) => main);
+  const root = await outermostFrame(tab, "");
+  const inside = documents.filter(
+    ({ sessionId, frameId }) => sessionId !== "" || frameId !== root,
+  );
+  // A frame of another site has no script context until its process answers, which one that was busy
+  // from the start has yet to do.
+  const known = new Set(inside.map(({ frameId }) => frameId));
+  const silent = [...tab.childSessions.values()].filter(
+    ({ frameId, sessionId }) => sessionId && !known.has(frameId),
+  );
+  if (inside.length + silent.length === 0) {
+    return { frames: [], mute: [] };
+  }
+  const denied = await frameDenials(tab, policy);
+  const unknown = ({ frameId }) => denied(frameId) === FRAME_ADDRESS_UNKNOWN;
+  return {
+    frames: inside.filter(({ frameId }) => !denied(frameId)),
+    mute: [
+      ...silent.filter(({ frameId }) => !denied(frameId)),
+      ...[...inside, ...silent]
+        .filter(unknown)
+        .map(({ frameId, sessionId }) => ({
+          frameId,
+          sessionId,
+          nameless: true,
+        })),
+    ],
+  };
+}
+
+// The element an expression finds in a document of @p sessionId's process, when that is an <iframe>:
+// { frameId, objectId } of the frame it holds. Null when it is anything else.
+async function frameFoundBy(tabId, params, sessionId = undefined) {
+  const res = await sendCdp(
+    tabId,
+    "Runtime.evaluate",
+    { ...params, objectGroup: CDP_OBJECT_GROUP },
+    sessionId,
+  );
+  const { className, objectId } = (res && res.result) || {};
+  if (!objectId || !/^HTMLI?FrameElement$/.test(className || "")) {
+    return null;
+  }
+  const about = await sendCdp(
+    tabId,
+    "DOM.describeNode",
+    { objectId },
+    sessionId,
+  );
+  const frameId = about && about.node && about.node.frameId;
+  if (!frameId) {
+    throw transientReadError("Could not tell which frame the page shows.");
+  }
+  return { frameId: String(frameId), objectId };
+}
+
+// How many frames inside one another are followed to where the focus is.
+const MAX_FOCUS_DEPTH = 16;
+
+// The frame whose own document has the keyboard, as its script context, or null. It is the one the
+// page's focus is in, and then the one that one's is in: asked from the outside in, and in a world of
+// ours, for a frame asked about itself could say what it likes, and be given what is pasted.
+async function focusedFrame(tab, policy) {
+  const contexts = [...tab.contexts.values()];
+  let at = { frameId: await outermostFrame(tab, ""), sessionId: "" };
+  let found = null;
+  for (let depth = 0; depth < MAX_FOCUS_DEPTH; depth += 1) {
+    const { frameId, sessionId } = at;
+    const inner = await askFrame(childOfSession(tab, sessionId), async () => {
+      const session = sessionId || null;
+      const world = { frameId, sessionId: session };
+      const contextId = await frameWorld(tab, world);
+      const expression =
+        "(function(){var e=document.activeElement;" +
+        "while(e&&e.shadowRoot&&e.shadowRoot.activeElement){e=e.shadowRoot.activeElement;}" +
+        "return e;})()";
+      return await frameFoundBy(tab.id, { expression, contextId }, session);
+    });
+    if (inner.timedOut || inner.error) {
+      return null;
+    }
+    if (inner.value === null) {
+      break;
+    }
+    const child = tab.childSessions.get(inner.value.frameId);
+    at = {
+      frameId: inner.value.frameId,
+      sessionId: child && child.sessionId ? child.sessionId : sessionId,
+    };
+    found = at;
+  }
+  if (!found || (await frameDenials(tab, policy))(found.frameId)) {
+    return null;
+  }
+  return (
+    contexts.find(
+      (context) =>
+        context.main &&
+        context.frameId === found.frameId &&
+        context.sessionId === found.sessionId,
+    ) || null
+  );
+}
+
+// Run @p fn with its scripts, and its input, put to the frame @p context belongs to.
+function inFrameContext(turn, context, fn) {
+  return withFrameSession(
+    turn,
+    context.sessionId || null,
+    turn.tab.sessionToFrame.get(context.sessionId) || "",
+    (inside) => withRealm(inside, { contextId: context.id }, fn),
+  );
+}
+
+// Look for the text of @p cond in @p frame, as askFrame does. A frame that takes long over it is not
+// set to it again: its answer is used by the look that comes after it.
+async function lookInFrame(tab, tabId, cond, frame) {
+  const late = cond.looks.get(frame);
+  if (late) {
+    if (!late.said) {
+      return { timedOut: true };
+    }
+    cond.looks.delete(frame);
+    return late.said;
+  }
+  const got = await askFrame(childOfSession(tab, frame.sessionId), () => {
+    const look = { said: null };
+    cond.looks.set(frame, look);
+    const answer = bodyContainsText(tabId, cond.text, {
+      caseSensitive: cond.caseSensitive,
+      excludeEditable: cond.excludeEditable,
+      frame,
+    });
+    answer.then(
+      (value) => {
+        look.said = { value };
+      },
+      (error) => {
+        look.said = { error };
+      },
+    );
+    return answer;
+  });
+  if (!got.timedOut) {
+    cond.looks.delete(frame);
+  }
+  return got;
+}
+
+// Whether any frame shown in the page has the text of @p cond. One @p policy denies is not looked
+// into, so that a wait cannot be used to ask what it holds. A frame that does not say is kept in the
+// condition's `silent`, and leaves it open whether the text is gone.
+async function framesContainText(tab, tabId, cond, policy) {
+  const { frames, mute } = await framesInPage(tab, policy);
+  const silent = [...mute];
+  cond.silent = silent;
+  for (let at = 0; at < frames.length; at += MAX_ASKED_FRAMES) {
+    const some = frames.slice(at, at + MAX_ASKED_FRAMES);
+    const looks = await Promise.all(
+      some.map((frame) => lookInFrame(tab, tabId, cond, frame)),
+    );
+    if (looks.some((look) => look.value === true)) {
+      cond.silent = [];
+      return true;
+    }
+    silent.push(...some.filter((_frame, i) => looks[i].value === undefined));
+  }
+  if (cond.absent && (await shownFrames(tab, silent, policy)).length > 0) {
+    throw transientReadError("A frame in the page did not say what it holds.");
+  }
+  return false;
+}
+
+const FRAME_NAMELESS = "a frame whose address could not be read";
+
+// The addresses of those of @p frames, which did not answer, that have room for anyone to see what is
+// in them.
+async function shownFrames(tab, frames, policy) {
+  const shown = await Promise.all(
+    frames.map(async (frame) =>
+      (await frameIsShown(tab, frame)) ? frame : undefined,
+    ),
+  );
+  return shown.filter(Boolean).map(({ sessionId, origin, nameless }) => {
+    const child = childOfSession(tab, sessionId);
+    return nameless || (child && pageDenial(child.url, policy))
+      ? FRAME_NAMELESS
+      : (child && child.url) || origin || FRAME_NAMELESS;
+  });
+}
+
+// Whether a frame that does not answer for itself has room enough on the page for anyone to see what
+// is in it. The document around it says; while that does not answer either, it may have.
+async function frameIsShown(tab, { frameId, sessionId }) {
+  const child = childOfSession(tab, sessionId);
+  const around = child && tab.childSessions.get(child.parentFrameId);
+  const { value, timedOut } = await askFrame(around, async () => {
+    const session = around ? around.sessionId : null;
+    const { backendNodeId } = await sendCdp(
+      tab.id,
+      "DOM.getFrameOwner",
+      { frameId: child ? child.frameId : frameId },
+      session,
+    );
+    const { model } = await sendCdp(
+      tab.id,
+      "DOM.getBoxModel",
+      { backendNodeId },
+      session,
+    );
+    return (
+      model.width >= MIN_INLINE_FRAME_PX && model.height >= MIN_INLINE_FRAME_PX
+    );
+  });
+  return timedOut === true || value === true;
+}
+
+// What Chrome says of a question whose document, or whose frame, went away before it was answered.
+const DOCUMENT_GONE =
+  /context was destroyed|Cannot find (?:default execution )?context|navigated or closed|Session with given id not found|Detached while handling|given (?:frame )?id (?:was )?not found|No frame (?:for|with) given id/i;
+
+// Whether a look that failed may do better the next time, for the page was only between two documents.
+function passes(error) {
+  return Boolean(
+    error &&
+    (error.transient === true || DOCUMENT_GONE.test(String(error.message))),
+  );
 }
 
 const WAIT_POLL_BACKOFF_MS = [50, 100, 150, 200];
@@ -10776,6 +13446,10 @@ function parseWaitCondition(spec) {
   }
   const idleMs = waitDurationMs(spec.idle_ms, "idle_ms", 500, 30000);
   return {
+    // The frames still looking for the text, by their script contexts, and those that did not say
+    // whether they have it the last time (see framesContainText).
+    looks: new Map(),
+    silent: [],
     absent,
     text,
     caseSensitive,
@@ -10829,31 +13503,42 @@ function describeWaitCondition(cond) {
 
 // Gather live page/frame state on wait_for timeout so agents immediately see why a regex,
 // selector, or `any` entry failed instead of receiving a bare timed_out: true.
+//
+// @p inFrame runs a function in the frame the wait was about, or is null when it was about the page.
 async function waitTimeoutDiagnostics(
   tab,
   tabId,
-  frameTarget,
+  inFrame,
   conditions,
   isAny,
+  policy,
 ) {
   let url;
   let title;
-  if (frameTarget && frameTarget.sessionId) {
-    const res = await sendCdp(
-      tabId,
-      "Runtime.evaluate",
-      {
-        expression:
-          "({url:String(location.href||''),title:String(document.title||'')})",
-        returnByValue: true,
-      },
-      frameTarget.sessionId,
-    ).catch(() => null);
+  let note;
+  if (inFrame) {
+    const asked = await raceDeadline(
+      inFrame(() =>
+        sendCdp(tabId, "Runtime.evaluate", {
+          expression:
+            "({url:String(location.href||''),title:String(document.title||'')})",
+          returnByValue: true,
+        }),
+      ).catch((error) => {
+        if (passes(error)) {
+          note = error.message;
+          return null;
+        }
+        throw error;
+      }),
+      WAIT_ANSWER_GRACE_MS,
+    );
+    if (asked.timedOut) {
+      note = FRAME_BUSY_TEXT;
+    }
+    const res = asked.value;
     const val = res && res.result ? res.result.value : null;
-    url =
-      (val && typeof val.url === "string" && val.url) ||
-      (frameTarget.child && frameTarget.child.url) ||
-      "";
+    url = val && typeof val.url === "string" ? val.url : "";
     title = val && typeof val.title === "string" ? val.title : "";
   } else {
     const info = await tabInfo(tabId).catch(() => null);
@@ -10877,10 +13562,32 @@ async function waitTimeoutDiagnostics(
   if (conditions.some((c) => c.netIdle)) {
     diag.inflight_requests = tab.inflightRequests.size;
   }
+  // Any of these may have the text: it is not known to be gone, nor not to be there.
+  const unheard = await shownFrames(
+    tab,
+    conditions.flatMap((cond) => cond.silent),
+    policy,
+  );
+  if (unheard.length > 0) {
+    diag.unanswered_frames = [...new Set(unheard)]
+      .slice(0, MAX_INLINE_FRAMES)
+      .map((from) => from.slice(0, 512));
+  }
+  if (note) {
+    diag.note = note;
+  }
   return diag;
 }
 
-async function evaluateWaitCondition(tab, tabId, cond, sinceMs) {
+// @p policy is what the command runs under. A wait @p inFrame is about the document its scripts are
+// put to; any other is about the page, and the words the page's own document does not have are looked
+// for in the frames in it.
+async function evaluateWaitCondition(
+  tab,
+  tabId,
+  cond,
+  { sinceMs, policy, inFrame },
+) {
   if (cond.netIdle) {
     if (!tab.networkInstrumented) {
       throw new Error(
@@ -10898,23 +13605,18 @@ async function evaluateWaitCondition(tab, tabId, cond, sinceMs) {
         "response_url is unavailable: the Network domain is not instrumenting this tab.",
       );
     }
-    for (let i = tab.networkEntries.length - 1; i >= 0; i -= 1) {
-      const entry = tab.networkEntries[i];
-      if (!entry || (entry.timestamp_ms || 0) < sinceMs) {
-        continue;
-      }
-      if (!String(entry.url || "").includes(cond.responseUrl)) {
-        continue;
-      }
-      if (
-        cond.responseStatus !== null &&
-        entry.status !== cond.responseStatus
-      ) {
-        continue;
-      }
-      return true;
+    const found = tab.networkEntries.filter(
+      (entry) =>
+        (entry.timestamp_ms || 0) >= sinceMs &&
+        String(entry.url || "").includes(cond.responseUrl) &&
+        (cond.responseStatus === null || entry.status === cond.responseStatus),
+    );
+    if (found.length === 0) {
+      return false;
     }
-    return false;
+    // A wait must not be a way to ask what browser_network withholds.
+    const denied = await recordDenials(tab, policy, found);
+    return found.some((entry) => !denied(entry));
   }
   let hit;
   try {
@@ -10925,20 +13627,20 @@ async function evaluateWaitCondition(tab, tabId, cond, sinceMs) {
         selector: cond.selector,
         visible: cond.visible,
       });
+      if (!hit && !cond.selector && !inFrame) {
+        hit = await framesContainText(tab, tabId, cond, policy);
+      }
     } else if (cond.urlSub || cond.urlRegex) {
       let currentUrl;
-      if (tab.activeCdpSessionId) {
+      if (tab.activeCdpSessionId || tab.activeRealm) {
         const res = await sendCdp(tabId, "Runtime.evaluate", {
           expression: "String(location.href || '')",
           returnByValue: true,
-        }).catch(() => null);
-        const child = tab.activeFrameId
-          ? tab.childSessions.get(tab.activeFrameId)
-          : null;
-        currentUrl =
-          (res && res.result && typeof res.result.value === "string"
-            ? res.result.value
-            : "") || (child ? child.url : "");
+        });
+        currentUrl = res && res.result && res.result.value;
+        if (typeof currentUrl !== "string") {
+          throw transientReadError("Could not read the frame's address.");
+        }
       } else {
         currentUrl = (await tabInfo(tabId)).url;
       }
@@ -10952,7 +13654,7 @@ async function evaluateWaitCondition(tab, tabId, cond, sinceMs) {
     // A page that could not be read this poll establishes NOTHING, so the condition does not
     // hold -- in either polarity. Returning false rather than !hit prevents `absent` from
     // succeeding on a failed read. Caller errors (invalid selector) still fail immediately.
-    if (e && e.transient === true) {
+    if (passes(e)) {
       return false;
     }
     throw e;
@@ -10963,15 +13665,31 @@ async function evaluateWaitCondition(tab, tabId, cond, sinceMs) {
 // Poll until one condition (or any condition in `any`) holds or the timeout elapses. Read-only:
 // never mutates the page. Supports optional `snapshot: true` to return a settled snapshot in the
 // same round-trip.
+// How long past its own end a wait still gives the page to answer the question it was just asked.
+const WAIT_ANSWER_GRACE_MS = 1000;
+const FRAME_BUSY_TEXT =
+  "The frame does not answer: a script of its own may be keeping it busy.";
+
 async function handleWaitFor(session, tabId, args) {
-  const tab = tabStateOf(session, tabId);
+  const turn = turnOf(session, tabId);
+  const { tab, command } = turn;
   await ensureAttached(session, tabId);
   const requestedFrame =
     args && typeof args.frame_id === "string" ? args.frame_id.trim() : "";
-  const frameTarget = requestedFrame
+  let frameTarget = requestedFrame
     ? await resolveFrameTarget(session, tabId, requestedFrame)
     : null;
-  const gen = session.commandGeneration;
+  if (frameTarget) {
+    // Before the frame is asked anything: one that is blocked may not answer either. An address that
+    // cannot be read just now is asked for again with each look.
+    await enforceFrameOriginPolicy(tab, frameTarget, args, {
+      quick: true,
+    }).catch((error) => {
+      if (!passes(error)) {
+        throw error;
+      }
+    });
+  }
   const timeout = waitDurationMs(args.timeout_ms, "timeout_ms", 8000, 120000);
   const isAny = Array.isArray(args.any);
   const conditions = isAny
@@ -10990,8 +13708,10 @@ async function handleWaitFor(session, tabId, args) {
         result.snapshot = await settledSnapshot(
           session,
           tabId,
+          args,
           null,
           frameTarget ? frameTarget.frameId : "",
+          (frameTarget && frameTarget.sessionId) || undefined,
         );
       } catch (error) {
         result.snapshot_error = String(
@@ -11001,22 +13721,106 @@ async function handleWaitFor(session, tabId, args) {
     }
     return result;
   };
+  const inFrame = Boolean(frameTarget && !frameTarget.isRoot);
+  const policy = commandOriginPolicy(args);
+  // Run @p ask in the document the frame shows now. The frame may have gone to another page since the
+  // last look, in another process, or to one the policy denies: it is found and judged again each
+  // time, and judged by an address read once the document is settled on.
+  const inFrameNow = async (ask) => {
+    frameTarget = await resolveFrameTarget(
+      session,
+      tabId,
+      requestedFrame,
+    ).catch((error) => {
+      // One that goes to another process is nowhere for a moment.
+      throw error instanceof PageSilentError
+        ? error
+        : transientReadError(error.message);
+    });
+    const { child } = frameTarget;
+    const world = child
+      ? await worldOfChild(tab, child, frameTarget)
+      : { value: await frameWorld(tab, frameTarget) };
+    if (world.error) {
+      throw world.error;
+    }
+    if (world.timedOut) {
+      throw transientReadError(FRAME_BUSY_TEXT);
+    }
+    const contextId = world.value;
+    await enforceFrameOriginPolicy(tab, frameTarget, args, { quick: true });
+    return await inFrameTarget(turn, frameTarget, (inside) =>
+      withRealm(inside, { contextId }, ask),
+    );
+  };
+  const about = { sinceMs, policy, inFrame };
   const evalCondition = (cond) =>
-    frameTarget && frameTarget.sessionId
-      ? withFrameSession(tab, frameTarget.sessionId, frameTarget.frameId, () =>
-          evaluateWaitCondition(tab, tabId, cond, sinceMs),
+    inFrame
+      ? inFrameNow(() => evaluateWaitCondition(tab, tabId, cond, about)).catch(
+          (error) => {
+            if (passes(error)) {
+              return false; // the frame is between two documents: nothing holds of it yet
+            }
+            throw error;
+          },
         )
-      : evaluateWaitCondition(tab, tabId, cond, sinceMs);
+      : evaluateWaitCondition(tab, tabId, cond, about);
+  // What the page, or the frame, says, or undefined when it says nothing for as long as the wait has
+  // left. The wait is then over: the tab's commands may still be going to that frame, which the next
+  // command sees to (placeLeft), and nothing more is asked here.
+  let silent = "";
+  let over = false;
+  const heard = async (answer) => {
+    try {
+      const said = await raceDeadline(
+        answer,
+        Math.max(started + timeout - Date.now(), WAIT_ANSWER_GRACE_MS),
+      );
+      over ||= said.timedOut === true;
+      silent = !over
+        ? ""
+        : (await navigationPending(tabId))
+          ? PAGE_WAITING_TEXT
+          : inFrame
+            ? FRAME_BUSY_TEXT
+            : PAGE_BUSY_TEXT;
+      return said.value;
+    } catch (error) {
+      if (!(error instanceof PageSilentError)) {
+        throw error;
+      }
+      silent = error.message;
+      return undefined;
+    }
+  };
   let untimed = 0;
   let pollAttempt = 0;
   for (;;) {
-    if (gen !== session.commandGeneration) {
+    if (command.over) {
       throw new Error(
         "The wait was superseded by a newer command (or the tab session ended).",
       );
     }
     for (let idx = 0; idx < conditions.length; idx += 1) {
-      if (await evalCondition(conditions[idx])) {
+      if (command.over) {
+        break; // the next command has the tab
+      }
+      const cond = conditions[idx];
+      // What is known without asking the page is told though the page has no more time to answer.
+      const known =
+        cond.netIdle ||
+        cond.responseUrl ||
+        (!inFrame && (cond.urlSub || cond.urlRegex));
+      if (over && !known) {
+        continue;
+      }
+      if (
+        await heard(
+          known
+            ? evaluateWaitCondition(tab, tabId, cond, about)
+            : evalCondition(cond),
+        )
+      ) {
         const res = {
           ok: true,
           satisfied: true,
@@ -11025,34 +13829,71 @@ async function handleWaitFor(session, tabId, args) {
         if (isAny) {
           res.matched_index = idx;
         }
-        return await attachSnap(res);
+        // A page that does not answer has no snapshot to give either.
+        return over ? res : await attachSnap(res);
       }
     }
     const elapsed = Date.now() - started;
+    if (over || (elapsed >= timeout && silent)) {
+      const info = inFrame ? {} : await tabInfo(tabId);
+      return {
+        ok: true,
+        result: "timeout",
+        satisfied: false,
+        timed_out: true,
+        waited_ms: elapsed,
+        url: info.url,
+        title: info.title,
+        note: silent,
+      };
+    }
     if (elapsed >= timeout) {
       const diag = await waitTimeoutDiagnostics(
         tab,
         tabId,
-        frameTarget,
+        inFrame ? inFrameNow : null,
         conditions,
         isAny,
+        policy,
       );
-      return await attachSnap({
+      const reply = {
         ok: true,
         result: "timeout",
         satisfied: false,
         timed_out: true,
         waited_ms: elapsed,
         ...diag,
-      });
+      };
+      // A frame that does not answer has no snapshot to give either.
+      return diag.note === FRAME_BUSY_TEXT ? reply : await attachSnap(reply);
     }
     const step =
       WAIT_POLL_BACKOFF_MS[
         Math.min(pollAttempt, WAIT_POLL_BACKOFF_MS.length - 1)
       ];
     pollAttempt += 1;
+    const pause = Math.min(step, Math.max(10, timeout - elapsed));
+    if (inFrame) {
+      // By the frame's clock, as the page's is below, or by ours when the frame is busy. The page around
+      // it may be busy while the frame is not.
+      const { sessionId, child } = frameTarget;
+      let ended = false;
+      const ours = delay(pause).then(() => {
+        ended = true;
+      });
+      const by = (process) => pageDelay(tabId, pause, process, true);
+      await (child && child.unanswered
+        ? ours
+        : Promise.race([
+            by(sessionId || null)
+              .catch(() => (ended ? ours : by(null)))
+              .catch(() => ours),
+            ours,
+          ]));
+      continue;
+    }
     try {
-      await pageDelay(tabId, Math.min(step, Math.max(10, timeout - elapsed)));
+      await heard(pageDelay(tabId, pause).then(() => true));
       untimed = 0;
     } catch (error) {
       untimed += 1;
@@ -11080,7 +13921,12 @@ async function handleGetValue(session, tabId, args) {
       return s.length > n ? s.slice(0, n) : s;
     };
     const out = { ok: true, tag: String(el.tagName || "").toLowerCase() };
-    if ("value" in el) {
+    if (String(el.type || "").toLowerCase() === "password") {
+      // The length says whether typing worked; the characters are a credential, and one a
+      // password manager filled in is not the agent's to know. Copying one is refused as well.
+      out.value_withheld = "password";
+      out.value_length = String(el.value).length;
+    } else if ("value" in el) {
       const v = String(el.value);
       out.value = cap(v, 5000);
       if (v.length > 5000) {
@@ -11144,8 +13990,18 @@ async function handleGetAttribute(session, tabId, args) {
     const bit = function (v) {
       return String(v).length > 2048;
     };
+    // React and others copy what is typed into the attribute. See handleGetValue.
+    const secret = String(el.type || "").toLowerCase() === "password";
     if (attributeName) {
       const lower = attributeName.toLowerCase();
+      if (secret && lower === "value") {
+        return {
+          ok: true,
+          name: attributeName,
+          value_withheld: "password",
+          value_length: String(el.getAttribute("value") || "").length,
+        };
+      }
       if (lower === "validationmessage") {
         const msg =
           "validationMessage" in el ? String(el.validationMessage || "") : null;
@@ -11204,6 +14060,9 @@ async function handleGetAttribute(session, tabId, args) {
     const shown = total > 200 ? 200 : total;
     for (let i = 0; i < shown; i++) {
       const a = el.attributes[i];
+      if (secret && a.name === "value") {
+        continue;
+      }
       // defineProperty, not all[a.name] = v: an attribute named __proto__ is a legal attribute,
       // and plain assignment of a string to it sets nothing at all. The attribute would then be
       // missing from a listing whose count still claims it -- the page choosing which of its own
@@ -11224,6 +14083,9 @@ async function handleGetAttribute(session, tabId, args) {
       count: total,
       capped: total > shown,
       truncated_attributes: cut,
+      ...(secret && el.hasAttribute("value")
+        ? { value_withheld: "password" }
+        : {}),
     };
   };
   const r = await callOnNode(tabId, objectId, attrFn, [name]);
@@ -11392,7 +14254,12 @@ async function handleBox(session, tabId, args) {
 
 // Focus a ref (fires the page's focus events, like a real tab-into). Pointer-adjacent and
 // non-destructive; used to prepare an element for browser_press_key without a click.
-async function handleFocus(session, tabId, args) {
+async function handleFocus(
+  session,
+  tabId,
+  args,
+  turn = turnOf(session, tabId),
+) {
   await ensureAttached(session, tabId);
   requireSnapshotTab(session, tabId);
   if (typeof args.backendNodeId !== "number") {
@@ -11401,7 +14268,7 @@ async function handleFocus(session, tabId, args) {
     );
   }
   try {
-    await sendCdp(tabId, "DOM.focus", { backendNodeId: args.backendNodeId });
+    await sendInput(turn, "DOM.focus", { backendNodeId: args.backendNodeId });
   } catch (error) {
     throw new Error(
       "Could not focus the element (it may not be focusable); take a fresh snapshot.",
@@ -11424,6 +14291,7 @@ async function handleFocus(session, tabId, args) {
 // Scroll a ref into view (bring an off-screen element on-screen before a screenshot or
 // coordinate click). Viewport-only change, like browser_scroll.
 async function handleReveal(session, tabId, args) {
+  const turn = turnOf(session, tabId);
   await ensureAttached(session, tabId);
   requireSnapshotTab(session, tabId);
   if (typeof args.backendNodeId !== "number") {
@@ -11432,7 +14300,7 @@ async function handleReveal(session, tabId, args) {
     );
   }
   try {
-    await sendCdp(tabId, "DOM.scrollIntoViewIfNeeded", {
+    await sendInput(turn, "DOM.scrollIntoViewIfNeeded", {
       backendNodeId: args.backendNodeId,
     });
   } catch (error) {
@@ -11441,7 +14309,7 @@ async function handleReveal(session, tabId, args) {
       { cause: error },
     );
   }
-  const target = await resolveActionTarget(tabId, args.backendNodeId).catch(
+  const target = await resolveActionTarget(turn, args.backendNodeId).catch(
     () => null,
   );
   if (target) {
@@ -11478,9 +14346,12 @@ function releaseStagedUpload(entry) {
   if (!entry || !entry.staged) {
     return;
   }
-  void sendCdp(entry.tabId, "Runtime.releaseObjectGroup", {
-    objectGroup: entry.group,
-  }).catch(() => {});
+  void sendCdp(
+    entry.tabId,
+    "Runtime.releaseObjectGroup",
+    { objectGroup: entry.group },
+    entry.sessionId,
+  ).catch(() => {});
 }
 
 // Drop the uploads a call named, wherever their bytes are: the call is over either way.
@@ -11559,23 +14430,26 @@ async function beginStagedUpload(session, tabId, args, total, size) {
   const startEpoch = tab.domEpoch;
   stagedUploadCount += 1;
   const group = "ccmcp-upload-" + stagedUploadCount;
-  const chooser = tab.fileChooser;
+  const chooser = chooserHere(tab);
+  const sessionId = tab.activeCdpSessionId || null;
+  const ask = (method, params) => sendCdp(tabId, method, params, sessionId);
   let anchor;
   if (Number.isInteger(args.backendNodeId)) {
-    const resolved = await sendCdp(tabId, "DOM.resolveNode", {
+    const resolved = await ask("DOM.resolveNode", {
       backendNodeId: args.backendNodeId,
       objectGroup: group,
     });
     anchor = resolved && resolved.object && resolved.object.objectId;
   } else if (chooser && chooser.kind === "picker") {
-    const windowObject = await sendCdp(tabId, "Runtime.evaluate", {
+    const windowObject = await ask("Runtime.evaluate", {
       expression: "window",
+      contextId: chooser.contextId,
       objectGroup: group,
     });
     anchor =
       windowObject && windowObject.result && windowObject.result.objectId;
   } else if (chooser && Number.isInteger(chooser.backendNodeId)) {
-    const resolved = await sendCdp(tabId, "DOM.resolveNode", {
+    const resolved = await ask("DOM.resolveNode", {
       backendNodeId: chooser.backendNodeId,
       objectGroup: group,
     });
@@ -11592,7 +14466,7 @@ async function beginStagedUpload(session, tabId, args, total, size) {
   if (!anchor) {
     throw new Error("Could not resolve the element; take a fresh snapshot.");
   }
-  const created = await sendCdp(tabId, "Runtime.callFunctionOn", {
+  const created = await ask("Runtime.callFunctionOn", {
     objectId: anchor,
     functionDeclaration:
       "function () { return { blob: new Blob([]), pending: [], pendingBytes: 0, bytes: 0 }; }",
@@ -11606,6 +14480,7 @@ async function beginStagedUpload(session, tabId, args, total, size) {
   const entry = {
     staged: true,
     tabId,
+    sessionId,
     domEpoch: startEpoch,
     createdAt: Date.now(),
     group,
@@ -11698,12 +14573,17 @@ async function handleUploadStage(session, tabId, args) {
     );
   }
   try {
-    const appended = await sendCdp(tabId, "Runtime.callFunctionOn", {
-      objectId: entry.objectId,
-      functionDeclaration: String(stageAppendFn),
-      arguments: [{ value: data }, { value: STAGE_FOLD_BYTES }],
-      returnByValue: true,
-    });
+    const appended = await sendCdp(
+      tabId,
+      "Runtime.callFunctionOn",
+      {
+        objectId: entry.objectId,
+        functionDeclaration: String(stageAppendFn),
+        arguments: [{ value: data }, { value: STAGE_FOLD_BYTES }],
+        returnByValue: true,
+      },
+      entry.sessionId,
+    );
     if (appended && appended.exceptionDetails) {
       throw new Error(
         (appended.exceptionDetails.exception &&
@@ -11747,13 +14627,14 @@ function assembleUpload(session, id) {
 // Assign the delivered files to a file input, as the user's own choice would. GATED like every
 // other tool that changes the page.
 async function handleUpload(session, tabId, args) {
+  const turn = turnOf(session, tabId);
   await ensureAttached(session, tabId);
-  const tab = tabStateOf(session, tabId);
+  const { tab } = turn;
   // With no ref, the files answer the picker the page itself asked for (see armFilePickers): the
   // input a script created and clicked -- which is in no document, so no ref could ever name it --
   // or a File System Access picker. With a ref, the element named, as before.
   const byRef = Number.isInteger(args.backendNodeId);
-  const chooser = byRef ? null : tab.fileChooser;
+  const chooser = byRef ? null : chooserHere(tab);
   if (byRef) {
     requireSnapshotTab(session, tabId);
   } else if (!chooser) {
@@ -11782,15 +14663,17 @@ async function handleUpload(session, tabId, args) {
         : "";
     const entry = session.uploadChunks.get(file.upload_id);
     if (entry && entry.staged) {
+      const elsewhere =
+        entry.domEpoch !== tab.domEpoch || entry.sessionId !== turn.sessionId;
       if (
         entry.tabId !== tabId ||
-        entry.domEpoch !== tab.domEpoch ||
+        elsewhere ||
         entry.next !== entry.total ||
         entry.bytes !== entry.size
       ) {
         forgetUploads(session, files);
         throw new Error(
-          entry.domEpoch !== tab.domEpoch
+          elsewhere
             ? "The page changed while the file was being delivered; nothing was assigned. Send the upload again."
             : "The file did not arrive whole; nothing was assigned. Send the upload again.",
         );
@@ -11819,9 +14702,8 @@ async function handleUpload(session, tabId, args) {
   const backendNodeId = chooser ? chooser.backendNodeId : args.backendNodeId;
   if (chooser && chooser.kind === "picker") {
     try {
-      return await answerFilePicker(tabId, payload, stages);
+      return await answerFilePicker(turn, chooser, payload, stages);
     } finally {
-      tab.fileChooser = null;
       forgetUploads(session, files);
     }
   }
@@ -11836,7 +14718,7 @@ async function handleUpload(session, tabId, args) {
   let result;
   try {
     const objectId = await resolveNodeObjectId(tabId, backendNodeId);
-    const point = await resolveActionPoint(tabId, backendNodeId).catch(
+    const point = await resolveActionPoint(turn, backendNodeId).catch(
       () => null,
     );
     if (point) {
@@ -11948,7 +14830,7 @@ async function handleUpload(session, tabId, args) {
       "resolveFileInputFrom(this)",
       `(${String(resolveFileInputFrom)})(this)`,
     );
-    result = await sendCdp(tabId, "Runtime.callFunctionOn", {
+    result = await sendInput(turn, "Runtime.callFunctionOn", {
       objectId,
       functionDeclaration: declaration,
       arguments: [
@@ -11969,8 +14851,8 @@ async function handleUpload(session, tabId, args) {
       (value && value.error) || "The file could not be assigned.",
     );
   }
-  if (chooser) {
-    tab.fileChooser = null; // answered; the page has its files
+  if (chooser && tab.fileChooser === chooser) {
+    dropFileChooser(tab); // answered; the page has its files
   }
   const reply = {
     ok: true,
@@ -11987,9 +14869,10 @@ async function handleUpload(session, tabId, args) {
 
 // Answer a File System Access picker the page is waiting on (see filePickerShimScript) with the
 // agent's files, as handles the page reads them through. Runs in the page; closes over nothing.
-async function answerFilePicker(tabId, payload, stages = []) {
-  const windowObject = await sendCdp(tabId, "Runtime.evaluate", {
+async function answerFilePicker(turn, chooser, payload, stages = []) {
+  const windowObject = await sendCdp(turn.tabId, "Runtime.evaluate", {
     expression: "window",
+    contextId: chooser.contextId,
     objectGroup: CDP_OBJECT_GROUP,
   });
   const objectId =
@@ -12058,7 +14941,10 @@ async function answerFilePicker(tabId, payload, stages = []) {
       })),
     };
   };
-  const result = await sendCdp(tabId, "Runtime.callFunctionOn", {
+  // Not before: one that is given up on till then leaves the page its picker.
+  assertTurn(turn);
+  turn.tab.fileChooser = null;
+  const result = await sendInput(turn, "Runtime.callFunctionOn", {
     objectId,
     functionDeclaration: String(answerFn),
     arguments: [
@@ -12082,13 +14968,14 @@ async function answerFilePicker(tabId, payload, stages = []) {
 // occluded by an overlay, zero-box but present, or a control that ignores synthetic pointer
 // events). GATED like browser_click. Constant function body.
 async function handleJsClick(session, tabId, args) {
-  const tab = tabStateOf(session, tabId);
+  const turn = turnOf(session, tabId);
+  const { tab } = turn;
   await ensureAttached(session, tabId);
   requireSnapshotTab(session, tabId);
   const startEpoch = tab.domEpoch;
   const objectId = await resolveNodeObjectId(tabId, args.backendNodeId);
   const target = await resolveActionTarget(
-    tabId,
+    turn,
     args.backendNodeId,
     objectId,
   ).catch(() => null);
@@ -12118,7 +15005,7 @@ async function handleJsClick(session, tabId, args) {
     target
       ? moveAgentCursor(tabId, target.point.x, target.point.y)
       : Promise.resolve(),
-    callOnNode(tabId, objectId, clickFn, []),
+    actOnNode(turn, objectId, clickFn, []),
   ]);
   if (!r || !r.ok) {
     throw new Error((r && r.error) || "browser_js_click failed");
@@ -12143,16 +15030,16 @@ async function isMacPlatform() {
   return macPlatform;
 }
 
-async function dispatchKey(tabId, def, modifiers) {
+async function dispatchKey(turn, def, modifiers) {
   const isMac = await isMacPlatform();
   const sent = [
-    sendCdp(
-      tabId,
+    sendInput(
+      turn,
       "Input.dispatchKeyEvent",
       keyDownEvent(def, modifiers, isMac),
     ),
-    sendCdp(
-      tabId,
+    sendInput(
+      turn,
       "Input.dispatchKeyEvent",
       Object.assign({ type: "keyUp" }, keyEventBase(def, modifiers)),
     ),
@@ -12168,18 +15055,24 @@ async function dispatchKey(tabId, def, modifiers) {
 // it), and it exists so a key that went somewhere the model did not expect is visible in the
 // reply instead of invisible. A failed read is not reported as "nothing focused" -- it fails the
 // command, because an unattributable key press is exactly what this is meant to prevent.
-async function focusedElementInfo(tabId) {
-  const res = await sendCdp(tabId, "Runtime.evaluate", {
-    expression:
-      "(function(){var e=document.activeElement;" +
-      "while(e&&e.shadowRoot&&e.shadowRoot.activeElement){e=e.shadowRoot.activeElement;}" +
-      "if(!e){return null;}" +
-      "return {tag:String(e.tagName||'').toLowerCase().slice(0,40)," +
-      "id:String(e.id||'').slice(0,120),name:String(e.name||'').slice(0,120)," +
-      "type:String(e.type||'').slice(0,40)};})()",
-    returnByValue: true,
-  });
-  const value = res && res.result ? res.result.value : undefined;
+async function focusedElementInfo(turn, policy) {
+  const ask = () =>
+    sendCdp(turn.tabId, "Runtime.evaluate", {
+      expression:
+        "(function(){var e=document.activeElement;" +
+        "while(e&&e.shadowRoot&&e.shadowRoot.activeElement){e=e.shadowRoot.activeElement;}" +
+        "if(!e){return null;}" +
+        "return {tag:String(e.tagName||'').toLowerCase().slice(0,40)," +
+        "id:String(e.id||'').slice(0,120),name:String(e.name||'').slice(0,120)," +
+        "type:String(e.type||'').slice(0,40)};})()",
+      returnByValue: true,
+    }).then((res) => (res && res.result ? res.result.value : undefined));
+  let value = await ask();
+  if (value && /^i?frame$/.test(value.tag)) {
+    // The key goes to whatever has the focus in the frame.
+    const frame = await focusedFrame(turn.tab, policy);
+    value = (frame && (await inFrameContext(turn, frame, ask))) || value;
+  }
   if (value === undefined) {
     throw new Error(
       "Could not read which element has focus; take a fresh snapshot.",
@@ -12189,8 +15082,9 @@ async function focusedElementInfo(tabId) {
 }
 
 async function handlePressKey(session, tabId, args) {
+  const turn = turnOf(session, tabId);
   await ensureAttached(session, tabId);
-  const tab = tabStateOf(session, tabId);
+  const { tab } = turn;
   const { modifiers, def } = parseChord(args.keys);
   const state =
     args && typeof args.state === "string" && args.state.length > 0
@@ -12204,11 +15098,12 @@ async function handlePressKey(session, tabId, args) {
   // The key goes to whatever the page has focused -- which the page itself can move between a
   // browser_click/browser_focus and this call. Read the target first so the reply says WHERE the
   // key went, not only what was sent.
-  const focus = await focusedElementInfo(tabId);
+  const policy = commandOriginPolicy(args);
+  const focus = await focusedElementInfo(turn, policy);
   if (state === "down") {
     const isMac = await isMacPlatform();
-    await sendCdp(
-      tabId,
+    await sendInput(
+      turn,
       "Input.dispatchKeyEvent",
       keyDownEvent(def, modifiers, isMac),
     );
@@ -12218,8 +15113,8 @@ async function handlePressKey(session, tabId, args) {
     return { ok: true, keys: String(args.keys), state: "down", focus };
   }
   if (state === "up") {
-    await sendCdp(
-      tabId,
+    await sendInput(
+      turn,
       "Input.dispatchKeyEvent",
       Object.assign({ type: "keyUp" }, keyEventBase(def, modifiers)),
     );
@@ -12231,10 +15126,10 @@ async function handlePressKey(session, tabId, args) {
   // the user share (see "Agent clipboards").
   const clipboardOp = clipboardChord(def, modifiers);
   if (clipboardOp) {
-    const clipboard = await runClipboardOp(session, tabId, clipboardOp);
+    const clipboard = await runClipboardOp(turn, clipboardOp, policy);
     return { ok: true, keys: String(args.keys), focus, clipboard };
   }
-  await dispatchKey(tabId, def, modifiers);
+  await dispatchKey(turn, def, modifiers);
   return { ok: true, keys: String(args.keys), focus };
 }
 
@@ -12322,7 +15217,7 @@ async function pointLandsOn(
 async function scrollOffsetsAndContext(tabId, x, y) {
   const read = await sendCdp(tabId, "Runtime.evaluate", {
     expression:
-      `(function(){${SCROLLER_PATH_SOURCE}` +
+      `(function(){${SCROLLER_PATH_SOURCE}var scrollContextFn=${scrollContextFn.toString()};` +
       `return (${scrollOffsetsAndContextFn.toString()})(${Number(x)}, ${Number(y)});})()`,
     returnByValue: true,
   }).catch(() => null);
@@ -12372,8 +15267,80 @@ async function scrollOffsets(tabId, x, y) {
   return offsets;
 }
 
+// Where @p target's point is in the coordinates of the document the element is in. Those are the
+// viewport's own for the page, and a frame's for what is inside one.
+async function pointInDocument(tabId, target) {
+  const { point, border, objectId, framed } = target;
+  if (!framed) {
+    return point;
+  }
+  const res = await sendCdp(tabId, "Runtime.callFunctionOn", {
+    objectId,
+    functionDeclaration:
+      "function(){var r=this.getBoundingClientRect();return [r.left,r.top,r.width,r.height];}",
+    returnByValue: true,
+  }).catch(() => null);
+  const rect = res && res.result ? res.result.value : null;
+  return Array.isArray(rect) ? pointWithin(point, border, rect) : point;
+}
+
+// @p point, given in the coordinates @p quad is in, in those where the same box is @p rect,
+// [left, top, width, height]. The two differ in size where a frame is drawn scaled.
+function pointWithin(point, quad, [left, top, width, height]) {
+  const xs = [quad[0], quad[2], quad[4], quad[6]];
+  const ys = [quad[1], quad[3], quad[5], quad[7]];
+  const x = Math.min(...xs);
+  const y = Math.min(...ys);
+  const wide = Math.max(...xs) - x;
+  const high = Math.max(...ys) - y;
+  return {
+    x: left + (wide > 0 ? ((point.x - x) * width) / wide : 0),
+    y: top + (high > 0 ? ((point.y - y) * height) / high : 0),
+  };
+}
+
+// The point @p target, an <iframe>, is aimed at, in the frame @p frameTarget it holds: the realm to
+// read it in, and where the point is there.
+async function pointInFrame(tab, target, frameTarget) {
+  const contextId = await frameWorld(tab, frameTarget);
+  const res = await sendCdp(
+    tab.id,
+    "Runtime.evaluate",
+    {
+      expression: "[0,0,innerWidth,innerHeight]",
+      returnByValue: true,
+      contextId,
+    },
+    frameTarget.sessionId,
+  );
+  const rect = res && res.result ? res.result.value : null;
+  if (!Array.isArray(rect)) {
+    throw new Error("Could not read the frame to place the scroll in it.");
+  }
+  return {
+    realm: { contextId },
+    local: pointWithin(target.point, target.quad, rect),
+  };
+}
+
+// The backendNodeId of the <iframe> that holds a frame of the page's process.
+async function frameElement(tabId, { frameId }) {
+  const owner = await sendCdp(tabId, "DOM.getFrameOwner", { frameId }).catch(
+    () => null,
+  );
+  if (!owner || typeof owner.backendNodeId !== "number") {
+    throw new Error(
+      "The frame is no longer in the page; call browser_frames to list live frames.",
+    );
+  }
+  return owner.backendNodeId;
+}
+
 async function handleScroll(session, tabId, args) {
+  const turn = turnOf(session, tabId);
   await ensureAttached(session, tabId);
+  const { tab } = turn;
+  const policy = commandOriginPolicy(args);
   const toEdge =
     args && typeof args.to === "string" && args.to.trim().length > 0
       ? scrollEdge(args.to)
@@ -12383,35 +15350,52 @@ async function handleScroll(session, tabId, args) {
   const deltaX = dir === "left" ? -amount : dir === "right" ? amount : 0;
   const deltaY = dir === "up" ? -amount : dir === "down" ? amount : 0;
   let point;
-  if (typeof args.backendNodeId === "number") {
-    requireSnapshotTab(session, tabId);
-    let target = await resolveActionTarget(tabId, args.backendNodeId, null, {
+  // Where that is in the document whose scrollers are read, and which document that is, when it is
+  // not the page's: the one a ref is in, or the frame that was named.
+  let local;
+  let realm = null;
+  // The element a ref names, when it is in a frame that shares its process with what is around it.
+  let framed = null;
+  const byRef = typeof args.backendNodeId === "number";
+  // A frame of the page's process is scrolled at the <iframe> that holds it; one with a process of
+  // its own has a viewport of its own to aim at.
+  const frame =
+    !byRef && tab.actingFrame && tab.actingFrame.sameProcess
+      ? tab.actingFrame
+      : null;
+  if (byRef || frame) {
+    if (byRef) {
+      requireSnapshotTab(session, tabId);
+    }
+    const backendNodeId = byRef
+      ? args.backendNodeId
+      : await frameElement(tabId, frame);
+    let target = await resolveActionTarget(turn, backendNodeId, null, {
       flushFrameMs: 35,
     });
     point = target.point;
+    local = await pointInDocument(tabId, target);
     // The box is read after the page has settled, but a page can move for reasons of its own
     // between that read and this wheel. Ask the element, and take the box once more if it says
     // the point has slipped off it.
     let landing = await pointLandsOn(
       tabId,
-      args.backendNodeId,
-      point.x,
-      point.y,
+      backendNodeId,
+      local.x,
+      local.y,
       target.objectId,
     );
     if (landing.known && !landing.onTarget) {
-      target = await resolveActionTarget(
-        tabId,
-        args.backendNodeId,
-        target.objectId,
-        { flushFrameMs: 35 },
-      );
+      target = await resolveActionTarget(turn, backendNodeId, target.objectId, {
+        flushFrameMs: 35,
+      });
       point = target.point;
+      local = await pointInDocument(tabId, target);
       landing = await pointLandsOn(
         tabId,
-        args.backendNodeId,
-        point.x,
-        point.y,
+        backendNodeId,
+        local.x,
+        local.y,
         target.objectId,
       );
     }
@@ -12429,6 +15413,12 @@ async function handleScroll(session, tabId, args) {
           "under it; take a fresh snapshot and try again.",
       );
     }
+    if (frame) {
+      ({ realm, local } = await pointInFrame(tab, target, frame));
+    } else if (target.framed) {
+      framed = target.objectId;
+      realm = { objectId: framed };
+    }
   } else {
     // The point decides WHICH scroller receives the wheel event, so a made-up one scrolls a
     // container the caller never named. A viewport that cannot be read is not a viewport of
@@ -12443,76 +15433,330 @@ async function handleScroll(session, tabId, args) {
       );
     }
     point = { x: vp.clientWidth / 2, y: vp.clientHeight / 2 };
+    local = point;
   }
+  const wheel = { deltaX, deltaY, policy };
+  const scroll = (inside) =>
+    toEdge
+      ? scrollToEdge(inside, point, local, toEdge, byRef)
+      : scrollAt(inside, point, local, wheel);
+  const run = () => (realm ? withRealm(turn, realm, scroll) : scroll(turn));
+  if (toEdge || !(realm || tab.activeCdpSessionId)) {
+    return await run();
+  }
+  const { sessionId } = turn;
+  const frameId = frame
+    ? frame.frameId
+    : framed
+      ? await frameOfElement(tabId, framed, sessionId).catch(unlessSilent)
+      : tab.activeFrameId;
+  const around = await aroundFrame(tab, { frameId, sessionId });
+  return await withScrollAround(around, run, await around());
+}
+
+// The id of the frame an element of @p sessionId's process is in: Chrome names it with a document's
+// outermost element and with no other.
+async function frameOfElement(tabId, objectId, sessionId) {
+  const root = await sendCdp(
+    tabId,
+    "Runtime.callFunctionOn",
+    {
+      objectId,
+      functionDeclaration:
+        "function(){return this.ownerDocument.documentElement;}",
+      objectGroup: CDP_OBJECT_GROUP,
+    },
+    sessionId,
+  );
+  const about = await sendCdp(
+    tabId,
+    "DOM.describeNode",
+    { objectId: root.result.objectId },
+    sessionId,
+  );
+  return String((about.node && about.node.frameId) || "");
+}
+
+// The <iframe> at a point of the document the tab's commands go to, which @p local is there: the
+// frame it holds, and the box of what is in it, or { blocked: true } for a frame @p policy denies.
+// Null for any other element.
+async function frameUnderPoint({ session, tab }, local, policy) {
+  const found = await frameFoundBy(tab.id, {
+    expression:
+      "(function(x,y){var v=window.visualViewport||{offsetLeft:0,offsetTop:0};x+=v.offsetLeft;" +
+      "y+=v.offsetTop;var e=document.elementFromPoint(x,y);while(e&&e.shadowRoot){" +
+      "var i=e.shadowRoot.elementFromPoint(x,y);if(!i||i===e){break;}e=i;}return e;})(" +
+      `${Number(local.x)}, ${Number(local.y)})`,
+  });
+  if (!found) {
+    return null;
+  }
+  const { objectId, frameId } = found;
+  const [box, target, denied] = await Promise.all([
+    sendCdp(tab.id, "DOM.getBoxModel", { objectId }),
+    resolveFrameTarget(session, tab.id, frameId),
+    frameDenials(tab, policy),
+  ]);
+  if (denied(frameId)) {
+    return { blocked: true };
+  }
+  const quad = box && box.model && box.model.content;
+  return Array.isArray(quad) ? { target, quad } : null;
+}
+
+// The <iframe>s around @p frame, { frameId, sessionId }, from the one that holds it outwards, each as
+// { objectId, sessionId, frameId }, the frame it is itself in. As far as they answer.
+async function holdersOf(tab, frame) {
+  const page = await outermostFrame(tab, "");
+  const holders = [];
+  for (
+    let at = frame;
+    at.frameId && at.frameId !== page && holders.length < MAX_FOCUS_DEPTH;
+  ) {
+    const { frameId } = at;
+    const child = tab.childSessions.get(frameId);
+    const around = child
+      ? tab.childSessions.get(child.parentFrameId)
+      : childOfSession(tab, at.sessionId);
+    const sessionId = around ? around.sessionId : null;
+    const { value } = await askFrame(around, async () => {
+      const { backendNodeId } = await sendCdp(
+        tab.id,
+        "DOM.getFrameOwner",
+        { frameId },
+        sessionId,
+      );
+      const { object } = await sendCdp(
+        tab.id,
+        "DOM.resolveNode",
+        { backendNodeId, objectGroup: CDP_OBJECT_GROUP },
+        sessionId,
+      );
+      const { objectId } = object;
+      const inside = await frameOfElement(tab.id, objectId, sessionId);
+      return { objectId, sessionId, frameId: inside };
+    });
+    if (!value) {
+      break;
+    }
+    holders.push(value);
+    at = value;
+  }
+  return holders;
+}
+
+// A reader of where everything around @p frame, { frameId, sessionId }, is scrolled to: the page, and
+// what is around its <iframe> and around each one further out.
+async function aroundFrame(tab, frame) {
+  const page = {
+    method: "Runtime.evaluate",
+    params: {
+      expression: "[['top',scrollX,scrollY]]",
+      returnByValue: true,
+    },
+    sessionId: null,
+  };
+  const asks = [
+    page,
+    ...(await holdersOf(tab, frame)).map(({ objectId, sessionId }) => ({
+      method: "Runtime.callFunctionOn",
+      params: {
+        objectId,
+        functionDeclaration:
+          `function(){${SCROLLER_PATH_SOURCE}` +
+          `return (${scrollOffsetsAroundFn.toString()}).call(this);}`,
+        returnByValue: true,
+      },
+      sessionId,
+    })),
+  ];
+  return async () => {
+    const reads = await Promise.all(
+      asks.map(({ method, params, sessionId: to }) =>
+        askFrame(childOfSession(tab, to), () =>
+          sendCdp(tab.id, method, params, to),
+        ),
+      ),
+    );
+    // Scrollers are named within their document, and each of these may have one of the same name. Only
+    // the page's own is one and the same, whoever says where it is.
+    const all = reads.flatMap(({ value }, i) => {
+      const at = value && value.result && value.result.value;
+      return (Array.isArray(at) ? at : []).map(([name, ...to]) => [
+        name === "top" ? name : i + " " + name,
+        ...to,
+      ]);
+    });
+    return [...new Map(all.map((entry) => [entry[0], entry])).values()];
+  };
+}
+
+// The longest that what is around a frame is given to come to rest when it took a wheel the frame had
+// no use for. It ends with the glide, so all of it is only ever spent on a machine too busy to draw
+// that in time: at 600 ms such a one was told of as having moved less than it did.
+const AROUND_REST_MS = 2000;
+const AROUND_LOOK_MS = 60;
+
+// The reply of @p turnIt, a wheel turned over a frame, with `page_scrolled` when nothing moved in
+// the frame and something around it did: how far, once it is at rest. @p read says where all of that
+// is scrolled to, and @p before is what it said last.
+async function withScrollAround(read, turnIt, before) {
+  const reply = await turnIt();
+  if (reply.page_scrolled || reply.scrolled.x !== 0 || reply.scrolled.y !== 0) {
+    return reply;
+  }
+  const end = Date.now() + AROUND_REST_MS;
+  let at = await read();
+  for (let last = before; scrollMovedFn(last, at) && Date.now() < end;) {
+    await new Promise((resolve) => {
+      setTimeout(resolve, AROUND_LOOK_MS);
+    });
+    last = at;
+    at = await read();
+  }
+  return scrollMovedFn(before, at)
+    ? { ...reply, page_scrolled: scrollDistance(before, at) }
+    : reply;
+}
+
+const WHEEL_BLOCKED_TEXT =
+  "The wheel was turned over a frame the origin policy blocks. What it moved in there, if anything, " +
+  "is not told.";
+
+// Turn the wheel at @p point of the viewport, and say what moved. The scrollers are read at
+// @p local, the same point to the document they are in.
+//
+// Over a frame the wheel is the frame's, whoever named the point, and the page's scrollers say
+// nothing of it: what is reported is then the frame's, with its `frame_id`. And a frame with nowhere
+// to go lets the page around it have the wheel, which is told as `page_scrolled`. Of one the policy
+// blocks it is told only that it is there.
+async function scrollAt(turn, point, local, wheel) {
+  const { tabId } = turn;
   // Read offsets and room before scrolling in one DOM walk.
   const { before, context } = await scrollOffsetsAndContext(
     tabId,
-    point.x,
-    point.y,
+    local.x,
+    local.y,
   );
-  if (toEdge) {
-    const tab = tabStateOf(session, tabId);
-    const hasTargetRef = typeof args.backendNodeId === "number";
-    await moveAgentCursor(tabId, point.x, point.y);
-    const jumped = await sendCdp(tabId, "Runtime.evaluate", {
-      expression: `(${scrollToEdgeFn.toString()})(${Number(point.x)}, ${Number(point.y)}, ${JSON.stringify(toEdge)})`,
-      returnByValue: true,
-    });
-    const jumpVal = jumped && jumped.result && jumped.result.value;
-    let after = await scrollOffsets(tabId, point.x, point.y);
-    const scrolled = scrollDistance(before, after);
-    let atEdge = Boolean(jumpVal && jumpVal.at_edge);
-    let remainingRoom =
-      jumpVal && typeof jumpVal.room === "number" ? jumpVal.room : 0;
-    let moreLoaded = false;
-    let loading = false;
-    // Infinite/virtualized feeds (X, Threads, Facebook) append or swap rows asynchronously after
-    // reaching the bottom; wait briefly so IntersectionObserver/scroll listeners can run and
-    // never report at_edge:true while a fetch is still pending.
-    if (toEdge === "bottom" && (scrolled.y > 0 || atEdge)) {
-      await pageDelay(tabId, 120).catch(() => {});
-      if (tab.inflightRequests && tab.inflightRequests.size > 0) {
-        await pageDelay(tabId, 180).catch(() => {});
-      }
-      const post = await scrollOffsetsAndContext(tabId, point.x, point.y).catch(
-        () => null,
+  if (context.frame === true) {
+    const under = await frameUnderPoint(turn, local, wheel.policy).catch(
+      unlessSilent,
+    );
+    if (under && under.blocked) {
+      const reply = await turnWheel(turn, point, local, before, context, wheel);
+      return { ...reply, note: WHEEL_BLOCKED_TEXT };
+    }
+    const placed = under && (await placeInFrameUnder(turn, point, under));
+    if (placed) {
+      return await withScrollAround(
+        () => scrollOffsets(tabId, local.x, local.y).catch(() => before),
+        () => scrollFrameAt(turn, point, placed, wheel),
+        before,
       );
-      if (post && post.context) {
-        const postRoom = scrollRoom(post.context, 1, 0);
-        if (postRoom > remainingRoom) {
-          remainingRoom = postRoom;
-          atEdge = false;
-          moreLoaded = true;
-        }
-        if (Array.isArray(post.before)) {
-          after = post.before;
-        }
-      }
-      if (atEdge && tab.inflightRequests && tab.inflightRequests.size > 0) {
-        atEdge = false;
-        loading = true;
-      }
     }
-    const edgeReply = {
-      ok: true,
-      to: toEdge,
-      scrolled: scrollDistance(before, after),
-      at_edge: atEdge,
-      settled: !loading,
-      point: { x: Math.round(point.x), y: Math.round(point.y) },
-      room: remainingRoom,
-    };
-    if (hasTargetRef && context.hit) {
-      edgeReply.hit = context.hit;
-    }
-    if (moreLoaded) {
-      edgeReply.more_content_loaded = true;
-    }
-    if (loading) {
-      edgeReply.loading = true;
-    }
-    return edgeReply;
   }
+  return await turnWheel(turn, point, local, before, context, wheel);
+}
+
+// Where @p point is in the frame @p under it (see frameUnderPoint): that, with `realm` and `local`
+// (see pointInFrame). Null while the frame cannot say, being busy or on its way to another page: the
+// wheel is then the page's to hand on.
+async function placeInFrameUnder({ tab }, point, under) {
+  const { target, quad } = under;
+  const { value } = await askFrame(target.child, () =>
+    pointInFrame(tab, { point, quad }, target),
+  );
+  return value ? { target, ...value } : null;
+}
+
+// Turn the wheel in the frame under a point, which @p placed says (see placeInFrameUnder). One with a
+// process of its own takes the wheel in its own coordinates.
+async function scrollFrameAt(turn, point, { target, realm, local }, wheel) {
+  void moveAgentCursor(turn.tabId, point.x, point.y).catch(() => {});
+  const at = target.sameProcess ? point : local;
+  const reply = await inFrameTarget(turn, target, (inside) =>
+    withRealm(inside, realm, (there) => scrollAt(there, at, local, wheel)),
+  );
+  return { frame_id: target.frameId, ...reply };
+}
+
+// Jump to an edge of what scrolls at @p point, and say what moved.
+async function scrollToEdge(turn, point, local, toEdge, byRef) {
+  const { tab, tabId } = turn;
+  const { before, context } = await scrollOffsetsAndContext(
+    tabId,
+    local.x,
+    local.y,
+  );
+  await moveAgentCursor(tabId, point.x, point.y);
+  assertTurn(turn);
+  const jumped = await sendCdp(tabId, "Runtime.evaluate", {
+    expression:
+      `(function(){${SCROLLER_PATH_SOURCE}` +
+      `return (${scrollToEdgeFn.toString()})(${Number(local.x)}, ${Number(local.y)}, ${JSON.stringify(toEdge)});})()`,
+    returnByValue: true,
+  });
+  const jumpVal = jumped && jumped.result && jumped.result.value;
+  let after = await scrollOffsets(tabId, local.x, local.y);
+  const scrolled = scrollDistance(before, after);
+  let atEdge = Boolean(jumpVal && jumpVal.at_edge);
+  let remainingRoom =
+    jumpVal && typeof jumpVal.room === "number" ? jumpVal.room : 0;
+  let moreLoaded = false;
+  let loading = false;
+  // Infinite/virtualized feeds (X, Threads, Facebook) append or swap rows asynchronously after
+  // reaching the bottom; wait briefly so IntersectionObserver/scroll listeners can run and
+  // never report at_edge:true while a fetch is still pending.
+  if (toEdge === "bottom" && (scrolled.y > 0 || atEdge)) {
+    await pageDelay(tabId, 120).catch(() => {});
+    if (tab.inflightRequests && tab.inflightRequests.size > 0) {
+      await pageDelay(tabId, 180).catch(() => {});
+    }
+    const post = await scrollOffsetsAndContext(tabId, local.x, local.y).catch(
+      () => null,
+    );
+    if (post && post.context) {
+      const postRoom = scrollRoom(post.context, 1, 0);
+      if (postRoom > remainingRoom) {
+        remainingRoom = postRoom;
+        atEdge = false;
+        moreLoaded = true;
+      }
+      if (Array.isArray(post.before)) {
+        after = post.before;
+      }
+    }
+    if (atEdge && tab.inflightRequests && tab.inflightRequests.size > 0) {
+      atEdge = false;
+      loading = true;
+    }
+  }
+  const edgeReply = {
+    ok: true,
+    to: toEdge,
+    scrolled: scrollDistance(before, after),
+    at_edge: atEdge,
+    settled: !loading,
+    point: { x: Math.round(point.x), y: Math.round(point.y) },
+    room: remainingRoom,
+  };
+  if (byRef && context.hit) {
+    edgeReply.hit = context.hit;
+  }
+  if (moreLoaded) {
+    edgeReply.more_content_loaded = true;
+  }
+  if (loading) {
+    edgeReply.loading = true;
+  }
+  return edgeReply;
+}
+
+// Turn the wheel over what @p context says is there, and wait for it to come to rest away from
+// @p before.
+async function turnWheel(turn, point, local, before, context, wheel) {
+  const { tabId } = turn;
+  const { deltaX, deltaY } = wheel;
   const room = scrollRoom(context, deltaY, deltaX);
   const waitTimeoutMs =
     room > 0 ? SCROLL_END_TIMEOUT_MS : SCROLL_EDGE_TIMEOUT_MS;
@@ -12522,9 +15766,9 @@ async function handleScroll(session, tabId, args) {
   // wheel behind a cold cursor-overlay commit while preserving the full post-wheel timeout.
   const cursorMove = moveAgentCursor(tabId, point.x, point.y);
   cursorMove.catch(() => {});
-  const ended = armScrollEnd(tabId, point.x, point.y, before);
+  const ended = armScrollEnd(tabId, local.x, local.y, before);
   ended.catch(() => {});
-  await dispatchMouse(tabId, "mouseWheel", point.x, point.y, {
+  await dispatchMouse(turn, "mouseWheel", point.x, point.y, {
     deltaX,
     deltaY,
   });
@@ -12532,7 +15776,7 @@ async function handleScroll(session, tabId, args) {
   const started = Date.now();
   const outcome = await Promise.race([
     ended,
-    scrollTimeoutOffsets(tabId, point.x, point.y, waitTimeoutMs),
+    scrollTimeoutOffsets(tabId, local.x, local.y, waitTimeoutMs),
   ]);
   let after;
   let settled;
@@ -12548,7 +15792,7 @@ async function handleScroll(session, tabId, args) {
     after = outcome;
     settled = true;
   } else {
-    after = await scrollOffsets(tabId, point.x, point.y);
+    after = await scrollOffsets(tabId, local.x, local.y);
     settled = false;
   }
   // Matched name by name, as scrollDistance and the in-page watcher are: the chain under the point
@@ -12563,7 +15807,7 @@ async function handleScroll(session, tabId, args) {
     // Whichever it was, the page is at rest by the time this returns: it either moved and then
     // settled, or the grace expired with nothing moving. `scrolled` is measured from the offsets
     // below, so the distance follows whatever actually happened.
-    after = await awaitScrollStart(tabId, point.x, point.y, before);
+    after = await awaitScrollStart(tabId, local.x, local.y, before);
     settled = true;
   } else if (!settled) {
     // Nothing moved and nowhere to go: an edge already reached, which IS rest, and `scrolled` and
@@ -12636,15 +15880,39 @@ async function handleConsole(session, tabId, args) {
       ? args.text.toLowerCase()
       : "";
   const allHistory = Boolean(args && args.all_history === true);
+  const policy = commandOriginPolicy(args);
+  // A frame is asked about while the document that logged is still in it. Of one that has gone only
+  // the script's origin is left, and a sandboxed document's says nothing.
+  const entries = [...tab.consoleEntries];
+  const deniedFrame = entries.some(({ context }) => context)
+    ? await frameDenials(tab, policy, { quick: true })
+    : () => null;
+  // A line of the browser's about a request is of whoever made that.
+  const owned = entries.filter((entry) => RECORDED_OF.has(entry));
+  const deniedOwner = await recordDenials(tab, policy, owned);
+  const live = new Set(tab.contexts.values());
+  const deniedIn = (context) =>
+    policy.active &&
+    (live.has(context)
+      ? deniedFrame(context.frameId)
+      : !/^https?:/i.test(context.origin));
+  let blockedByPolicy = 0;
   let priorPagesOmitted = 0;
-  const matching = tab.consoleEntries.filter((entry) => {
+  const matching = entries.filter((entry) => {
     if (
       !allHistory &&
-      entry &&
       typeof entry.epoch === "number" &&
       entry.epoch !== tab.domEpoch
     ) {
       priorPagesOmitted += 1;
+      return false;
+    }
+    if (
+      entry.from.some((url) => pageDenial(url, policy)) ||
+      (entry.context && deniedIn(entry.context)) ||
+      (RECORDED_OF.has(entry) && deniedOwner(entry))
+    ) {
+      blockedByPolicy += 1;
       return false;
     }
     if (levels && entry.level !== levels) {
@@ -12670,13 +15938,9 @@ async function handleConsole(session, tabId, args) {
     }
     return true;
   });
-  const shown = boundedTail(matching, limit).map((entry) => {
-    if (!entry || entry.epoch === undefined) {
-      return entry;
-    }
-    const { epoch: _epoch, ...rest } = entry;
-    return rest;
-  });
+  const shown = boundedTail(matching, limit).map(
+    ({ epoch: _epoch, from: _from, context: _context, ...rest }) => rest,
+  );
   const reply = {
     ok: true,
     entries: shown,
@@ -12689,28 +15953,39 @@ async function handleConsole(session, tabId, args) {
     ...(priorPagesOmitted > 0
       ? { prior_pages_omitted: priorPagesOmitted }
       : {}),
+    ...(blockedByPolicy > 0 ? { blocked_by_policy: blockedByPolicy } : {}),
   };
   if (args && args.clear === true) {
-    tab.consoleEntries = [];
+    tab.consoleEntries = without(tab.consoleEntries, entries);
     tab.consoleDropped = 0;
     reply.cleared = true;
   }
   return reply;
 }
 
+// What came into a record while it was being told of has not been told, and is not cleared with it.
+function without(record, told) {
+  const gone = new Set(told);
+  return record.filter((entry) => !gone.has(entry));
+}
+
 async function handleNetwork(session, tabId, args) {
   const tab = tabStateOf(session, tabId);
   await ensureAttached(session, tabId);
+  const policy = commandOriginPolicy(args);
+  const entries = [...tab.networkEntries];
+  const denied = await recordDenials(tab, policy, entries);
   if (
     args &&
     typeof args.request_id === "string" &&
     args.request_id.trim().length > 0
   ) {
     const reqId = args.request_id.trim();
-    const entry =
-      [...tab.networkEntries]
-        .reverse()
-        .find((item) => item && item.request_id === reqId) || null;
+    const entry = entries.findLast((item) => item.request_id === reqId);
+    const why = entry && denied(entry);
+    if (why) {
+      throw new Error(why);
+    }
     if (!entry) {
       throw new Error(
         "No buffered network request with request_id " +
@@ -12732,9 +16007,12 @@ async function handleNetwork(session, tabId, args) {
       out.protocol = detail.protocol;
     }
     try {
-      const bodyRes = await sendCdp(tabId, "Network.getResponseBody", {
-        requestId: reqId,
-      });
+      const bodyRes = await sendCdp(
+        tabId,
+        "Network.getResponseBody",
+        { requestId: reqId },
+        detail.session_id || null,
+      );
       const raw =
         bodyRes && typeof bodyRes.body === "string" ? bodyRes.body : "";
       if (bodyRes && bodyRes.base64Encoded) {
@@ -12749,9 +16027,21 @@ async function handleNetwork(session, tabId, args) {
         }
       }
     } catch (error) {
-      out.body_unavailable = String(
-        error && error.message ? error.message : error,
-      ).slice(0, 200);
+      const reason = String(error && error.message ? error.message : error);
+      out.body_unavailable = reason.includes("No resource with given")
+        ? "Chrome no longer holds this body: the page that asked for it has been left, or it was dropped to save memory."
+        : reason.slice(0, 200);
+      // The list goes back past the last navigation, oldest first: the one wanted is likely the
+      // same address asked for again since.
+      const newest = entries.findLast(
+        (item) =>
+          item.url === entry.url &&
+          item.method === entry.method &&
+          !denied(item),
+      );
+      if (newest && newest.request_id !== reqId) {
+        out.newest_request_id = newest.request_id;
+      }
     }
     return out;
   }
@@ -12779,7 +16069,12 @@ async function handleNetwork(session, tabId, args) {
     args && typeof args.method === "string" && args.method.trim().length > 0
       ? args.method.trim().toUpperCase()
       : "";
-  const matching = tab.networkEntries.filter((entry) => {
+  let blockedByPolicy = 0;
+  const matching = entries.filter((entry) => {
+    if (denied(entry)) {
+      blockedByPolicy += 1;
+      return false;
+    }
     if (
       onlyFailed &&
       !entry.failed &&
@@ -12813,20 +16108,32 @@ async function handleNetwork(session, tabId, args) {
     }
     return true;
   });
-  const shown = boundedTail(matching, limit);
+  const shown = framesDroppedFirst(matching, limit);
   const reply = {
     ok: true,
-    requests: shown,
+    requests: shown.map((entry) => {
+      const { redirected_to: to, ...rest } = entry;
+      return pageDenial(to, policy)
+        ? { ...rest, redirected_to_blocked: true }
+        : entry;
+    }),
     total: matching.length,
     omitted: Math.max(0, matching.length - shown.length),
     dropped: tab.networkDropped,
     // Requests that have not answered yet. Without this, a reply listing nothing reads as "the
     // page asked for nothing" when it may simply still be waiting.
     in_flight: tab.networkPending.size,
+    ...(blockedByPolicy > 0 ? { blocked_by_policy: blockedByPolicy } : {}),
+    ...(tab.routes.length > 0 ? { routes: tab.routes.length } : {}),
   };
   if (args && args.clear === true) {
-    tab.networkEntries = [];
-    tab.networkDetails.clear();
+    tab.networkEntries = without(tab.networkEntries, entries);
+    const listed = new Set(tab.networkEntries.map((item) => item.request_id));
+    for (const { request_id: id } of entries) {
+      if (!listed.has(id)) {
+        tab.networkDetails.delete(id);
+      }
+    }
     tab.networkDropped = 0;
     reply.cleared = true;
   }
@@ -12842,7 +16149,8 @@ async function handleNetwork(session, tabId, args) {
 // it was armed against, so an embedded third-party frame cannot consume it.
 
 async function handleDialog(session, tabId, args) {
-  const tab = tabStateOf(session, tabId);
+  const turn = turnOf(session, tabId);
+  const { tab } = turn;
   await ensureAttached(session, tabId);
   // "dismiss" is the documented default, but an unrecognized action is a request we do not
   // understand -- answering it as a dismiss would silently substitute a different answer.
@@ -12863,6 +16171,7 @@ async function handleDialog(session, tabId, args) {
         "to; take a fresh snapshot.",
     );
   }
+  assertTurn(turn);
   tab.pendingDialogPolicy = {
     accept: action === "accept",
     text,
@@ -12871,11 +16180,260 @@ async function handleDialog(session, tabId, args) {
   return {
     ok: true,
     armed: action,
-    last_dialog: tab.lastDialog,
+    last_dialog: await toldOfDialog(
+      tab,
+      tab.lastDialog,
+      commandOriginPolicy(args),
+    ),
   };
 }
 
 // -- navigation + tabs (via chrome.tabs, no debugger banner) ------------------
+
+// How long a tab a navigation was called off in is given to show what it is doing instead, and how
+// often it is looked at meanwhile.
+const CALLED_OFF_MS = 600;
+const CALLED_OFF_POLL_MS = 50;
+const NAVIGATION_CALLED_OFF = "net::ERR_ABORTED";
+
+// How the navigations of every tab end from here until stop(). Nothing about a tab says that the
+// site it was sent to never answered: Chrome shows a page of its own there, at the address that was
+// asked for, and calls the load complete. Nor does anything say that an address answered with a
+// file or with nothing, which leaves the tab where it was and its load for ever unfinished.
+function watchNavigations() {
+  const events = chrome.webNavigation || {};
+  const ends = new Map();
+  const opened = new Set();
+  const onBeforeNavigate = (details) => {
+    if (details.frameId === 0) {
+      opened.delete(details.tabId);
+    }
+  };
+  const onCommitted = (details) => {
+    if (details.frameId === 0) {
+      opened.add(details.tabId);
+      ends.delete(details.tabId);
+    }
+  };
+  const onErrorOccurred = (details) => {
+    if (details.frameId !== 0) {
+      return;
+    }
+    const error = String(details.error || "net::ERR_FAILED");
+    if (error === NAVIGATION_CALLED_OFF) {
+      if (watch.onCalledOff) {
+        watch.onCalledOff(details.tabId);
+      }
+      return;
+    }
+    ends.set(details.tabId, {
+      error,
+      url: String(details.url || ""),
+      // The page itself opened, and then the rest of it did not come.
+      opened: opened.has(details.tabId),
+    });
+  };
+  const listeners = [
+    [events.onBeforeNavigate, onBeforeNavigate],
+    [events.onCommitted, onCommitted],
+    [events.onErrorOccurred, onErrorOccurred],
+  ].filter(([event]) => event && typeof event.addListener === "function");
+  for (const [event, listener] of listeners) {
+    event.addListener(listener);
+  }
+  const watch = {
+    started: Date.now(),
+    // Told of a navigation that was called off, by the wait that is running.
+    onCalledOff: null,
+    // Whether the address opened no page and the tab still shows what it did.
+    stayed: false,
+    failureOf: (tabId) => ends.get(tabId) || null,
+    // Whether tab @p tabId has been given a page, or a failure, since: its address changes before
+    // either. True as well where Chrome does not tell.
+    knows: (tabId) =>
+      listeners.length < 3 || opened.has(tabId) || ends.has(tabId),
+    stop: () => {
+      for (const [event, listener] of listeners) {
+        event.removeListener(listener);
+      }
+    },
+  };
+  return watch;
+}
+
+// Whether tab @p tabId is staying on the page it was on (at @p priorUrl, null for a new tab) now
+// that a navigation in it was called off. One called off for another -- a page that sends itself
+// elsewhere before it has finished -- leaves the tab loading, and that load is the one to wait for.
+async function staysPut(tabId, priorUrl) {
+  const giveUp = Date.now() + CALLED_OFF_MS;
+  let still = 0;
+  while (still < 2 && Date.now() < giveUp) {
+    await new Promise((resolve) => {
+      setTimeout(resolve, CALLED_OFF_POLL_MS);
+    });
+    const tab = await chrome.tabs.get(tabId);
+    if (tabSettledAt(tab, priorUrl) && tab.url !== "about:blank") {
+      return false;
+    }
+    still = tab.status === "complete" && !tab.pendingUrl ? still + 1 : 0;
+  }
+  return still >= 2;
+}
+
+// End the wait that is running, through @p finish, once a navigation called off in its tab turns
+// out to have been its own.
+function endWhenCalledOff(watch, trackedTab, priorUrl, finish) {
+  if (!watch) {
+    return;
+  }
+  watch.onCalledOff = (tabId) => {
+    if (tabId !== trackedTab()) {
+      return;
+    }
+    staysPut(tabId, priorUrl).then(
+      (stays) => {
+        if (stays) {
+          watch.stayed = true;
+          finish(false);
+        }
+      },
+      () => {}, // the tab is gone, which the wait hears of itself
+    );
+  };
+}
+
+const STAYED_NOTE =
+  "That address opened no page: it answered with a file to download, or with nothing. The tab " +
+  "shows the page of the url given here.";
+const HTTP_ERROR_STATUS = 400;
+const DOCUMENT_STATUS_MS = 250;
+
+// The status the server gave for the page in @p tabId, or 0 when it cannot be told.
+async function documentStatus(tabId) {
+  if (
+    !chrome.scripting ||
+    typeof chrome.scripting.executeScript !== "function"
+  ) {
+    return 0;
+  }
+  // A page that is busy, or stopped at a dialog, answers when it can; the reply does not wait.
+  const read = await raceDeadline(
+    Promise.resolve().then(() =>
+      chrome.scripting.executeScript({
+        target: { tabId },
+        injectImmediately: true,
+        func: () =>
+          performance.getEntriesByType("navigation")[0]?.responseStatus,
+      }),
+    ),
+    DOCUMENT_STATUS_MS,
+  ).catch(() => ({})); // Chrome's own pages take no scripts
+  const status = read.value && read.value[0] ? read.value[0].result : 0;
+  return Number.isInteger(status) ? status : 0;
+}
+
+const PENDING_NOTE =
+  "The address has not answered yet and Chrome is still waiting for it, so there is no new page to " +
+  "read. browser_wait_for waits longer; browser_navigate takes the tab elsewhere.";
+
+// What a load came to, for its reply, beyond the page it left the tab on.
+async function loadOutcome(tabId, loaded, watch) {
+  const failure = watch.failureOf(tabId);
+  const pending = !loaded && !watch.stayed && (await navigationPending(tabId));
+  if (pending) {
+    // The page has been given its time; nothing else that is asked of it needs to wait as long.
+    const held = holderOf(tabId);
+    if (held && held.tab.silentSince === 0) {
+      held.tab.silentSince = watch.started;
+      held.tab.awaitsAddress = true;
+    }
+  }
+  const status =
+    watch.stayed || failure || pending ? 0 : await documentStatus(tabId);
+  return {
+    load_complete: loaded && !failure,
+    ...(failure ? { load_error: failure.error } : {}),
+    ...(status >= HTTP_ERROR_STATUS ? { http_status: status } : {}),
+    ...(watch.stayed ? { note: STAYED_NOTE } : {}),
+    ...(pending ? { note: PENDING_NOTE } : {}),
+  };
+}
+
+// Why @p failure left tab @p tabId without a page. The address that failed can be another one that
+// @p asked, the caller's, led to; it is named only when the caller's policy lets it be.
+function loadFailureText(session, tabId, failure, asked, policy) {
+  const tab = session.tabs.get(tabId);
+  const failed =
+    failure.url && !pageDenial(failure.url, policy) ? failure.url : asked;
+  const answer = tab
+    ? tab.networkEntries.findLast(
+        (entry) => entry.type === "Document" && entry.url === failure.url,
+      )
+    : null;
+  return (
+    (failed || "The page") +
+    " did not load: " +
+    failure.error +
+    (answer && answer.status ? " (HTTP " + answer.status + ")" : "") +
+    "." +
+    (failure.error === "net::ERR_BLOCKED_BY_CLIENT" &&
+    tab &&
+    tab.routes.length > 0
+      ? " A browser_route rule blocks it."
+      : "") +
+    (failure.error === "net::ERR_INVALID_AUTH_CREDENTIALS"
+      ? " It asks for a user name and password, which browser_http_auth gives."
+      : "") +
+    " The tab holds no page of that address."
+  );
+}
+
+// Send tab @p tabId somewhere with @p go, wait for the page as @p args asks, and reply with it.
+// An address that could not be loaded is an error: there is no page there to go on with.
+async function navigateTab(session, tabId, args, waitUntil, go) {
+  const startGen =
+    session && typeof session.commandGeneration === "number"
+      ? session.commandGeneration
+      : null;
+  // Read the outgoing document before asking for the new one, so the wait can tell "the new page
+  // is already up" from "the old page is still up because the navigation has not started".
+  const before = await chrome.tabs.get(tabId);
+  const watch = watchNavigations();
+  try {
+    await go();
+    // load_complete carries whether the page actually finished loading. Without it a hung or very
+    // slow navigation is indistinguishable from a completed one, and the model reads a partial
+    // page as the final one.
+    const loaded = await waitForNavigation(
+      tabId,
+      before.url,
+      waitUntil,
+      session,
+      startGen,
+      watch,
+    );
+    const liveTabId = resolveHeldTabId(session, tabId);
+    const failure = watch.failureOf(liveTabId);
+    if (failure && !failure.opened) {
+      throw new Error(
+        loadFailureText(
+          session,
+          liveTabId,
+          failure,
+          args && args.url ? normalizeUrl(args.url) : "",
+          commandOriginPolicy(args),
+        ),
+      );
+    }
+    const [info, outcome] = await Promise.all([
+      tabInfo(liveTabId),
+      loadOutcome(liveTabId, loaded, watch),
+    ]);
+    return { ok: true, url: info.url, title: info.title, ...outcome };
+  } finally {
+    watch.stop();
+  }
+}
 
 // Wait for a navigation just requested on tabId to finish. priorUrl is the url the tab showed
 // before the request (null for a tab created for this navigation); see tabSettledAt.
@@ -12884,7 +16442,13 @@ async function handleDialog(session, tabId, args) {
 // first. The two outcomes are not the same fact, and a caller that cannot tell them apart reports
 // a load that never finished exactly like one that did. Rejects when the tab itself cannot be
 // read, which is neither outcome.
-function waitForComplete(tabId, priorUrl, session = null, gen = null) {
+function waitForComplete(
+  tabId,
+  priorUrl,
+  session = null,
+  gen = null,
+  watch = null,
+) {
   if (session && typeof gen === "number" && session.commandGeneration !== gen) {
     return Promise.reject(new Error("Navigation cancelled."));
   }
@@ -12959,6 +16523,7 @@ function waitForComplete(tabId, priorUrl, session = null, gen = null) {
     if (hasOnReplaced) {
       chrome.tabs.onReplaced.addListener(onReplaced);
     }
+    endWhenCalledOff(watch, () => trackedTabId, priorUrl, finish);
     // On this worker's clock, which Chrome coalesces while it is in the background: the page
     // that would keep better time is the one being replaced by this very navigation, so there is
     // none to ask. A late deadline only reports a load that never completed later than it could.
@@ -13006,9 +16571,10 @@ function waitForNavigation(
   waitUntil,
   session = null,
   gen = null,
+  watch = null,
 ) {
   if (!waitUntil || waitUntil === "load") {
-    return waitForComplete(tabId, priorUrl, session, gen);
+    return waitForComplete(tabId, priorUrl, session, gen, watch);
   }
   if (session && typeof gen === "number" && session.commandGeneration !== gen) {
     return Promise.reject(new Error("Navigation cancelled."));
@@ -13056,6 +16622,13 @@ function waitForNavigation(
       fn(value);
     };
     const finish = (completed) => settle(resolve, completed);
+    // Whether @p url, the tab's now, is that of a document it has just been given.
+    const committedAt = (url) =>
+      waitUntil === "commit" &&
+      Boolean(url) &&
+      url !== priorUrl &&
+      url !== "about:blank" &&
+      (!watch || watch.knows(trackedTabId));
     const onCancel =
       session && typeof gen === "number"
         ? () => settle(reject, new Error("Navigation cancelled."))
@@ -13069,14 +16642,7 @@ function waitForNavigation(
       if (id !== trackedTabId) {
         return;
       }
-      if (info.status === "complete") {
-        finish(true);
-      } else if (
-        waitUntil === "commit" &&
-        info.url &&
-        info.url !== priorUrl &&
-        info.url !== "about:blank"
-      ) {
+      if (info.status === "complete" || committedAt(info.url)) {
         finish(true);
       }
     };
@@ -13090,15 +16656,7 @@ function waitForNavigation(
         trackedTabId = addedTabId;
         chrome.tabs.get(trackedTabId).then(
           (tab) => {
-            if (tabSettledAt(tab, priorUrl)) {
-              finish(true);
-            } else if (
-              waitUntil === "commit" &&
-              tab &&
-              tab.url &&
-              tab.url !== priorUrl &&
-              tab.url !== "about:blank"
-            ) {
+            if (tabSettledAt(tab, priorUrl) || committedAt(tab.url)) {
               finish(true);
             }
           },
@@ -13120,18 +16678,11 @@ function waitForNavigation(
     if (hasOnReplaced) {
       chrome.tabs.onReplaced.addListener(onReplaced);
     }
+    endWhenCalledOff(watch, () => trackedTabId, priorUrl, finish);
     timer = setTimeout(() => finish(false), NAV_TIMEOUT_MS);
     chrome.tabs.get(tabId).then(
       (tab) => {
-        if (tabSettledAt(tab, priorUrl)) {
-          finish(true);
-        } else if (
-          waitUntil === "commit" &&
-          tab &&
-          tab.url &&
-          tab.url !== priorUrl &&
-          tab.url !== "about:blank"
-        ) {
+        if (tabSettledAt(tab, priorUrl) || committedAt(tab.url)) {
           finish(true);
         }
       },
@@ -13152,70 +16703,86 @@ async function handleNavigate(session, tabId, args) {
       "navigate takes an http(s) URL; javascript:, data: and file: URLs are refused.",
     );
   }
-  const startGen =
-    session && typeof session.commandGeneration === "number"
-      ? session.commandGeneration
-      : null;
-  const waitUntil = navigationWaitUntil(args);
-  // Read the outgoing document before asking for the new one, so the wait can tell "the new page
-  // is already up" from "the old page is still up because the navigation has not started".
-  const before = await chrome.tabs.get(tabId);
-  await chrome.tabs.update(tabId, { url });
-  // load_complete carries whether the page actually finished loading. Without it a hung or very
-  // slow navigation is indistinguishable from a completed one, and the model reads a partial
-  // page as the final one.
-  const loaded = await waitForNavigation(
-    tabId,
-    before.url,
-    waitUntil,
-    session,
-    startGen,
+  return navigateTab(session, tabId, args, navigationWaitUntil(args), () =>
+    chrome.tabs.update(tabId, { url }),
   );
-  const liveTabId = resolveHeldTabId(session, tabId);
-  const info = await tabInfo(liveTabId);
-  return { ok: true, url: info.url, title: info.title, load_complete: loaded };
 }
 
-async function handleHistory(session, tabId, direction) {
-  const startGen =
-    session && typeof session.commandGeneration === "number"
-      ? session.commandGeneration
-      : null;
-  const tab = await chrome.tabs.get(tabId);
-  if (direction === "back") {
-    await chrome.tabs.goBack(tab.id);
-  } else {
-    await chrome.tabs.goForward(tab.id);
+async function handleHistory(session, tabId, direction, args) {
+  const turn = turnOf(session, tabId);
+  const { url: from } = await chrome.tabs.get(tabId);
+  let aim = from;
+  const result = await navigateTab(session, tabId, args, "load", async () => {
+    aim = await stepInHistory(turn, direction, commandOriginPolicy(args));
+  });
+  if (!result.note && aim && aim !== from && result.url === from) {
+    result.note =
+      "The page there sent the tab on to this one again. To get past it, go to an address with " +
+      "browser_navigate.";
   }
-  const loaded = await waitForComplete(tab.id, tab.url, session, startGen);
-  const info = await tabInfo(tab.id);
-  return { ok: true, url: info.url, title: info.title, load_complete: loaded };
+  return result;
+}
+
+// Go one entry back or forward. chrome.tabs.goBack does not: it passes over every page that nobody has
+// clicked or typed in, as most are that an agent has only read, and opens an older one or refuses.
+async function stepInHistory(turn, direction, policy) {
+  const { session, tabId } = turn;
+  const back = direction === "back";
+  let history;
+  try {
+    await ensureAttached(session, tabId);
+    history = await sendCdp(tabId, "Page.getNavigationHistory", {}, null);
+  } catch (_e) {
+    // A page the debugger may not attach to, such as a certificate warning, can still be left. Chrome
+    // passes over the pages nobody touched, and refuses when there are no others.
+    assertTurn(turn);
+    await (
+      back ? chrome.tabs.goBack(tabId) : chrome.tabs.goForward(tabId)
+    ).catch((error) => {
+      throw new Error(
+        "Chrome finds no page to go " +
+          direction +
+          " to from this one. Go there by its address, with browser_navigate.",
+        { cause: error },
+      );
+    });
+    return "";
+  }
+  assertTurn(turn);
+  const entry = history.entries[history.currentIndex + (back ? -1 : 1)];
+  if (!entry) {
+    throw new Error(
+      "This tab's history has no page " +
+        (back ? "before" : "after") +
+        " this one.",
+    );
+  }
+  const denied = pageDenial(entry.url, policy);
+  if (denied) {
+    throw new Error(denied);
+  }
+  await sendCdp(
+    tabId,
+    "Page.navigateToHistoryEntry",
+    { entryId: entry.id },
+    null,
+  ).catch((error) => {
+    // One of Chrome's own pages, where the debugger may not follow: the tab is on its way there.
+    if (!/Detached while handling/.test(String(error && error.message))) {
+      throw error;
+    }
+  });
+  return entry.url;
 }
 
 async function handleReload(session, tabId, args) {
-  const startGen =
-    session && typeof session.commandGeneration === "number"
-      ? session.commandGeneration
-      : null;
-  const tab = await chrome.tabs.get(tabId);
-  const waitUntil = navigationWaitUntil(args);
-  const bypassCache = Boolean(args && args.ignore_cache === true);
-  if (bypassCache) {
-    await chrome.tabs.reload(tab.id, { bypassCache: true });
-  } else {
-    await chrome.tabs.reload(tab.id);
-  }
   // A reload lands on the same url it started from, so the pre-navigation url never stops
   // matching and the wait rests entirely on the completion event -- which a reload always fires.
-  const loaded = await waitForNavigation(
-    tab.id,
-    tab.url,
-    waitUntil,
-    session,
-    startGen,
+  return navigateTab(session, tabId, args, navigationWaitUntil(args), () =>
+    args && args.ignore_cache === true
+      ? chrome.tabs.reload(tabId, { bypassCache: true })
+      : chrome.tabs.reload(tabId),
   );
-  const info = await tabInfo(tab.id);
-  return { ok: true, url: info.url, title: info.title, load_complete: loaded };
 }
 
 // The tabs of window @p windowId that @p session may see, in tab-strip order: every tab but those
@@ -13234,7 +16801,19 @@ async function shownIndex(session, tab) {
   return tabs.findIndex((t) => t.id === tab.id);
 }
 
+// A listed tab's title and address -- or, for a page the origin policy denies, only that it is
+// there: a title alone can be the subject of a message or the name of a record.
+function describeListedTab(entry, title, url, policy) {
+  if (pageDenial(url, policy)) {
+    entry.blocked_by_policy = true;
+    return;
+  }
+  capField(entry, "title", title, MAX_TAB_TITLE_CHARS);
+  capField(entry, "url", url, MAX_TAB_URL_CHARS);
+}
+
 async function handleListTabs(session, args) {
+  const policy = commandOriginPolicy(args);
   // Groups a just-held tab is still being put in would list it ungrouped or under no name.
   await groupsSettled();
   const allWindows = Boolean(args && args.all_windows === true);
@@ -13323,8 +16902,7 @@ async function handleListTabs(session, args) {
     } else if (leaseHolder(t.id, session)) {
       entry.controlled_by_other_session = true;
     }
-    capField(entry, "title", t.title, MAX_TAB_TITLE_CHARS);
-    capField(entry, "url", t.url, MAX_TAB_URL_CHARS);
+    describeListedTab(entry, t.title, t.url, policy);
     if (typeof t.groupId === "number" && t.groupId >= 0) {
       entry.group_id = t.groupId;
       if (!groupTitles.has(t.groupId)) {
@@ -13371,8 +16949,7 @@ async function handleListTabs(session, args) {
     if (state.agent) {
       entry.agent = state.agent;
     }
-    capField(entry, "title", tab.title, MAX_TAB_TITLE_CHARS);
-    capField(entry, "url", tab.url || tab.pendingUrl, MAX_TAB_URL_CHARS);
+    describeListedTab(entry, tab.title, tab.url || tab.pendingUrl, policy);
     if (filterAgent && (state.agent || "") !== filterAgent) {
       otherAgentTabs.push(entry);
     } else {
@@ -13562,6 +17139,10 @@ async function handleSelectTab(session, args) {
     tab = await tabByIndex(session, suppliedNumber(args && args.index));
   }
   requireUnleasedTab(session, tab);
+  const denied = pageDenial(tab.url, commandOriginPolicy(args));
+  if (denied) {
+    throw new Error(denied);
+  }
   // Retarget the session -- and nothing else. The tab is NOT activated: its window shows the tab
   // the user chose to look at, and the session drives this one in the background over the
   // debugger protocol. Neither the tab nor its window is brought forward. The tab is held from
@@ -13583,7 +17164,7 @@ async function handleSelectTab(session, args) {
         : null;
     try {
       await ensureAttached(session, tab.id);
-      reply.snapshot = await settledSnapshot(session, tab.id);
+      reply.snapshot = await settledSnapshot(session, tab.id, args);
     } catch (error) {
       if (startGen !== null && session.commandGeneration !== startGen) {
         throw error;
@@ -13593,6 +17174,7 @@ async function handleSelectTab(session, args) {
       );
     }
   }
+  await refuseDeniedResult(session, tab.id, reply, commandOriginPolicy(args));
   return reply;
 }
 
@@ -13616,8 +17198,20 @@ async function handleNewTab(session, args) {
   // With no url it opens on about:blank rather than Chrome's new-tab page: the debugger may not
   // attach to the new-tab page, so a tab opened there could be neither marked as the assistant's
   // nor driven until it had been navigated somewhere else first.
+  const windowId = await sessionWindow(session);
+  const watch = url ? watchNavigations() : null;
+  try {
+    return await openTab(session, args, { url, windowId, waitUntil, watch });
+  } finally {
+    if (watch) {
+      watch.stop();
+    }
+  }
+}
+
+async function openTab(session, args, { url, windowId, waitUntil, watch }) {
   const tab = await chrome.tabs.create({
-    windowId: await sessionWindow(session),
+    windowId,
     active: false,
     url: url || "about:blank",
   });
@@ -13629,8 +17223,7 @@ async function handleNewTab(session, args) {
   session.lastTabListing = null; // a new tab shifts what an index names
   // chrome.tabs.create resolves the moment the tab EXISTS -- the target is still in pendingUrl
   // and url is empty. Reporting the requested url here would state that the tab is at a page no
-  // load has been attempted for, so wait for the load and report what the tab actually shows
-  // (a redirect, an interstitial, or a failed navigation all say so on their own).
+  // load has been attempted for, so wait for the load and report what the tab actually shows.
   const startGen =
     session && typeof session.commandGeneration === "number"
       ? session.commandGeneration
@@ -13647,6 +17240,7 @@ async function handleNewTab(session, args) {
       waitUntil,
       session,
       startGen,
+      watch,
     );
   }
   // The tab is in its agent's group, under its name, before the reply says it is open: grouping
@@ -13662,11 +17256,14 @@ async function handleNewTab(session, args) {
     index: await shownIndex(session, now),
     url: now.url || now.pendingUrl || "",
     title: now.title || "",
-    load_complete: loaded,
+    // Not an error when the address could not be loaded: the tab is open, and has to be named.
+    ...(watch
+      ? await loadOutcome(liveTabId, loaded, watch)
+      : { load_complete: loaded }),
   };
   if (args && args.snapshot === true && session.tabs.has(liveTabId)) {
     try {
-      reply.snapshot = await settledSnapshot(session, liveTabId);
+      reply.snapshot = await settledSnapshot(session, liveTabId, args);
     } catch (error) {
       if (startGen !== null && session.commandGeneration !== startGen) {
         throw error;
@@ -13676,6 +17273,12 @@ async function handleNewTab(session, args) {
       );
     }
   }
+  await refuseDeniedResult(
+    session,
+    liveTabId,
+    reply,
+    commandOriginPolicy(args),
+  );
   return reply;
 }
 
@@ -14035,42 +17638,42 @@ async function handleWindow(session, args) {
 // fake viewport, touch input, or a spoofed identity -- for the rest of the session. Swallowing
 // that and answering ok:true reports the one state the caller must never be told without it being
 // true, so let the failure surface.
-async function resetEmulation(session, tabId) {
-  const tab = tabStateOf(session, tabId);
-  await sendCdp(tabId, "Emulation.clearDeviceMetricsOverride");
-  await sendCdp(tabId, "Emulation.setTouchEmulationEnabled", {
+async function resetEmulation(turn) {
+  const { tab } = turn;
+  await sendInput(turn, "Emulation.clearDeviceMetricsOverride");
+  await sendInput(turn, "Emulation.setTouchEmulationEnabled", {
     enabled: false,
   });
   if (tab.originalUserAgent) {
-    await sendCdp(tabId, "Emulation.setUserAgentOverride", {
+    await sendInput(turn, "Emulation.setUserAgentOverride", {
       userAgent: tab.originalUserAgent,
     });
   }
   const flags = tab.emulationFlags || {};
   if (flags.media) {
-    await sendCdp(tabId, "Emulation.setEmulatedMedia", {
+    await sendInput(turn, "Emulation.setEmulatedMedia", {
       media: "",
       features: [],
     });
   }
   if (flags.geolocation) {
-    await sendCdp(tabId, "Emulation.clearGeolocationOverride");
+    await sendInput(turn, "Emulation.clearGeolocationOverride");
   }
   if (flags.timezone) {
-    await sendCdp(tabId, "Emulation.setTimezoneOverride", { timezoneId: "" });
+    await sendInput(turn, "Emulation.setTimezoneOverride", { timezoneId: "" });
   }
   if (flags.locale) {
-    await sendCdp(tabId, "Emulation.setLocaleOverride", { locale: "" });
+    await sendInput(turn, "Emulation.setLocaleOverride", { locale: "" });
   }
   if (flags.network) {
-    await sendCdp(
-      tabId,
+    await sendInput(
+      turn,
       "Network.emulateNetworkConditions",
       NETWORK_PRESETS.none,
     );
   }
   if (flags.cpu) {
-    await sendCdp(tabId, "Emulation.setCPUThrottlingRate", { rate: 1 });
+    await sendInput(turn, "Emulation.setCPUThrottlingRate", { rate: 1 });
   }
   tab.emulationFlags = {
     media: false,
@@ -14090,11 +17693,11 @@ async function resetEmulation(session, tabId) {
   };
 }
 
-async function applyDeviceMetrics(tabId, metrics, applied) {
+async function applyDeviceMetrics(turn, metrics, applied) {
   if (!metrics) {
     return;
   }
-  await sendCdp(tabId, "Emulation.setDeviceMetricsOverride", {
+  await sendInput(turn, "Emulation.setDeviceMetricsOverride", {
     width: metrics.width,
     height: metrics.height,
     deviceScaleFactor: metrics.deviceScaleFactor,
@@ -14108,8 +17711,8 @@ async function applyDeviceMetrics(tabId, metrics, applied) {
   }
 }
 
-async function applyUserAgentOverride(session, tabId, args, applied) {
-  const tab = tabStateOf(session, tabId);
+async function applyUserAgentOverride(turn, args, applied) {
+  const { tab } = turn;
   if (typeof args.user_agent !== "string" || args.user_agent.length === 0) {
     return;
   }
@@ -14121,7 +17724,7 @@ async function applyUserAgentOverride(session, tabId, args, applied) {
         "be read, so the override could not be undone.",
     );
   }
-  await sendCdp(tabId, "Emulation.setUserAgentOverride", {
+  await sendInput(turn, "Emulation.setUserAgentOverride", {
     userAgent: args.user_agent,
   });
   // The full string is what was applied; the echo is capped. A silent slice reads back as the
@@ -14133,7 +17736,8 @@ async function applyUserAgentOverride(session, tabId, args, applied) {
   }
 }
 
-async function applyExtendedEmulation(tab, tabId, args, applied) {
+async function applyExtendedEmulation(turn, args, applied) {
+  const { tab } = turn;
   const hasMedia =
     typeof args.media === "string" ||
     typeof args.color_scheme === "string" ||
@@ -14159,7 +17763,7 @@ async function applyExtendedEmulation(tab, tabId, args, applied) {
       params.media = args.media;
       applied.media = args.media;
     }
-    await sendCdp(tabId, "Emulation.setEmulatedMedia", params);
+    await sendInput(turn, "Emulation.setEmulatedMedia", params);
     tab.emulationFlags.media = true;
   }
   if (args.geolocation && typeof args.geolocation === "object") {
@@ -14171,19 +17775,19 @@ async function applyExtendedEmulation(tab, tabId, args, applied) {
           ? args.geolocation.accuracy
           : 100,
     };
-    await sendCdp(tabId, "Emulation.setGeolocationOverride", geo);
+    await sendInput(turn, "Emulation.setGeolocationOverride", geo);
     tab.emulationFlags.geolocation = true;
     applied.geolocation = geo;
   }
   if (typeof args.timezone_id === "string" && args.timezone_id.length > 0) {
-    await sendCdp(tabId, "Emulation.setTimezoneOverride", {
+    await sendInput(turn, "Emulation.setTimezoneOverride", {
       timezoneId: args.timezone_id,
     });
     tab.emulationFlags.timezone = true;
     applied.timezone_id = args.timezone_id;
   }
   if (typeof args.locale === "string" && args.locale.length > 0) {
-    await sendCdp(tabId, "Emulation.setLocaleOverride", {
+    await sendInput(turn, "Emulation.setLocaleOverride", {
       locale: args.locale,
     });
     tab.emulationFlags.locale = true;
@@ -14212,14 +17816,14 @@ async function applyExtendedEmulation(tab, tabId, args, applied) {
     if (typeof args.network_preset === "string") {
       applied.network_preset = args.network_preset;
     }
-    await sendCdp(tabId, "Network.emulateNetworkConditions", net);
+    await sendInput(turn, "Network.emulateNetworkConditions", net);
     tab.emulationFlags.network = true;
   }
   if (
     typeof args.cpu_throttle === "number" &&
     Number.isFinite(args.cpu_throttle)
   ) {
-    await sendCdp(tabId, "Emulation.setCPUThrottlingRate", {
+    await sendInput(turn, "Emulation.setCPUThrottlingRate", {
       rate: args.cpu_throttle,
     });
     tab.emulationFlags.cpu = true;
@@ -14228,7 +17832,8 @@ async function applyExtendedEmulation(tab, tabId, args, applied) {
 }
 
 async function handleEmulate(session, tabId, args) {
-  const tab = tabStateOf(session, tabId);
+  const turn = turnOf(session, tabId);
+  const { tab } = turn;
   await ensureAttached(session, tabId);
   if (tab.originalUserAgent === null) {
     // The real UA comes from THIS worker's own context, never from the page: navigator.userAgent
@@ -14245,7 +17850,7 @@ async function handleEmulate(session, tabId, args) {
     }
   }
   if (args.reset === true) {
-    return await resetEmulation(session, tabId);
+    return await resetEmulation(turn);
   }
   const metrics = validateDeviceMetrics(args);
   const wantsUa =
@@ -14274,19 +17879,19 @@ async function handleEmulate(session, tabId, args) {
   }
   const applied = {};
   try {
-    await applyDeviceMetrics(tabId, metrics, applied);
-    await applyUserAgentOverride(session, tabId, args, applied);
+    await applyDeviceMetrics(turn, metrics, applied);
+    await applyUserAgentOverride(turn, args, applied);
     if (wantsTouch) {
       // maxTouchPoints makes navigator.maxTouchPoints reflect touch live (the 'ontouchstart' in
       // window feature flag is fixed at page load, so it only flips after a reload).
-      await sendCdp(tabId, "Emulation.setTouchEmulationEnabled", {
+      await sendInput(turn, "Emulation.setTouchEmulationEnabled", {
         enabled: args.touch,
         maxTouchPoints: args.touch ? 5 : 0,
       });
       applied.touch = args.touch;
     }
     if (wantsExtended) {
-      await applyExtendedEmulation(tab, tabId, args, applied);
+      await applyExtendedEmulation(turn, args, applied);
     }
   } finally {
     // Emulation relays the page out (a new viewport, a UA-gated variant): even if a later
@@ -14443,6 +18048,10 @@ async function handlePermission(session, args) {
       "browser_permission needs a valid http(s) origin (or an active http(s) tab).",
     );
   }
+  const denied = pageDenial(origin, commandOriginPolicy(args));
+  if (denied) {
+    throw new Error(denied);
+  }
   await requireSiteNotOtherHosts(session, origin, "browser_permission");
   const store = chrome.contentSettings[typeKey];
   if (!store || typeof store.set !== "function") {
@@ -14515,15 +18124,15 @@ async function getStorageContextId(tabId, tab) {
 }
 
 async function storageOperation(
-  tabId,
+  turn,
   storageId,
   area,
   action,
   key,
   value,
-  tab = null,
   prefix = "",
 ) {
+  const { tab, tabId } = turn;
   const operation = function (
     storageArea,
     storageAction,
@@ -14636,7 +18245,7 @@ async function storageOperation(
     }
   };
   const invoke = async (contextId) =>
-    await sendCdp(tabId, "Runtime.callFunctionOn", {
+    await sendInput(turn, "Runtime.callFunctionOn", {
       executionContextId: contextId,
       functionDeclaration: operation.toString(),
       arguments: [
@@ -14657,14 +18266,9 @@ async function storageOperation(
   try {
     call = await invoke(ctx.contextId);
   } catch (err) {
+    tab.storageContext = null;
     if (!ctx.cached) {
-      if (tab) {
-        tab.storageContext = null;
-      }
       throw err;
-    }
-    if (tab) {
-      tab.storageContext = null;
     }
     ctx = await getStorageContextId(tabId, tab);
     call = await invoke(ctx.contextId);
@@ -14685,7 +18289,7 @@ async function storageOperation(
 }
 
 async function handleStorage(session, tabId, args) {
-  const tab = tabStateOf(session, tabId);
+  const turn = turnOf(session, tabId);
   await ensureAttached(session, tabId);
   const action = String((args && args.action) || "").toLowerCase();
   if (["get", "set", "remove", "clear", "keys"].indexOf(action) < 0) {
@@ -14734,13 +18338,12 @@ async function handleStorage(session, tabId, args) {
       ? args.prefix
       : "";
   const result = await storageOperation(
-    tabId,
+    turn,
     storageId,
     area,
     action,
     args.key || "",
     action === "set" ? args.value : "",
-    tab,
     prefix,
   );
   return Object.assign({ url: info.url }, result);
@@ -14783,7 +18386,7 @@ async function cookiesSet(url, args, storeId) {
   // adjusts path, domain, sameSite and lifetime on its own rules, and a caller that cannot see
   // the difference cannot tell a session cookie from the persistent one it requested. The value
   // is the caller's own and is left out -- a set is not a reason to put a token in the reply.
-  const view = cookieView(cookie);
+  const view = cookieView(cookie, true);
   delete view.value;
   delete view.value_truncated;
   return Object.assign({ ok: true, url, set: true }, view);
@@ -14816,6 +18419,11 @@ async function handleCookies(session, args) {
       "browser_cookies needs a valid http(s) url (or an active http(s) tab).",
     );
   }
+  // A url taken from the tab was in no argument, so nothing has held it to the policy yet.
+  const denied = pageDenial(url, commandOriginPolicy(args));
+  if (denied) {
+    throw new Error(denied);
+  }
   const sites = await requireSiteNotOtherHosts(session, url, "browser_cookies");
   const storeId = await cookieStoreIdFor(session, sourceTab);
   const storeQuery = storeId !== undefined ? { url, storeId } : { url };
@@ -14836,8 +18444,15 @@ async function handleCookies(session, args) {
       url,
       count: all.length,
       capped: all.length > 100,
-      cookies: all.slice(0, 100).map(cookieView),
+      cookies: all
+        .slice(0, 100)
+        .map((cookie) => cookieView(cookie, args.include_values === true)),
     };
+    if (reply.cookies.some((cookie) => cookie.value_withheld)) {
+      reply.values_withheld_reason =
+        "HttpOnly values are sign-in credentials the page itself cannot read. Pass " +
+        "include_values:true if the task needs them.";
+    }
     if (all.length < every.length) {
       reply.withheld = every.length - all.length;
       reply.withheld_reason =
@@ -15069,15 +18684,15 @@ function fetchStateReply(tab, reply) {
 }
 
 async function handleHttpAuth(session, tabId, args) {
-  const tab = tabStateOf(session, tabId);
+  const turn = turnOf(session, tabId);
+  const { tab } = turn;
   await ensureAttached(session, tabId);
   if (args && args.clear === true) {
     tab.httpAuthCreds = null;
     tab.authAttempted.clear();
     // Not swallowed: while Fetch is still enabled every request stays paused for a handler that no
     // longer answers them, and the page wedges. Saying "cleared" then would be a false report.
-    await sendCdp(tabId, "Fetch.disable");
-    tab.fetchEnabled = false;
+    await syncInterception(tab);
     return fetchStateReply(tab, { ok: true, armed: false });
   }
   const username =
@@ -15090,19 +18705,15 @@ async function handleHttpAuth(session, tabId, args) {
     );
   }
   // Bind the credentials to the current tab's origin so the onEvent handler only ever hands
-  // them to a same-origin challenge. Fail closed if the tab has no resolvable origin.
-  let origin = null;
-  try {
-    const current = await chrome.tabs.get(tabId);
-    if (current && current.url) {
-      origin = new URL(current.url).origin;
-    }
-  } catch (_e) {
-    origin = null;
-  }
-  if (!origin || origin === "null") {
+  // them to a same-origin challenge. A tab just opened is blank and shows no site yet: there it is
+  // the one the caller states. Fail closed when there is neither.
+  const shown = await chrome.tabs.get(tabId).catch(() => null);
+  const url = shown ? shown.url : "";
+  const origin = originOf(url === "about:blank" ? args.origin : url);
+  if (origin === null) {
     throw new Error(
-      "browser_http_auth could not resolve the tab's origin to bind the credentials to.",
+      "browser_http_auth has no site to bind the credentials to. Open the site first or, in a " +
+        'blank tab, pass its origin (such as "https://example.com").',
     );
   }
   // The origin comes from whichever tab is active when the frame executes, which need not be the
@@ -15122,14 +18733,72 @@ async function handleHttpAuth(session, tabId, args) {
         "; browser_http_auth will not arm credentials for a different origin.",
     );
   }
+  assertTurn(turn);
   tab.httpAuthCreds = { username, password, origin };
   tab.authAttempted.clear();
-  await sendCdp(tabId, "Fetch.enable", {
-    handleAuthRequests: true,
-    patterns: [{ urlPattern: "*" }],
-  });
-  tab.fetchEnabled = true;
+  await syncInterception(tab);
   return fetchStateReply(tab, { ok: true, armed: true, username, origin });
+}
+
+// -- Request rules (Fetch domain) --------------------------------------------
+//
+// Block the requests this tab makes to an address, or answer them here instead of the server, so
+// a page can be seen failing, loading, or holding data that is hard to arrange. What a rule may
+// say is in lib/routes.js; what it never says is anything the page would run.
+async function handleRoute(session, tabId, args) {
+  const tab = tabStateOf(session, tabId);
+  await ensureAttached(session, tabId);
+  const action = args && args.action;
+  if (action === "list") {
+    return fetchStateReply(tab, {
+      ok: true,
+      routes: tab.routes.map(routeView),
+    });
+  }
+  if (action === "clear") {
+    const only = args.route_id;
+    const cleared = tab.routes.filter(
+      (route) => only === undefined || route.id === only,
+    );
+    if (only !== undefined && cleared.length === 0) {
+      throw new Error(
+        "This tab has no route " +
+          only +
+          "; browser_route action list shows the ones it has.",
+      );
+    }
+    tab.routes = tab.routes.filter((route) => !cleared.includes(route));
+    await syncInterception(tab);
+    return fetchStateReply(tab, {
+      ok: true,
+      cleared: cleared.map(routeView),
+      active: tab.routes.length,
+    });
+  }
+  if (action !== "block" && action !== "respond") {
+    throw new Error(
+      "browser_route action must be block, respond, list, or clear.",
+    );
+  }
+  if (tab.routes.length >= MAX_ROUTES) {
+    throw new Error(
+      "This tab already has " + MAX_ROUTES + " routes; clear some first.",
+    );
+  }
+  const route = makeRoute(args, tab.lastRouteId + 1);
+  tab.lastRouteId = route.id;
+  tab.routes = [...tab.routes, route];
+  try {
+    await syncInterception(tab);
+  } catch (error) {
+    tab.routes = tab.routes.filter((kept) => kept !== route);
+    throw error;
+  }
+  return fetchStateReply(tab, {
+    ok: true,
+    ...routeView(route),
+    active: tab.routes.length,
+  });
 }
 
 // -- Bring the bridge up -----------------------------------------------------

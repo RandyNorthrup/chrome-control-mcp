@@ -23,6 +23,23 @@ export function boundedText(value, limit) {
   return flat.length > limit ? flat.slice(0, limit) + "\u2026" : flat;
 }
 
+// At most @p limit of these network entries, oldest first. The oldest go, and those of a frame of
+// another site (frame_id) before any of the page's own: advertisements ask for more than the page.
+export function framesDroppedFirst(entries, limit) {
+  let excess = entries.length - limit;
+  if (excess <= 0) {
+    return entries;
+  }
+  const kept = entries.filter((entry) => {
+    if (excess > 0 && entry.frame_id) {
+      excess -= 1;
+      return false;
+    }
+    return true;
+  });
+  return kept.slice(kept.length - limit);
+}
+
 // Push onto a ring, returning 1 if something had to be dropped to make room.
 export function pushBounded(ring, entry, limit) {
   ring.push(entry);
@@ -1280,7 +1297,13 @@ export function storageIdFor(url, area) {
   return { securityOrigin: origin, isLocalStorage: area !== "session" };
 }
 
-export function cookieView(c) {
+// One cookie as a reply shows it.
+//
+// An HttpOnly value is a credential its own site keeps from page scripts, so it is left out unless
+// the caller asked for values: a name and its flags answer "am I signed in?" without putting a
+// session token in the conversation.
+export function cookieView(c, withValues = false) {
+  const withheld = Boolean(c.httpOnly) && !withValues;
   // A value long enough to be sliced is not the value the caller reads back. Chrome's own ~4096
   // byte cookie limit makes the cut rare, but a cap that is silent is a cap that misreports the
   // day it does bite -- every other capped field in this file says so. False/null defaults are
@@ -1292,7 +1315,11 @@ export function cookieView(c) {
     domain: c.domain,
     path: c.path,
   };
-  if (overCap) {
+  if (withheld) {
+    delete view.value;
+    view.value_withheld = true;
+    view.value_length = String(c.value || "").length;
+  } else if (overCap) {
     view.value_truncated = true;
   }
   if (c.secure) {

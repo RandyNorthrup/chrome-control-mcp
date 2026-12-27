@@ -108,6 +108,7 @@ const EXPORTED = [
   "SNAPSHOT_CACHE_TTL_MS",
   "handleDrag",
   "scrollContextFn",
+  "scrollOffsetsFn",
   "boundedMs",
   "boundedCount",
   "CLICK_SAMPLES",
@@ -172,7 +173,7 @@ const EXPORTED = [
   "pageReadFn",
   "DEFAULT_READ_CHARS",
   "markOffscreen",
-  "mainDocumentBackends",
+  "placedBackends",
   "visibleRect",
   "sanitizeHeaders",
   "compileSafeUrlRegex",
@@ -1011,6 +1012,81 @@ test("scrollContextFn names what the wheel lands on and the chain under it", () 
   assert.deepEqual(empty.scrollers, [["page", 200, 1200, 0, 0]]);
 });
 
+// From the outside, everything in a shadow root is its host: a list scrolled there was reported as
+// "scrolled 0", and a frame in one was not known to be a frame.
+test("what the wheel meets in a shadow root is seen there", () => {
+  const make = (tag, rest = {}) => ({
+    tagName: tag,
+    id: "",
+    parentElement: null,
+    firstElementChild: null,
+    getRootNode: () => ({}),
+    overflow: "visible",
+    scrollTop: 0,
+    scrollLeft: 0,
+    scrollWidth: 100,
+    clientWidth: 100,
+    scrollHeight: 100,
+    clientHeight: 100,
+    ...rest,
+  });
+  const page = make("HTML", { scrollHeight: 2000 });
+  const body = make("BODY", { parentElement: page });
+  const outer = make("MY-APP", { parentElement: body });
+  const inner = make("MY-LIST", { getRootNode: () => ({ host: outer }) });
+  const beside = make("NAV");
+  const list = make("DIV", {
+    overflow: "auto",
+    scrollHeight: 900,
+    getRootNode: () => ({ host: inner, firstElementChild: beside }),
+  });
+  beside.nextElementSibling = list;
+  outer.shadowRoot = { elementFromPoint: () => inner };
+  inner.shadowRoot = { elementFromPoint: () => list };
+  const look = (name) =>
+    crossRealm(
+      new Function(
+        "window",
+        "document",
+        "getComputedStyle",
+        `${w.SCROLLER_PATH_SOURCE}return (${w[name].toString()})(10, 20);`,
+      )({}, { elementFromPoint: () => outer, scrollingElement: page }, (e) => ({
+        overflowX: e.overflow,
+        overflowY: e.overflow,
+      })),
+    );
+  const seen = look("scrollContextFn");
+  assert.equal(seen.hit, "MY-APP", "the page's own word for what is there");
+  assert.equal(seen.frame, false);
+  assert.deepEqual(
+    seen.scrollers.map(([name, , room]) => [name, room]),
+    [
+      ["HTML/BODY[0]/MY-APP[0]/shadow/MY-LIST[0]/shadow/DIV[1]", 800],
+      ["page", 1900],
+    ],
+  );
+  // The reader before the wheel and the one after it call the list the same.
+  list.scrollTop = 260;
+  assert.deepEqual(look("scrollOffsetsFn"), [
+    ["visual-viewport", 0, 0],
+    [seen.scrollers[0][0], 0, 260],
+    ["page", 0, 0],
+  ]);
+  // A frame there is one, and a root with nothing of its own at the point is its host.
+  inner.shadowRoot = {
+    elementFromPoint: () =>
+      make("IFRAME", { getRootNode: () => ({ host: inner }) }),
+  };
+  assert.equal(look("scrollContextFn").frame, true);
+  inner.shadowRoot = { elementFromPoint: () => inner };
+  assert.equal(look("scrollContextFn").frame, false);
+  outer.shadowRoot = { elementFromPoint: () => null };
+  assert.deepEqual(
+    look("scrollContextFn").scrollers.map(([name]) => name),
+    ["page"],
+  );
+});
+
 // A scroll aimed at a named element must land ON that element. Bringing it into view moves the
 // page, and until this guard existed the box could be read while the page was still settling: the
 // point stayed put in the viewport, the element slid out from under it, and the wheel scrolled
@@ -1076,11 +1152,18 @@ function scrollWorker(
       if (expression.includes("new Promise")) {
         return Promise.resolve({ result: { value: null } });
       }
-      // scrollContextFn: what the wheel lands on, and the travel left under it.
-      if (expression.includes("scrollers")) {
+      // scrollOffsetsAndContextFn: the offsets before the wheel, what it lands on, and the travel
+      // left under it.
+      if (expression.includes("function scrollContextFn")) {
         return Promise.resolve({
           result: {
-            value: { hit: "DIV#scroll-region", scrollers },
+            value: {
+              offsets: [
+                ["visual-viewport", 0, 0],
+                ["page", 0, 0],
+              ],
+              context: { hit: "DIV#scroll-region", scrollers },
+            },
           },
         });
       }
@@ -1589,6 +1672,7 @@ test("browser_console separates silence from lost history", async () => {
       text: "m" + i,
       source: "console",
       at: null,
+      from: [],
     });
   }
   session.tabs.get(1).consoleEntries.push({
@@ -1596,6 +1680,7 @@ test("browser_console separates silence from lost history", async () => {
     text: "TypeError: x is not a function",
     source: "exception",
     at: "https://x.test/a.js:42",
+    from: [],
   });
   session.tabs.get(1).consoleDropped = 7;
 
@@ -3018,16 +3103,16 @@ test("a page that exposes no document fails the scan instead of reporting none",
 
 // -- lean observations: positions and paged, scoped reads -------------------------------------
 
-test("only main-document records wholly outside the visible rect are marked off-screen", () => {
+test("only records whose place is known, wholly outside the visible rect, are marked off-screen", () => {
   const worker = loadWorker();
-  const main = worker.mainDocumentBackends({
+  const main = worker.placedBackends({
     documents: [
       { nodes: { backendNodeId: [1, 2, 3, 4] } },
       { nodes: { backendNodeId: [9] } },
     ],
   });
-  assert.deepEqual([...main].sort(), [1, 2, 3, 4]);
-  assert.equal(worker.mainDocumentBackends(null).size, 0);
+  assert.deepEqual([...main.keys()].sort(), [1, 2, 3, 4]);
+  assert.equal(worker.placedBackends(null).size, 0);
   const rect = worker.visibleRect({
     scrollX: 0,
     scrollY: 1000,
@@ -3109,6 +3194,62 @@ function runPageRead(worker, document, thisArg, args) {
   }
 }
 
+test("a page's markup is read without the password it keeps a copy of", () => {
+  const field = (value) => ({
+    outerHTML: `<input type="password" value="${value}">`,
+    cloneNode: () => {
+      const copy = field(value);
+      copy.setAttribute = (name, given) => {
+        assert.equal(name, "value");
+        copy.outerHTML = field(given).outerHTML;
+      };
+      return copy;
+    },
+  });
+  const TYPED = "input[type=password][value]";
+  const holding = (markup, fields) => ({
+    ...fakeElement("", markup),
+    nodeType: 1,
+    matches: () => false,
+    querySelectorAll: (selector) => (selector === TYPED ? fields : []),
+  });
+  const secret = field("hunter2");
+  const page = holding(`<html>${secret.outerHTML}<p>hunter</p></html>`, [
+    secret,
+  ]);
+  // A form in a shadow root, which nothing that asks the document finds.
+  const shadowed = field("opensesame");
+  const form = holding(`<form>${shadowed.outerHTML}</form>`, [shadowed]);
+  const document = {
+    body: fakeElement("", ""),
+    documentElement: page,
+    getElementById: () => null,
+    querySelectorAll: page.querySelectorAll,
+  };
+  const read = (scope, element) =>
+    runPageRead(loadWorker(), document, element, [
+      "html",
+      scope,
+      "",
+      0,
+      1000,
+      [],
+    ]).content;
+  assert.equal(
+    read("page", null),
+    '<html><input type="password" value="(withheld)"><p>hunter</p></html>',
+  );
+  const withheld = '<input type="password" value="(withheld)">';
+  assert.equal(read("ref", form), `<form>${withheld}</form>`);
+  // The field itself.
+  const alone = Object.assign(shadowed, {
+    nodeType: 1,
+    matches: (selector) => selector === TYPED,
+    querySelectorAll: () => [],
+  });
+  assert.equal(read("ref", alone), withheld);
+});
+
 test("the page read returns the window asked for and the whole text's length", () => {
   const worker = loadWorker();
   const overlay = { parentNode: null };
@@ -3128,7 +3269,8 @@ test("the page read returns the window asked for and the whole text's length", (
     documentElement: fakeElement("", "<html>whole</html>"),
     getElementById: (id) => (id === "presence" ? overlay : null),
     querySelector: (selector) => (selector === "#story" ? article : null),
-    querySelectorAll: () => [short, article],
+    querySelectorAll: (selector) =>
+      selector.startsWith("input") ? [] : [short, article],
   };
   const page = runPageRead(worker, document, null, [
     "text",
@@ -4368,19 +4510,23 @@ test("Batch 1 diagnostics: console coalescing, stack frames, filters, network fi
     domain: "a.test",
     path: "/",
   });
-  const flagsCookie = crossRealm(
-    w.cookieView({
-      name: "sid",
-      value: "x".repeat(4100),
-      domain: "a.test",
-      path: "/",
-      secure: true,
-      httpOnly: true,
-      sameSite: "lax",
-      session: true,
-      expirationDate: 12345,
-    }),
-  );
+  const signIn = {
+    name: "sid",
+    value: "x".repeat(4100),
+    domain: "a.test",
+    path: "/",
+    secure: true,
+    httpOnly: true,
+    sameSite: "lax",
+    session: true,
+    expirationDate: 12345,
+  };
+  const withheld = crossRealm(w.cookieView(signIn));
+  assert.equal(withheld.value, undefined);
+  assert.equal(withheld.value_withheld, true);
+  assert.equal(withheld.http_only, true);
+  const flagsCookie = crossRealm(w.cookieView(signIn, true));
+  assert.equal(flagsCookie.value_withheld, undefined);
   assert.equal(flagsCookie.value_truncated, true);
   assert.equal(flagsCookie.secure, true);
   assert.equal(flagsCookie.http_only, true);
@@ -4562,13 +4708,12 @@ test("Batch 2: whollyInViewFn(true) returns viewport alongside inView, scrollOff
     "window",
     "document",
     "getComputedStyle",
-    "scrollerPathFn",
-    `return (${w.scrollOffsetsAndContextFn.toString()});`,
+    `${w.SCROLLER_PATH_SOURCE}var scrollContextFn=${w.scrollContextFn.toString()};` +
+      `return (${w.scrollOffsetsAndContextFn.toString()});`,
   )(
     { visualViewport: { offsetLeft: 0, offsetTop: 0 } },
     { scrollingElement: page, elementFromPoint: () => panel },
     () => ({ overflowX: "hidden", overflowY: "auto" }),
-    w.scrollerPathFn,
   )(100, 100);
   assert.equal(fused.context.hit, "DIV#feed");
   assert.deepEqual(fused.offsets, [
@@ -4996,6 +5141,47 @@ test("Batch 4: open Shadow DOM piercing in pageReadFn, resolveFileInputFrom, and
   )(fakeWin, fakeChangesDoc, { now: () => 100 }, FakeObserver);
   assert.equal(observedTargets.includes(fakeChangesDoc), true);
   assert.equal(observedTargets.includes(existingShadow), true);
+});
+
+test("browser_network says why a body is gone, and which request replaced it", async () => {
+  let failure =
+    '{"code":-32000,"message":"No resource with given identifier found"}';
+  const worker = loadWorker({
+    "debugger.sendCommand": async (_target, method) => {
+      if (method === "Network.getResponseBody") {
+        throw new Error(failure);
+      }
+      return {};
+    },
+  });
+  const session = worker.makeSession();
+  holdAttached(session, 1);
+  const tab = session.tabs.get(1);
+  const sent = (request_id, url, method = "GET") => ({
+    request_id,
+    url,
+    method,
+    status: 200,
+  });
+  tab.networkEntries.push(
+    sent("1.1", "https://shop.test/api/cart"),
+    sent("1.2", "https://shop.test/api/user"),
+    sent("2.1", "https://shop.test/api/cart"),
+    sent("2.2", "https://shop.test/api/cart", "POST"),
+  );
+  const ask = async (request_id) =>
+    crossRealm(await worker.handleNetwork(session, 1, { request_id }));
+
+  const replaced = await ask("1.1");
+  assert.match(replaced.body_unavailable, /no longer holds this body/);
+  assert.equal(replaced.newest_request_id, "2.1");
+  assert.equal(replaced.body, undefined);
+  // Nothing newer to point at, and another method is another request.
+  assert.equal((await ask("1.2")).newest_request_id, undefined);
+  assert.equal((await ask("2.1")).newest_request_id, undefined);
+  // Any other reason is passed on as Chrome gave it.
+  failure = "Request content was evicted";
+  assert.equal((await ask("1.2")).body_unavailable, failure);
 });
 
 test("Batch 4: handleWaitFor (any, response_url, url_regex, visible), handleNetwork detail, handleEmulate extended, handlePressKey state, and downloads", async () => {
@@ -5671,7 +5857,7 @@ test("v1.18.1 P1 & P2: viewport-first capture budget, placeholder extraction, an
     },
   ];
   const bounds = new Map();
-  const mainBackends = new Set();
+  const placed = new Map();
   const offCount = w.MAX_CAPTURE_NODES + 400;
   for (let i = 0; i < offCount; i += 1) {
     const id = "off-" + i;
@@ -5685,7 +5871,7 @@ test("v1.18.1 P1 & P2: viewport-first capture budget, placeholder extraction, an
       childIds: [],
     });
     bounds.set(backend, { x: 300, y: 3000 + i * 24, width: 120, height: 20 });
-    mainBackends.add(backend);
+    placed.set(backend, null);
   }
   childIds.push("sidebar");
   axNodes.push(
@@ -5714,9 +5900,9 @@ test("v1.18.1 P1 & P2: viewport-first capture budget, placeholder extraction, an
   bounds.set(9001, { x: 0, y: 80, width: 260, height: 600 });
   bounds.set(9002, { x: 16, y: 100, width: 220, height: 32 });
   bounds.set(9003, { x: 16, y: 150, width: 220, height: 24 });
-  mainBackends.add(9001);
-  mainBackends.add(9002);
-  mainBackends.add(9003);
+  placed.set(9001, null);
+  placed.set(9002, null);
+  placed.set(9003, null);
 
   const placeholderSnapshot = {
     strings: ["", "placeholder", "Filter"],
@@ -5734,7 +5920,7 @@ test("v1.18.1 P1 & P2: viewport-first capture budget, placeholder extraction, an
 
   const viewport = {
     rect: { x: 0, y: 0, width: 1567, height: 704 },
-    mainBackends,
+    placed,
   };
   const built = crossRealm(
     w.buildNodes({ nodes: axNodes }, bounds, new Map(), viewport, placeholders),

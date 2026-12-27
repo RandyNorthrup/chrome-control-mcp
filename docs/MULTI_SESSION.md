@@ -51,7 +51,7 @@ tell them apart. So nothing relies on telling them apart:
   the life of the server. A ref goes stale only when its own tab's page changes.
 - An agent may name itself (`agent` on `browser_new_tab` or `browser_select_tab`). Its tabs then get
   their own group -- one per agent per window, since a tab group belongs to one window -- titled
-  `AI · <agent>`, in a colour no other live group has. Unnamed agents share the session's group,
+  `AI · <agent>`, in a color no other live group has. Unnamed agents share the session's group,
   titled `AI · <client>` from the MCP client's `clientInfo.name`, or `AI CONTROL`. The first group
   anyone gets is pink. Tabs an agent's pages open join its group.
 - The server's MCP `instructions` tell every client this: open your own tab, pass `tab_id`, refs are
@@ -78,7 +78,7 @@ The tab strip is how the user hands tabs over and takes them back. A held tab dr
 group -- into no group, or into one of the user's own -- is the user's again; the session lets go
 of it without closing it. A tab dragged into an AI group is lent to that session and handed back
 later. A tab dragged between two of one session's agent groups becomes the other agent's. The
-worker recognises its own grouping calls, and a tab leaving its group because it moved to another
+worker recognizes its own grouping calls, and a tab leaving its group because it moved to another
 window, and reads neither as a hand-over. A held tab that already sits in a group of the user's own
 stays there, and a pinned tab, which Chrome cannot group, is marked on the page only.
 
@@ -110,7 +110,7 @@ Chrome may activate the popup a moment after reporting it, so a claimed popup is
 Every held tab is attached and marked, not only the one being driven. The frame and badge are
 registered with `Page.addScriptToEvaluateOnNewDocument`, so each new document draws them as it is
 created; re-drawing on `Page.frameNavigated` raced the new document and lost. They take the group's
-colour and name, so a page can be matched to its group and its agent at a glance, and they are built
+color and name, so a page can be matched to its group and its agent at a glance, and they are built
 node by node, so pages that enforce Trusted Types (YouTube, Gmail, Google Docs, Chrome's error pages)
 draw them without an error in the page's console.
 
@@ -123,7 +123,7 @@ draw them without an error in the page's console.
 | `browser_release` with `agent`              | that agent's tabs and popups, as above    | that agent's, as above    | removed from those tabs                                                       |
 | its server exits                            | closed                                    | handed back               | removed                                                                       |
 | its relay drops while the server runs       | kept, still held                          | kept, still held          | frame off, group kept; all of it resumes when a relay reattaches              |
-| ten minutes without a command               | kept, still held                          | kept, still held          | debugger and frame off, group grey, title ends `(idle)`; next command resumes |
+| ten minutes without a command               | kept, still held                          | kept, still held          | debugger and frame off, group gray, title ends `(idle)`; next command resumes |
 | the user pauses the bridge from the toolbar | left open                                 | handed back               | removed                                                                       |
 
 With a `tab_id`, `browser_release` lets go of only that tab and any popups transitively opened from
@@ -159,18 +159,22 @@ version -- are ungrouped, never closed.
 ### File pickers
 
 Measured on Chrome 153: a file chooser opened in a tab that is not the active tab of its window is
-cancelled (the page gets `cancel`); in an active tab of an unfocused window a native dialog opens
+canceled (the page gets `cancel`); in an active tab of an unfocused window a native dialog opens
 over whatever the user is doing. Neither is usable by an agent, and
 `Page.setInterceptFileChooserDialog` does work from `chrome.debugger` in a background tab.
 
 So while one of the session's input or navigation commands is running, and for 2 s after, pickers on
 the tab it acts on are caught instead of shown: `<input type=file>` through
 `Page.setInterceptFileChooserDialog`, and `showOpenFilePicker` through a stand-in installed only on
-held tabs, which calls the browser's own picker whenever it is not armed. The command's reply says a
+held tabs, which calls the browser's own picker whenever it is not armed. A frame of another site has a
+process of its own, where the first is asked for separately; the second covers the frames of the page's own
+origin, the only ones Chrome gives `showOpenFilePicker`. The command's reply says a
 chooser opened (`file_chooser`). `browser_upload` with no ref fills what was caught -- including an
-input a script created and clicked without ever adding it to the document, which no ref could name.
+input a script created and clicked without ever adding it to the document, which no ref could name. A
+native dialog would keep such an input alive; here the debugger holds it until the files come.
 A `showOpenFilePicker` answer is a read-only file handle; one left unanswered for five minutes is
-answered the way a dismissed dialog would be. With a ref to a drop zone that has no input,
+answered the way a dismissed dialog would be. When the debugger goes, also by the user's own hand, the page
+has the browser's own picker back. With a ref to a drop zone that has no input,
 `browser_upload` delivers the files as a drag and drop, and reports failure if the element does not
 accept one. Outside that window nothing is caught, so the user's own clicks open the ordinary dialog,
 even in a held tab. Folder pickers are not supported yet: the reply says the page asked for a folder,
@@ -182,9 +186,9 @@ Agents used to share the operating system's one clipboard with each other and wi
 agent's Ctrl+V pasted another's copy, or the user's, and a page's copy button clicked by an agent
 wrote the user's clipboard. Since 1.9.0 each agent has its own -- per session and agent name, like
 its tab group -- held by the extension in memory and cleared when the agent lets go. The agent's copy,
-cut and paste keys, `browser_clipboard`, and the page's own clipboard API in a held tab (honoured only
+cut and paste keys, `browser_clipboard`, and the page's own clipboard API in a held tab (honored only
 during the agent's input commands on that tab, plus 2 s) all use it, and nothing an agent does reaches
-the system clipboard. The behaviour, what a paste delivers, and the limits are in
+the system clipboard. The behavior, what a paste delivers, and the limits are in
 [TOOLS.md](TOOLS.md#clipboards); the security model is in [SECURITY.md](SECURITY.md#clipboards).
 
 ### Not starting processes for nothing
@@ -213,7 +217,7 @@ and an agent chooses one per call: `browser_new_tab` with `profile` (a name or a
 or the profile whose window the user last used. After that, every call with the tab's `tab_id`
 goes to that profile, and a call naming no tab goes to the profile the last call went to.
 
-What is per profile is what lives in that profile's extension: each agent's tab group and colour,
+What is per profile is what lives in that profile's extension: each agent's tab group and color,
 its clipboard, its held tabs and their leases. An agent working in two profiles has a group in
 each, and a clipboard in each -- copying in one and pasting in the other is not offered. Profiles of
 two Chromes at once are not served together. The design record is
@@ -239,7 +243,7 @@ three things the design took for granted were not true.
    reused for the life of the server, and the extension holds **many** tabs per session, each with
    its own debugger attachment, snapshot generation, screenshot transform, dialog arm and logs. An
    agent may name itself (`agent` on `browser_new_tab`); its tabs then get their own group and
-   colour.
+   color.
 3. **An opener is not an author.** Chrome sets `openerTabId` for the user's own Ctrl+T and
    middle-click, and it puts a tab opened from a grouped tab into that group. Following openers is
    how the user's new tab was pulled into the AI group with the session moved onto it. Ownership now
@@ -413,7 +417,7 @@ record. Routing is by which port a frame arrived on, so no frame shape changes.
 
 This is the bulk of the work and the only part with real risk, because each of those globals is a
 guard whose failure mode is silent. It should be done as a mechanical move into a session record
-first, with the map holding exactly one entry, so the refactor is provably behaviour-preserving
+first, with the map holding exactly one entry, so the refactor is provably behavior-preserving
 before any second session exists.
 
 Nine listeners touch session state, and only two -- `port.onMessage` and `port.onDisconnect` -- have
@@ -469,7 +473,7 @@ handles and `reconnect_secondClientServedWithNewGeneration` already tests.
    `test_browser_extension_pure.mjs` loads `background.js` with a `chrome` stub but deliberately
    scopes itself to pure decision functions. Refactoring twenty-odd silent correctness guards with
    no net under them is not something to attempt first.
-1. Session record holding exactly one entry -- a mechanical move, provably behaviour-preserving.
+1. Session record holding exactly one entry -- a mechanical move, provably behavior-preserving.
 2. Per-pid rendezvous records, with enumeration and a stale sweep; one server in practice.
 3. The `attach_session` frame, with the extension sending a single session.
 4. Extension multi-port.

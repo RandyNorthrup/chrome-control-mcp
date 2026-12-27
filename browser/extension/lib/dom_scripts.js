@@ -229,6 +229,9 @@ export function domChangesFn() {
           elements: describe ? document.getElementsByTagName("*").length : 0,
           focusId,
           focus: describe && el ? { role: roleOf(el), name: nameOf(el) } : null,
+          // Whether the keyboard is with this document, and whether with a frame inside it.
+          hasFocus: document.hasFocus(),
+          focusInside: Boolean(el) && /^i?frame$/i.test(el.tagName),
         };
       },
     }),
@@ -287,6 +290,9 @@ export function summarizeChanges(before, after) {
           type: after.lastDialog.type,
           message: after.lastDialog.message,
           accepted: after.lastDialog.accepted,
+          ...(after.lastDialog.blocked_by_policy
+            ? { blocked_by_policy: true }
+            : {}),
         }
       : { opened: after.dialogs - before.dialogs };
   }
@@ -326,21 +332,24 @@ export function summarizeChanges(before, after) {
 }
 
 // The stand-in for showOpenFilePicker. Runs in the page; closes over nothing. While disarmed it is
-// the browser's own picker, untouched.
+// the browser's own picker, untouched. In a page that has it already it is put back in place. A page that
+// is left disarms it: Chrome may keep the page whole and show it again when nobody controls the tab.
 export const FILE_PICKER_SHIM_SCRIPT =
   "(function(){var K=" +
   JSON.stringify(PICKER_STATE_KEY) +
   ",B=" +
   JSON.stringify(PICKER_BINDING) +
-  ";if(window[K]||typeof window.showOpenFilePicker!=='function'){return;}" +
+  ";if(window[K]){if(window[K].install){window[K].install();}return;}" +
+  "if(typeof window.showOpenFilePicker!=='function'){return;}" +
   "var nativePicker=window.showOpenFilePicker;" +
-  "var state={armed:false,pending:null,restore:function(){" +
-  "state.armed=false;" +
+  "var letGo=function(){state.armed=false;" +
   "if(state.pending){var p=state.pending;state.pending=null;" +
-  "p.reject(new DOMException('The user aborted a request.','AbortError'));}" +
-  "window.showOpenFilePicker=nativePicker;}};" +
+  "p.reject(new DOMException('The user aborted a request.','AbortError'));}};" +
+  "var state={armed:false,pending:null," +
+  "install:function(){window.showOpenFilePicker=standIn;}," +
+  "restore:function(){letGo();window.showOpenFilePicker=nativePicker;}};" +
   "Object.defineProperty(window,K,{value:state});" +
-  "window.showOpenFilePicker=function showOpenFilePicker(options){" +
+  "var standIn=function showOpenFilePicker(options){" +
   "if(!state.armed){return nativePicker.apply(this,arguments);}" +
   "var multiple=Boolean(options&&options.multiple);" +
   "return new Promise(function(resolve,reject){" +
@@ -349,7 +358,8 @@ export const FILE_PICKER_SHIM_SCRIPT =
   "setTimeout(function(){if(state.pending===entry){state.pending=null;" +
   "reject(new DOMException('The user aborted a request.','AbortError'));}}," +
   PICKER_ABANDON_MS +
-  ");try{window[B](JSON.stringify({multiple:multiple}));}catch(e){}});};})();";
+  ");try{window[B](JSON.stringify({multiple:multiple}));}catch(e){}});};state.install();" +
+  "window.addEventListener('pagehide',letGo);})();";
 
 export function filePickerShimScript() {
   return FILE_PICKER_SHIM_SCRIPT;
@@ -515,8 +525,26 @@ export function clipboardCaptureFn(doc, el, cut) {
   for (let i = 0; i < selection.rangeCount; i += 1) {
     box.appendChild(selection.getRangeAt(i).cloneContents());
   }
+  // Our frame, badge and cursor are not the page's. The selection gives the text of whatever in it
+  // is displayed, so they are not while it is asked.
+  const OURS = '[id^="__chrome_control_mcp_"]';
+  const drawn = [...doc.querySelectorAll(`${OURS}:not([data-ccm-hidden])`)];
+  for (const node of drawn) {
+    node.setAttribute("data-ccm-hidden", "1");
+  }
+  const text = selection.toString();
+  for (const node of drawn) {
+    node.removeAttribute("data-ccm-hidden");
+  }
+  for (const node of box.querySelectorAll(OURS)) {
+    node.remove();
+  }
+  // A password is for nobody, and a page may keep a copy of it in its markup, as React does.
+  for (const secret of box.querySelectorAll("input[type=password][value]")) {
+    secret.removeAttribute("value");
+  }
   return {
-    text: selection.toString(),
+    text,
     html: box.innerHTML,
     from: "selection",
     editable: Boolean(anchorEl && anchorEl.isContentEditable),
@@ -1002,6 +1030,144 @@ export function pageReadFn(
       UL: 1,
     };
     let closedShadowPossible = false;
+    // -- words on the page that nobody looking at it can see. What display, visibility, opacity
+    // and the screen-reader clip hide is left out below; the rest (no font size, the color of the
+    // background, clipped or folded to nothing, parked off the page) is kept but marked, because
+    // a folded answer on a help page is hidden the same way as an instruction meant only for an
+    // agent, and the reader has to know which words the user has not seen.
+    const colors = new Map();
+    const rgb = (value) => {
+      if (!colors.has(value)) {
+        const m = /^rgba?\(([\d.]+), ([\d.]+), ([\d.]+)(?:, ([\d.]+))?\)$/.exec(
+          String(value || ""),
+        );
+        colors.set(
+          value,
+          m && [m[1], m[2], m[3], m[4] === undefined ? 1 : m[4]].map(Number),
+        );
+      }
+      return colors.get(value);
+    };
+    const alike = (a, b) =>
+      Math.abs(a[0] - b[0]) <= 8 &&
+      Math.abs(a[1] - b[1]) <= 8 &&
+      Math.abs(a[2] - b[2]) <= 8;
+    // The color behind an element's text, or null when an image, a translucent layer, a dark page
+    // canvas or, in a frame, the page around it leaves it unknown.
+    const grounds = new Map();
+    const groundOf = (el) => {
+      const chain = [];
+      let ground;
+      for (let cur = el; ground === undefined;) {
+        if (!cur || cur.nodeType !== 1) {
+          const scheme = getComputedStyle(document.documentElement).colorScheme;
+          ground =
+            window.top !== window || /dark/.test(scheme || "")
+              ? null
+              : [255, 255, 255, 1];
+          break;
+        }
+        if (grounds.has(cur)) {
+          ground = grounds.get(cur);
+          break;
+        }
+        chain.push(cur);
+        const cs = getComputedStyle(cur);
+        const color = rgb(cs.backgroundColor);
+        if ((cs.backgroundImage || "none") !== "none" || !color) {
+          ground = null;
+        } else if (color[3] !== 0) {
+          ground = color[3] === 1 ? color : null;
+        } else {
+          cur = cur.parentElement || (cur.getRootNode() || {}).host;
+        }
+      }
+      for (const link of chain) {
+        grounds.set(link, ground);
+      }
+      return ground;
+    };
+    // Everything painted on the page, gathered only once a page has text in the color of its
+    // background: white words over a photograph beside them in the tree are in plain sight.
+    let painted = null;
+    const paintedThings = () => {
+      if (painted === null) {
+        painted = [];
+        for (const el of [...document.querySelectorAll("*")].slice(0, 5000)) {
+          const picture = /^(?:img|video|canvas|svg|picture)$/i.test(
+            el.tagName,
+          );
+          const cs = getComputedStyle(el);
+          const color = rgb(cs.backgroundColor);
+          if (
+            picture ||
+            (cs.backgroundImage || "none") !== "none" ||
+            (color && color[3] !== 0)
+          ) {
+            painted.push([
+              el,
+              el.getBoundingClientRect(),
+              !picture && color && color[3] === 1 ? color : null,
+            ]);
+          }
+        }
+      }
+      return painted;
+    };
+    const camouflaged = (text, parent, cs) => {
+      const ink = rgb(cs.color);
+      const ground = ink ? groundOf(parent) : null;
+      if (!ground || (ink[3] !== 0 && !alike(ink, ground))) {
+        return false;
+      }
+      const range = document.createRange();
+      range.selectNodeContents(text);
+      const box = range.getBoundingClientRect();
+      const x = box.left + box.width / 2;
+      const y = box.top + box.height / 2;
+      return !paintedThings().some(
+        ([el, r, color]) =>
+          !el.contains(parent) &&
+          x >= r.left &&
+          x <= r.right &&
+          y >= r.top &&
+          y <= r.bottom &&
+          (color === null || (ink[3] !== 0 && !alike(ink, color))),
+      );
+    };
+    const hidesItsText = (el, cs, clipped) => {
+      if (
+        /^(?:inset\((?:[5-9]\d|100)(?:\.\d+)?%|(?:circle|ellipse)\(0)/.test(
+          cs.clipPath || "",
+        ) ||
+        parseFloat(cs.textIndent) <= -1000
+      ) {
+        return true;
+      }
+      const clips = cs.overflow && cs.overflow !== "visible";
+      const moved =
+        !clipped &&
+        ((cs.position && cs.position !== "static") ||
+          (cs.transform && cs.transform !== "none"));
+      if (
+        (!clips && !moved) ||
+        typeof el.getBoundingClientRect !== "function"
+      ) {
+        return false;
+      }
+      const r = el.getBoundingClientRect();
+      return (
+        (clips && (r.width <= 1 || r.height <= 1)) ||
+        (moved &&
+          r.width > 0 &&
+          (r.right + (window.scrollX || 0) <= -1000 ||
+            r.bottom + (window.scrollY || 0) <= 0))
+      );
+    };
+    // Characters that spell words invisibly (Unicode tags, which only an emoji flag has a use
+    // for) or show them in another order than they read (bidirectional controls).
+    const UNSEEN_CHARACTERS =
+      /(\u{1F3F4}[\u{E0020}-\u{E007E}]{1,6}\u{E007F})|[\u{E0000}-\u{E007F}\u202A-\u202E\u2066-\u2069]/gu;
     // Shadow-piercing visible text extraction: traverses open shadow roots (e.g. Reddit Chat),
     // skips <script>/<style>/<noscript> (script-only proxy frames) and hidden/aria-hidden/
     // sr-only clip-hidden spam spans (Facebook noise), and strips zero-width obfuscation chars.
@@ -1016,7 +1182,10 @@ export function pageReadFn(
         return rootEl.innerText || "";
       }
       const parts = [];
-      const walk = (node, isRoot, preserveNl) => {
+      // @p held is what the elements above decided: the nearest one's style, whether the words
+      // are hidden already, and whether one of them clips or scrolls (a box off the page is then
+      // scrolled away, not parked).
+      const walk = (node, isRoot, preserveNl, held) => {
         if (!node) {
           return;
         }
@@ -1025,8 +1194,19 @@ export function pageReadFn(
             /[\u200B-\u200D\uFEFF\u2060]/g,
             "",
           );
+          cleaned = cleaned.replace(UNSEEN_CHARACTERS, "$1");
           if (!preserveNl) {
             cleaned = cleaned.replace(/[\r\n\t]+/g, " ");
+          }
+          if (
+            held.style &&
+            /\S/.test(cleaned) &&
+            (held.hidden ||
+              held.style.fontSize === "0px" ||
+              camouflaged(node, held.element, held.style))
+          ) {
+            // A bracket in the words must not close the mark early.
+            cleaned = `[invisible: ${cleaned.trim().replace(/\]/g, ")")}] `;
           }
           if (cleaned) {
             parts.push(cleaned);
@@ -1035,7 +1215,7 @@ export function pageReadFn(
         }
         if (node.nodeType === 11) {
           for (let c = node.firstChild; c; c = c.nextSibling) {
-            walk(c, false, preserveNl);
+            walk(c, false, preserveNl, held);
           }
           return;
         }
@@ -1092,8 +1272,20 @@ export function pageReadFn(
         if (isBlock) {
           parts.push("\n");
         }
+        const inside = {
+          element: node,
+          style: cs,
+          hidden:
+            held.hidden ||
+            (!isRoot && Boolean(cs) && hidesItsText(node, cs, held.clipped)),
+          clipped:
+            held.clipped ||
+            (tag !== "BODY" &&
+              tag !== "HTML" &&
+              Boolean(cs && cs.overflow && cs.overflow !== "visible")),
+        };
         if (node.shadowRoot) {
-          walk(node.shadowRoot, false, nextPre);
+          walk(node.shadowRoot, false, nextPre, inside);
         } else {
           if (
             tag.indexOf("-") > 0 &&
@@ -1106,7 +1298,7 @@ export function pageReadFn(
             }
           }
           for (let c = node.firstChild; c; c = c.nextSibling) {
-            walk(c, false, nextPre);
+            walk(c, false, nextPre, inside);
           }
         }
         if (tag === "TD" || tag === "TH") {
@@ -1115,7 +1307,12 @@ export function pageReadFn(
           parts.push("\n");
         }
       };
-      walk(rootEl, true, false);
+      walk(rootEl, true, false, {
+        element: null,
+        style: null,
+        hidden: false,
+        clipped: false,
+      });
       const rawLines = parts.join("").split("\n");
       const outLines = [];
       let prevShort = "";
@@ -1227,6 +1424,19 @@ export function pageReadFn(
         const source = element || document.documentElement;
         text = source ? source.outerHTML : "";
       }
+      // A page may copy what is typed in a password field into its markup, as React does.
+      const typed = "input[type=password][value]";
+      const fields = (elements || [element || document.documentElement])
+        .filter((from) => from && typeof from.querySelectorAll === "function")
+        .flatMap((from) => [
+          ...(from.matches(typed) ? [from] : []),
+          ...from.querySelectorAll(typed),
+        ]);
+      for (const field of fields) {
+        const blank = field.cloneNode(false);
+        blank.setAttribute("value", "(withheld)");
+        text = text.split(field.outerHTML).join(blank.outerHTML);
+      }
     } else if (elements) {
       text = elements.map(extractText).filter(Boolean).join("\n\n");
     } else {
@@ -1322,7 +1532,11 @@ export function whollyInViewFn(withViewport) {
   };
   const finish = (inView) =>
     withViewport === true
-      ? { inView, view: inView ? readView() : null }
+      ? {
+          inView,
+          view: inView ? readView() : null,
+          framed: window !== window.top,
+        }
       : inView;
   if (window !== window.top) {
     return finish(false);
@@ -1376,56 +1590,96 @@ export function whollyInViewFn(withViewport) {
 // Only x and y are interpolated, and both are coerced to finite integers, exactly as the full
 // script does -- nothing page- or model-controlled is ever injected as code.
 // Static stylesheet injected through chrome.scripting.insertCSS (top-frame only, exempt from
-// page Content-Security-Policy style-src directives). Every visual style and colour palette lives
+// page Content-Security-Policy style-src directives). Every visual style and color palette lives
 // here so the control overlay never injects <style> tags or inline style attributes into pages.
-export const PRESENCE_OVERLAY_CSS =
+//
+// It goes in as the user's style sheet, where an important rule outranks all of the page's and one
+// that is not outranks none: so every one of them is.
+const OVERLAY_IDS = [CONTROL_FRAME_ID, CONTROL_BADGE_ID, AGENT_CURSOR_ID];
+
+const overlayRule = (selector, ...declarations) =>
+  selector +
+  "{" +
+  declarations.map((one) => one + "!important;").join("") +
+  "}";
+
+const overlayColor = (name, rgb, hex) =>
+  overlayRule(
+    OVERLAY_IDS.map((id) => `#${id}[data-ccm-color='${name}']`).join(),
+    "--ccm-rgb:" + rgb,
+    "--ccm-hex:" + hex,
+  );
+
+export const PRESENCE_OVERLAY_CSS = [
   "@keyframes chromeControlMcpPulse{0%{transform:scale(.6);opacity:.85}" +
-  "70%{transform:scale(1.6);opacity:0}100%{transform:scale(1.6);opacity:0}}" +
-  "#" +
-  CONTROL_FRAME_ID +
-  ",#" +
-  CONTROL_BADGE_ID +
-  ",#" +
-  AGENT_CURSOR_ID +
-  "{--ccm-rgb:255,45,149;--ccm-hex:#ff2d95;pointer-events:none!important}" +
-  "[data-ccm-color='grey']{--ccm-rgb:95,99,104;--ccm-hex:#5f6368}" +
-  "[data-ccm-color='blue']{--ccm-rgb:26,115,232;--ccm-hex:#1a73e8}" +
-  "[data-ccm-color='red']{--ccm-rgb:217,48,37;--ccm-hex:#d93025}" +
-  "[data-ccm-color='yellow']{--ccm-rgb:249,171,0;--ccm-hex:#f9ab00}" +
-  "[data-ccm-color='green']{--ccm-rgb:24,128,56;--ccm-hex:#188038}" +
-  "[data-ccm-color='pink']{--ccm-rgb:255,45,149;--ccm-hex:#ff2d95}" +
-  "[data-ccm-color='purple']{--ccm-rgb:161,66,244;--ccm-hex:#a142f4}" +
-  "[data-ccm-color='cyan']{--ccm-rgb:0,123,131;--ccm-hex:#007b83}" +
-  "[data-ccm-color='orange']{--ccm-rgb:250,144,62;--ccm-hex:#fa903e}" +
-  "#" +
-  CONTROL_FRAME_ID +
-  "{position:fixed;inset:0;z-index:2147483644;border:3px solid rgba(var(--ccm-rgb),.9);" +
-  "box-shadow:inset 0 0 14px rgba(var(--ccm-rgb),.45);border-radius:3px}" +
-  "#" +
-  CONTROL_BADGE_ID +
-  "{position:fixed;top:10px;right:12px;z-index:2147483646;" +
-  "font:600 11px/1.5 -apple-system,BlinkMacSystemFont,Segoe UI,sans-serif;color:#fff;" +
-  "background:#12001a;border:1px solid var(--ccm-hex);border-radius:11px;padding:2px 9px;" +
-  "letter-spacing:.07em;box-shadow:0 0 8px rgba(var(--ccm-rgb),.8)}" +
-  "#" +
-  AGENT_CURSOR_ID +
-  "{position:fixed;top:0;left:0;width:24px;height:24px;z-index:2147483647;overflow:visible}" +
-  "#" +
-  AGENT_CURSOR_ID +
-  " .ccm-arrow{filter:drop-shadow(0 0 2px var(--ccm-hex)) " +
-  "drop-shadow(0 0 5px rgba(var(--ccm-rgb),.95)) " +
-  "drop-shadow(0 0 10px rgba(var(--ccm-rgb),.65))}" +
-  "#" +
-  AGENT_CURSOR_ID +
-  " .ccm-halo{fill:rgba(var(--ccm-rgb),.45);transform-box:fill-box;transform-origin:center;" +
-  "animation:chromeControlMcpPulse 1.6s ease-out infinite}" +
-  "#" +
-  CONTROL_FRAME_ID +
-  "[data-ccm-hidden='1'],#" +
-  CONTROL_BADGE_ID +
-  "[data-ccm-hidden='1'],#" +
-  AGENT_CURSOR_ID +
-  "[data-ccm-hidden='1']{display:none!important}";
+    "70%{transform:scale(1.6);opacity:0}100%{transform:scale(1.6);opacity:0}}",
+  overlayRule(
+    OVERLAY_IDS.map((id) => "#" + id).join(),
+    "pointer-events:none",
+    "user-select:none",
+    "display:block",
+    "visibility:visible",
+    "opacity:1",
+    "position:fixed",
+  ),
+  overlayColor("grey", "95,99,104", "#5f6368"),
+  overlayColor("blue", "26,115,232", "#1a73e8"),
+  overlayColor("red", "217,48,37", "#d93025"),
+  overlayColor("yellow", "249,171,0", "#f9ab00"),
+  overlayColor("green", "24,128,56", "#188038"),
+  overlayColor("pink", "255,45,149", "#ff2d95"),
+  overlayColor("purple", "161,66,244", "#a142f4"),
+  overlayColor("cyan", "0,123,131", "#007b83"),
+  overlayColor("orange", "250,144,62", "#fa903e"),
+  overlayRule(
+    "#" + CONTROL_FRAME_ID,
+    "inset:0",
+    "z-index:2147483644",
+    "border:3px solid rgba(var(--ccm-rgb),.9)",
+    "box-shadow:inset 0 0 14px rgba(var(--ccm-rgb),.45)",
+    "border-radius:3px",
+  ),
+  overlayRule(
+    "#" + CONTROL_BADGE_ID,
+    "top:10px",
+    "right:12px",
+    "z-index:2147483646",
+    "font:600 11px/1.5 -apple-system,BlinkMacSystemFont,Segoe UI,sans-serif",
+    "color:#fff",
+    "background:#12001a",
+    "border:1px solid var(--ccm-hex)",
+    "border-radius:11px",
+    "padding:2px 9px",
+    "letter-spacing:.07em",
+    "box-shadow:0 0 8px rgba(var(--ccm-rgb),.8)",
+  ),
+  overlayRule(
+    "#" + AGENT_CURSOR_ID,
+    "top:0",
+    "left:0",
+    "width:24px",
+    "height:24px",
+    "z-index:2147483647",
+    "overflow:visible",
+  ),
+  overlayRule(
+    "#" + AGENT_CURSOR_ID + " .ccm-arrow",
+    "filter:drop-shadow(0 0 2px var(--ccm-hex)) " +
+      "drop-shadow(0 0 5px rgba(var(--ccm-rgb),.95)) " +
+      "drop-shadow(0 0 10px rgba(var(--ccm-rgb),.65))",
+  ),
+  overlayRule(
+    "#" + AGENT_CURSOR_ID + " .ccm-halo",
+    "fill:rgba(var(--ccm-rgb),.45)",
+    "transform-box:fill-box",
+    "transform-origin:center",
+    "animation:chromeControlMcpPulse 1.6s ease-out infinite",
+  ),
+  overlayRule(
+    OVERLAY_IDS.map((id) => `#${id}[data-ccm-hidden='1']`).join(),
+    "display:none",
+  ),
+].join("");
 
 export function cursorNudgeScript(x, y) {
   // The same tip offset the full build uses; the two MUST agree or the cursor jumps by a couple
@@ -1993,23 +2247,18 @@ export function scrollerPathFn(el) {
   while (node && guard < 64) {
     guard += 1;
     const parent = node.parentElement;
-    if (!parent) {
-      const root = node.getRootNode();
-      const host = root && root.host;
-      if (!host) {
-        parts.push(node.tagName || "#document");
-        break;
-      }
-      parts.push("shadow"); // crossed a shadow boundary: the segments above are the host's
-      node = host;
-      continue;
+    const root = parent || node.getRootNode();
+    const host = parent ? null : root && root.host;
+    if (!parent && !host) {
+      parts.push(node.tagName || "#document");
+      break;
     }
     if (node.id) {
       parts.push(node.tagName + "#" + node.id);
     } else {
       let index = 0;
       for (
-        let sib = parent.firstElementChild;
+        let sib = root.firstElementChild;
         sib && sib !== node;
         sib = sib.nextElementSibling
       ) {
@@ -2017,46 +2266,68 @@ export function scrollerPathFn(el) {
       }
       parts.push(node.tagName + "[" + index + "]");
     }
-    node = parent;
+    if (host) {
+      parts.push("shadow"); // crossed a shadow boundary: the segments above are the host's
+    }
+    node = parent || host;
   }
   return parts.reverse().join("/");
 }
 
-export function scrollOffsetsFn(x, y) {
-  const vv = window.visualViewport || { offsetLeft: 0, offsetTop: 0 };
-  const seen = [];
-  const offsets = [["visual-viewport", vv.offsetLeft, vv.offsetTop]];
-  // The page's own scroller keeps its plain name wherever it is found. It reaches `add` by two
-  // routes -- climbed to as an ancestor of the point, or appended at the end -- and naming it by
-  // path on the first route and "page" on the second would be the same mismatch by another name.
-  const page = document.scrollingElement;
-  const add = (e) => {
-    if (seen.indexOf(e) >= 0) {
-      return; // one entry per scroller: the page's own scroller is often in the chain as well
+// The element at a point of the document, looked for inside shadow roots as well: from the outside
+// everything in one is its host, and the scrollers inside it, which the wheel reaches first, are
+// nowhere on the way up from there.
+export function elementAtFn(x, y) {
+  let at = document.elementFromPoint(x, y);
+  while (at && at.shadowRoot && at.shadowRoot.elementFromPoint) {
+    const inner = at.shadowRoot.elementFromPoint(x, y);
+    if (!inner || inner === at) {
+      break;
     }
-    seen.push(e);
-    offsets.push([
-      e === page ? "page" : scrollerPathFn(e),
-      e.scrollLeft,
-      e.scrollTop,
-    ]);
-  };
-  let e = document.elementFromPoint(x + vv.offsetLeft, y + vv.offsetTop);
+    at = inner;
+  }
+  return at;
+}
+
+// Everything a wheel over @p e can scroll, from the inside out: [name, element] of each, once.
+export function scrollersFromFn(e) {
+  // The page's own scroller keeps its plain name wherever it is found. It is come to by two routes
+  // -- climbed to as an ancestor, or added at the end -- and naming it by path on the first and
+  // "page" on the second would be the same mismatch by another name.
+  const page = document.scrollingElement;
+  const found = [];
   while (e) {
     const style = getComputedStyle(e);
     if (
       /(auto|scroll|overlay)/.test(style.overflowX + " " + style.overflowY) &&
       (e.scrollHeight > e.clientHeight || e.scrollWidth > e.clientWidth)
     ) {
-      add(e);
+      found.push([e === page ? "page" : scrollerPathFn(e), e]);
     }
     const root = e.getRootNode();
     e = e.parentElement || (root && root.host) || null;
   }
-  if (page) {
-    add(page);
+  if (page && !found.some(([name]) => name === "page")) {
+    found.push(["page", page]);
   }
-  return offsets;
+  return found;
+}
+
+export function scrollOffsetsFn(x, y) {
+  const vv = window.visualViewport || { offsetLeft: 0, offsetTop: 0 };
+  const at = elementAtFn(x + vv.offsetLeft, y + vv.offsetTop);
+  return [["visual-viewport", vv.offsetLeft, vv.offsetTop]].concat(
+    scrollersFromFn(at).map(([name, e]) => [name, e.scrollLeft, e.scrollTop]),
+  );
+}
+
+// The same for what is around an <iframe>, which is `this`.
+export function scrollOffsetsAroundFn() {
+  return scrollersFromFn(this).map(([name, e]) => [
+    name === "page" && window === window.top ? "top" : name,
+    e.scrollLeft,
+    e.scrollTop,
+  ]);
 }
 
 // Whether any scroller present in BOTH reads has moved.
@@ -2081,7 +2352,10 @@ export function scrollMovedFn(before, now) {
 // Both readers are stringified into the page, and an injected function cannot call one that stayed
 // in the worker: whatever they use has to travel with them. Declared under their own names so the
 // same source works unchanged in the worker's scope, where the tests call them directly.
-export const SCROLLER_PATH_SOURCE = `var scrollerPathFn=${scrollerPathFn.toString()};`;
+export const SCROLLER_PATH_SOURCE =
+  `var scrollerPathFn=${scrollerPathFn.toString()};` +
+  `var elementAtFn=${elementAtFn.toString()};` +
+  `var scrollersFromFn=${scrollersFromFn.toString()};`;
 
 export const SCROLL_MOVED_SOURCE = `var scrollMovedFn=${scrollMovedFn.toString()};`;
 
@@ -2121,87 +2395,36 @@ export function pointLandsOnFn(x, y) {
 // says "scrolled 0" for both and a model cannot tell which it got.
 export function scrollContextFn(x, y) {
   const vv = window.visualViewport || { offsetLeft: 0, offsetTop: 0 };
-  const target = document.elementFromPoint(x + vv.offsetLeft, y + vv.offsetTop);
-  const name = (e) => (e ? e.tagName + (e.id ? "#" + e.id : "") : null);
-  const seen = [];
-  const scrollers = [];
-  const page = document.scrollingElement;
-  // Named exactly as scrollOffsetsFn names them, so a reply's `room` and its `scrolled` are
-  // talking about the same containers under the same labels.
-  const add = (e) => {
-    if (seen.indexOf(e) >= 0) {
-      return; // one entry per scroller, as scrollOffsetsFn does
-    }
-    seen.push(e);
-    scrollers.push([
-      e === page ? "page" : scrollerPathFn(e),
+  const left = x + vv.offsetLeft;
+  const top = y + vv.offsetTop;
+  const target = document.elementFromPoint(left, top);
+  const inner = elementAtFn(left, top);
+  return {
+    hit: target ? target.tagName + (target.id ? "#" + target.id : "") : null,
+    // The wheel over a frame is that one's.
+    frame: Boolean(inner) && /^I?FRAME$/i.test(inner.tagName),
+    // Named exactly as scrollOffsetsFn names them, so a reply's `room` and its `scrolled` are
+    // talking about the same containers under the same labels.
+    scrollers: scrollersFromFn(inner).map(([name, e]) => [
+      name,
       e.scrollTop,
       e.scrollHeight - e.clientHeight,
       e.scrollLeft,
       e.scrollWidth - e.clientWidth,
-    ]);
+    ]),
   };
-  let e = target;
-  while (e) {
-    const style = getComputedStyle(e);
-    if (
-      /(auto|scroll|overlay)/.test(style.overflowX + " " + style.overflowY) &&
-      (e.scrollHeight > e.clientHeight || e.scrollWidth > e.clientWidth)
-    ) {
-      add(e);
-    }
-    const root = e.getRootNode();
-    e = e.parentElement || (root && root.host) || null;
-  }
-  if (page) {
-    add(page);
-  }
-  return { hit: name(target), scrollers };
 }
 
-// Single-pass fusion of scrollOffsetsFn + scrollContextFn: one elementFromPoint and one
-// ancestor/shadow-host walk returning both the initial offsets and the scroller room/hit context.
+// Both of the above in one look at the page.
 export function scrollOffsetsAndContextFn(x, y) {
   const vv = window.visualViewport || { offsetLeft: 0, offsetTop: 0 };
-  const target = document.elementFromPoint(x + vv.offsetLeft, y + vv.offsetTop);
-  const name = (e) => (e ? e.tagName + (e.id ? "#" + e.id : "") : null);
-  const seen = [];
-  const offsets = [
-    [["visual", "viewport"].join("-"), vv.offsetLeft, vv.offsetTop],
-  ];
-  const scrollers = [];
-  const page = document.scrollingElement;
-  const add = (e) => {
-    if (seen.indexOf(e) >= 0) {
-      return;
-    }
-    seen.push(e);
-    const label = e === page ? "page" : scrollerPathFn(e);
-    offsets.push([label, e.scrollLeft, e.scrollTop]);
-    scrollers.push([
-      label,
-      e.scrollTop,
-      e.scrollHeight - e.clientHeight,
-      e.scrollLeft,
-      e.scrollWidth - e.clientWidth,
-    ]);
+  const context = scrollContextFn(x, y);
+  return {
+    offsets: [["visual-viewport", vv.offsetLeft, vv.offsetTop]].concat(
+      context.scrollers.map(([name, top, , left]) => [name, left, top]),
+    ),
+    context,
   };
-  let e = target;
-  while (e) {
-    const style = getComputedStyle(e);
-    if (
-      /(auto|scroll|overlay)/.test(style.overflowX + " " + style.overflowY) &&
-      (e.scrollHeight > e.clientHeight || e.scrollWidth > e.clientWidth)
-    ) {
-      add(e);
-    }
-    const root = e.getRootNode();
-    e = e.parentElement || (root && root.host) || null;
-  }
-  if (page) {
-    add(page);
-  }
-  return { offsets, context: { hit: name(target), scrollers } };
 }
 
 // How far the chain under the point can still travel the way the wheel is about to push it.
@@ -2228,7 +2451,7 @@ export function scrollToEdgeFn(x, y, edge) {
   const vv = window.visualViewport || { offsetLeft: 0, offsetTop: 0 };
   const horizontal = edge === "left" || edge === "right";
   const page = document.scrollingElement || document.documentElement;
-  let target = document.elementFromPoint(x + vv.offsetLeft, y + vv.offsetTop);
+  let target = elementAtFn(x + vv.offsetLeft, y + vv.offsetTop);
   let chosen = null;
   while (target) {
     const style = getComputedStyle(target);

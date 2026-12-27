@@ -10,16 +10,16 @@ server and registers it with VS Code, so its 55 tools are available to chat with
 `mcp.json` or knowing a path. The same server works with any MCP client -- Claude Code, Codex,
 Cursor, Claude Desktop -- and several of them can share one browser at once.
 
-![Three agents from two MCP clients in one Chrome window, each with its own coloured tab group and matching page frame](https://raw.githubusercontent.com/RandyNorthrup/chrome-control-mcp/main/docs/assets/agents-window.png)
+![Three agents from two MCP clients in one Chrome window, each with its own colored tab group and matching page frame](https://raw.githubusercontent.com/RandyNorthrup/chrome-control-mcp/main/docs/assets/agents-window.png)
 
 ## What it does
 
 | Capability              | Included                                                                                                                                    |
 | ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
-| Many agents at once     | Several editors, and several agents inside one, each in its own tabs and coloured tab group                                                 |
+| Many agents at once     | Several editors, and several agents inside one, each in its own tabs and colored tab group                                                  |
 | Your tabs stay yours    | A tab you open never joins an AI group; drag a tab in to hand it over, out to take it back                                                  |
 | Works beside you        | Drives background tabs and never brings them to the front; an agent's popup goes behind your tab                                            |
-| Always visible          | A frame, a named badge and a cursor in the agent's colour on every tab it holds                                                             |
+| Always visible          | A frame, a named badge and a cursor in the agent's color on every tab it holds                                                              |
 | Cleans up after itself  | `browser_release`, or the editor exiting, closes what the agent opened; borrowed tabs are handed back                                       |
 | Uploads without dialogs | File inputs, script-created inputs, drop zones and `showOpenFilePicker`, filled directly in background tabs                                 |
 | A clipboard each        | Copy, cut and paste use the agent's own clipboard, never yours or another agent's; pastes carry text, formatting and images into any editor |
@@ -55,7 +55,7 @@ step: updates reuse the same folder, and the store updates its copy itself.
 ## Using it with several agents
 
 Each agent should open its own tab with `browser_new_tab` -- optionally with a short `agent` name,
-which gives its tabs their own coloured group -- and pass the returned `tab_id` to every call. The
+which gives its tabs their own colored group -- and pass the returned `tab_id` to every call. The
 server tells every client this itself, through the standard MCP `instructions`. When an agent is
 done it calls `browser_release`: tabs it opened close, tabs it borrowed are handed back.
 

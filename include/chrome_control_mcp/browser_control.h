@@ -154,7 +154,7 @@ private:
 
   /// invoke() without the error-text guidance it appends.
   [[nodiscard]] ToolResult dispatch(const QString &name,
-                                    const QJsonObject &arguments);
+                                    const QJsonObject &given);
 
   /// True when no relay is attached but one plausibly is about to be: see
   /// kRelayAttachGrace.
@@ -208,6 +208,14 @@ private:
   /// Record which connection holds the tabs and windows a reply mentions,
   /// and any newer profile name it carries.
   void learnFromReply(quint64 id, const QJsonObject &reply);
+  /// Find the elements @p arguments name in words (browser::targetPhrases) and
+  /// put their refs in, noting in @p note what each turned out to be. Waits a
+  /// moment for one the page has not drawn yet. Returns an error result, or one
+  /// without text when the call may go on.
+  [[nodiscard]] ToolResult resolveTargets(quint64 id, const QString &name,
+                                          QJsonObject &arguments,
+                                          QString &note);
+
   /// Run @p name on every connection and merge the replies, each entry naming
   /// its profile; a connection that fails is named in the result.
   [[nodiscard]] ToolResult fanOut(const QString &name,

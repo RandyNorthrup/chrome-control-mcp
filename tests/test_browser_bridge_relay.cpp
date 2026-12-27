@@ -7,6 +7,7 @@
 #include "chrome_control_mcp/browser_control.h"
 #include "chrome_control_mcp/browser_extension_installer.h"
 #include "chrome_control_mcp/browser_uploads.h"
+#include "chrome_control_mcp/mcp_dispatch.h"
 
 #include <QCoreApplication>
 #include <QDir>
@@ -43,9 +44,12 @@ using chrome_control_mcp::BrowserBridgePipeServer;
 using chrome_control_mcp::BrowserControl;
 using chrome_control_mcp::browserInputClosed;
 using chrome_control_mcp::closeNativeIpcHandle;
+using chrome_control_mcp::handleRequest;
 using chrome_control_mcp::kBrowserBridgeProtocol;
 using chrome_control_mcp::kBrowserExtensionVersion;
 using chrome_control_mcp::kInvalidNativeIpcHandle;
+using chrome_control_mcp::McpCallContext;
+using chrome_control_mcp::McpServerPolicy;
 using chrome_control_mcp::NativeIpcHandle;
 using chrome_control_mcp::peerVersionsFromHello;
 using chrome_control_mcp::relayConnect;
@@ -93,8 +97,12 @@ struct FakeExtension {
   QJsonObject last_command;
   QList<QJsonObject> commands; ///< Every command, in order.
   QJsonObject reply_payload;
+  /// What the next snapshots show, one each, before reply_payload.
+  QList<QJsonObject> pages;
   int tab_id{1};
   QString reply_error;
+  /// The one command reply_error is for; every command when empty.
+  QString failing_cmd;
 
   chrome_control_mcp::BrowserWriteFn writer() {
     return [this](const QJsonObject &command) {
@@ -105,7 +113,9 @@ struct FakeExtension {
   }
   chrome_control_mcp::BrowserReadFn reader() {
     return [this](QJsonObject *out) {
-      if (!reply_error.isEmpty()) {
+      const QString cmd = last_command.value(QStringLiteral("cmd")).toString();
+      if (!reply_error.isEmpty() &&
+          (failing_cmd.isEmpty() || failing_cmd == cmd)) {
         *out = QJsonObject{
             {QStringLiteral("type"), QStringLiteral("error")},
             {QStringLiteral("id"), last_command.value(QStringLiteral("id"))},
@@ -117,11 +127,85 @@ struct FakeExtension {
           {QStringLiteral("id"), last_command.value(QStringLiteral("id"))},
           {QStringLiteral("tabId"), tab_id},
           {QStringLiteral("domEpoch"), 1},
-          {QStringLiteral("payload"), reply_payload}};
+          {QStringLiteral("payload"),
+           cmd == QLatin1String("snapshot") && !pages.isEmpty()
+               ? pages.takeFirst()
+               : reply_payload}};
       return true;
     };
   }
 };
+
+// A page whose buttons have @p names; the first is node 42, the next 43.
+QJsonObject pageOfButtons(const QStringList &names) {
+  QJsonArray nodes;
+  for (const QString &name : names) {
+    nodes.append(
+        QJsonObject{{QStringLiteral("backendNodeId"), 42 + nodes.size()},
+                    {QStringLiteral("role"), QStringLiteral("button")},
+                    {QStringLiteral("name"), name},
+                    {QStringLiteral("depth"), 1},
+                    {QStringLiteral("interactable"), true},
+                    {QStringLiteral("visible"), true},
+                    {QStringLiteral("bounds"),
+                     QJsonObject{{QStringLiteral("x"), 10},
+                                 {QStringLiteral("y"), 20},
+                                 {QStringLiteral("width"), 80},
+                                 {QStringLiteral("height"), 30}}}});
+  }
+  return QJsonObject{
+      {QStringLiteral("url"), QStringLiteral("https://example.test/")},
+      {QStringLiteral("title"), QStringLiteral("Example")},
+      {QStringLiteral("nodes"), nodes}};
+}
+
+// The commands @p extension was sent, in order: "snapshot click".
+QString sentCommands(const FakeExtension &extension) {
+  QStringList names;
+  for (const QJsonObject &command : extension.commands) {
+    names << command.value(QStringLiteral("cmd")).toString();
+  }
+  return names.join(QLatin1Char(' '));
+}
+
+// A tools/call of browser_batch with @p steps, and the lines of its reply.
+QJsonObject batchCall(const QJsonArray &steps, const QJsonObject &more = {}) {
+  QJsonObject arguments = more;
+  arguments.insert(QStringLiteral("steps"), steps);
+  return QJsonObject{
+      {QStringLiteral("jsonrpc"), QStringLiteral("2.0")},
+      {QStringLiteral("id"), 5},
+      {QStringLiteral("method"), QStringLiteral("tools/call")},
+      {QStringLiteral("params"),
+       QJsonObject{{QStringLiteral("name"), QStringLiteral("browser_batch")},
+                   {QStringLiteral("arguments"), arguments},
+                   {QStringLiteral("_meta"),
+                    QJsonObject{{QStringLiteral("progressToken"),
+                                 QStringLiteral("p")}}}}}};
+}
+QJsonObject step(const QString &tool, const QJsonObject &arguments = {}) {
+  return QJsonObject{{QStringLiteral("tool"), tool},
+                     {QStringLiteral("arguments"), arguments}};
+}
+QString textOf(const std::optional<QJsonObject> &response) {
+  if (!response.has_value()) {
+    return QStringLiteral("(no response)");
+  }
+  QStringList lines;
+  for (const QJsonValue &block : response->value(QStringLiteral("result"))
+                                     .toObject()
+                                     .value(QStringLiteral("content"))
+                                     .toArray()) {
+    lines << block.toObject().value(QStringLiteral("text")).toString();
+  }
+  return lines.join(QLatin1Char('\n'));
+}
+bool failedCall(const std::optional<QJsonObject> &response) {
+  return response.has_value() && response->value(QStringLiteral("result"))
+                                     .toObject()
+                                     .value(QStringLiteral("isError"))
+                                     .toBool();
+}
 
 // This server's own version, and one either side of it, so the tests hold
 // whatever the project's version is.
@@ -496,6 +580,12 @@ private slots:
   void control_toldOncePerConnectionWhenVersionsDisagree();
   void control_matchingVersionsAreNeverTold();
   void control_unknownCommandFromAnOlderExtensionSaysWhy();
+  void target_isFoundThenActedOnInOneCall();
+  void target_isWaitedForWhileThePageDrawsIt();
+  void target_thatIsAmbiguousTouchesNothing();
+  void batch_runsItsStepsInOrderOnItsTab();
+  void batch_stopsAtTheFirstStepThatFails();
+  void batch_holdsEveryStepToThePolicyBeforeAnyRuns();
   void profiles_newTabGoesToTheOneNamedOrTheLastFocused();
   void profiles_callsFollowTheirTab();
   void profiles_listingsAndReleaseCoverEveryProfile();
@@ -503,6 +593,7 @@ private slots:
   void profiles_statusAndNoticesNameEachProfile();
   void profiles_oldestWinsATieAndAnOlderExtensionIsUnnamed();
   void upload_goesInPiecesToThePageAndAnOlderExtensionKeepsItsBound();
+  void upload_sendsThePiecesToTheFrameOfTheRef();
   void browserPresence_openInputIsNotClosed();
   void browserPresence_waitingBytesAreNotAHangup();
   void browserPresence_closedWriteEndIsAHangup();
@@ -1265,6 +1356,230 @@ void BrowserBridgeRelayTests::
   QCOMPARE(current_result.text, unknown);
 }
 
+void BrowserBridgeRelayTests::target_isFoundThenActedOnInOneCall() {
+  FakeExtension extension;
+  extension.reply_payload = QJsonObject{{QStringLiteral("ok"), true}};
+  extension.pages = {
+      pageOfButtons({QStringLiteral("Cancel"), QStringLiteral("Save")})};
+  ToolResult result;
+  QVERIFY(withAttachedControl({}, extension, [&](BrowserControl &control) {
+    result = control.invoke(
+        QStringLiteral("browser_click"),
+        QJsonObject{{QStringLiteral("target"), QStringLiteral("save button")},
+                    {QStringLiteral("tab_id"), 1}});
+  }));
+  QVERIFY2(!result.is_error, qPrintable(result.text));
+  QCOMPARE(sentCommands(extension), QStringLiteral("snapshot click"));
+  // The search is a whole one, frames and all, in the tab that was named; the
+  // click is of the node found, and no word of the phrase leaves this server.
+  const QJsonObject &search = extension.commands.first();
+  QCOMPARE(search.value(QStringLiteral("tab_id")).toInt(), 1);
+  QVERIFY(search.value(QStringLiteral("include_frames")).toBool());
+  const QJsonObject &click = extension.commands.last();
+  QCOMPARE(click.value(QStringLiteral("backendNodeId")).toInt(), 43);
+  QVERIFY(!click.contains(QStringLiteral("target")));
+  // The reply is the JSON a click by ref gives; what was clicked is beside it.
+  QVERIFY(QJsonDocument::fromJson(result.text.toUtf8()).isObject());
+  QCOMPARE(result.note, QStringLiteral("target \"save button\" is button "
+                                       "\"Save\" [ref=e2]"));
+}
+
+void BrowserBridgeRelayTests::target_isWaitedForWhileThePageDrawsIt() {
+  FakeExtension extension;
+  extension.reply_payload = QJsonObject{{QStringLiteral("ok"), true}};
+  const QJsonObject before = pageOfButtons({QStringLiteral("Open")});
+  extension.pages = {
+      before, before,
+      pageOfButtons({QStringLiteral("Open"), QStringLiteral("Confirm")})};
+  ToolResult found;
+  ToolResult missing;
+  qint64 waited = 0;
+  QVERIFY(withAttachedControl({}, extension, [&](BrowserControl &control) {
+    const QJsonObject confirm{
+        {QStringLiteral("target"), QStringLiteral("Confirm")}};
+    found = control.invoke(QStringLiteral("browser_click"), confirm);
+    // And given up on, in a few seconds, when it never comes.
+    extension.reply_payload = before;
+    QElapsedTimer timer;
+    timer.start();
+    missing = control.invoke(QStringLiteral("browser_click"), confirm);
+    waited = timer.elapsed();
+  }));
+  QVERIFY2(!found.is_error, qPrintable(found.text));
+  QVERIFY(sentCommands(extension).startsWith(
+      QStringLiteral("snapshot snapshot snapshot click snapshot")));
+  QVERIFY(missing.is_error);
+  QVERIFY2(missing.text.startsWith(
+               QStringLiteral("No element matches target \"Confirm\"")),
+           qPrintable(missing.text));
+  QCOMPARE(sentCommands(extension).count(QStringLiteral("click")), 1);
+  QVERIFY2(waited >= 2500 && waited < 10000,
+           qPrintable(QString::number(waited)));
+}
+
+void BrowserBridgeRelayTests::target_thatIsAmbiguousTouchesNothing() {
+  FakeExtension extension;
+  extension.reply_payload =
+      pageOfButtons({QStringLiteral("Delete"), QStringLiteral("Delete")});
+  ToolResult result;
+  QElapsedTimer timer;
+  timer.start();
+  QVERIFY(withAttachedControl({}, extension, [&](BrowserControl &control) {
+    timer.restart();
+    result = control.invoke(
+        QStringLiteral("browser_click"),
+        QJsonObject{{QStringLiteral("target"), QStringLiteral("Delete")}});
+  }));
+  QVERIFY(result.is_error);
+  QVERIFY2(result.text.contains(QStringLiteral("[ref=e1]")) &&
+               result.text.contains(QStringLiteral("[ref=e2]")),
+           qPrintable(result.text));
+  // Answered at once: waiting cannot make two buttons one.
+  QCOMPARE(sentCommands(extension), QStringLiteral("snapshot"));
+}
+
+void BrowserBridgeRelayTests::batch_runsItsStepsInOrderOnItsTab() {
+  FakeExtension extension;
+  extension.reply_payload = QJsonObject{{QStringLiteral("ok"), true}};
+  extension.pages = {pageOfButtons({QStringLiteral("Next")})};
+  std::optional<QJsonObject> response;
+  QList<QJsonObject> notes;
+  QVERIFY(withAttachedControl({}, extension, [&](BrowserControl &control) {
+    McpCallContext context;
+    context.send_notification = [&notes](const QJsonObject &note) {
+      notes.append(note);
+    };
+    response = handleRequest(
+        batchCall(QJsonArray{step(QStringLiteral("browser_click"),
+                                  QJsonObject{{QStringLiteral("target"),
+                                               QStringLiteral("Next")}}),
+                             step(QStringLiteral("browser_press_key"),
+                                  QJsonObject{{QStringLiteral("keys"),
+                                               QStringLiteral("Enter")}}),
+                             step(QStringLiteral("browser_scroll"),
+                                  QJsonObject{{QStringLiteral("direction"),
+                                               QStringLiteral("down")}})},
+                  QJsonObject{{QStringLiteral("tab_id"), 1}}),
+        &control, {}, context);
+  }));
+  const QString text = textOf(response);
+  QVERIFY2(!failedCall(response), qPrintable(text));
+  QCOMPARE(sentCommands(extension),
+           QStringLiteral("snapshot click pressKey scroll"));
+  for (const QJsonObject &command : extension.commands) {
+    QCOMPARE(command.value(QStringLiteral("tab_id")).toInt(), 1);
+  }
+  QVERIFY2(text.contains(QStringLiteral("[1/3] browser_click")) &&
+               text.contains(QStringLiteral("target \"Next\" is button")) &&
+               text.contains(QStringLiteral("[3/3] browser_scroll")),
+           qPrintable(text));
+  // Progress counts the steps, and only ever upward.
+  QCOMPARE(notes.size(), 3);
+  for (qsizetype i = 0; i < notes.size(); ++i) {
+    const QJsonObject params =
+        notes.at(i).value(QStringLiteral("params")).toObject();
+    QCOMPARE(params.value(QStringLiteral("progress")).toInt(),
+             static_cast<int>(i) + 1);
+    QCOMPARE(params.value(QStringLiteral("total")).toInt(), 3);
+  }
+}
+
+void BrowserBridgeRelayTests::batch_stopsAtTheFirstStepThatFails() {
+  FakeExtension extension;
+  extension.reply_payload = QJsonObject{{QStringLiteral("ok"), true}};
+  extension.reply_error = QStringLiteral("No such key.");
+  extension.failing_cmd = QStringLiteral("pressKey");
+  std::optional<QJsonObject> response;
+  QVERIFY(withAttachedControl({}, extension, [&](BrowserControl &control) {
+    const QJsonObject down{
+        {QStringLiteral("direction"), QStringLiteral("down")}};
+    response = handleRequest(
+        batchCall(QJsonArray{step(QStringLiteral("browser_scroll"), down),
+                             step(QStringLiteral("browser_press_key"),
+                                  QJsonObject{{QStringLiteral("keys"),
+                                               QStringLiteral("Enter")}}),
+                             step(QStringLiteral("browser_scroll"), down)}),
+        &control);
+  }));
+  const QString text = textOf(response);
+  QVERIFY2(failedCall(response), qPrintable(text));
+  QCOMPARE(sentCommands(extension), QStringLiteral("scroll pressKey"));
+  QVERIFY2(text.contains(QStringLiteral("No such key.")) &&
+               text.contains(QStringLiteral(
+                   "Step 2 of 3 failed; the steps after it were not run")),
+           qPrintable(text));
+}
+
+void BrowserBridgeRelayTests::batch_holdsEveryStepToThePolicyBeforeAnyRuns() {
+  FakeExtension extension;
+  extension.reply_payload = QJsonObject{{QStringLiteral("ok"), true}};
+  const QJsonObject scroll =
+      step(QStringLiteral("browser_scroll"),
+           QJsonObject{{QStringLiteral("direction"), QStringLiteral("down")}});
+  McpServerPolicy denied;
+  denied.tool_filter = chrome_control_mcp::ToolFilterPolicy::parse(
+      QString(), QStringLiteral("browser_cookies"));
+  McpServerPolicy read_only;
+  read_only.read_only_profile = true;
+  McpServerPolicy one_origin;
+  one_origin.origin_policy = chrome_control_mcp::OriginPolicy::parse(
+      QStringLiteral("https://example.test"), QString());
+  struct Case {
+    QJsonArray steps;
+    McpServerPolicy policy;
+    QString says;
+  };
+  const QList<Case> refused{
+      {{scroll, step(QStringLiteral("browser_cookies"))},
+       denied,
+       QStringLiteral("blocked by server tool policy")},
+      {{scroll, step(QStringLiteral("browser_batch"))},
+       {},
+       QStringLiteral("cannot be a step")},
+      {{scroll, step(QStringLiteral("browser_update_apply"))},
+       {},
+       QStringLiteral("cannot be a step")},
+      {{scroll, step(QStringLiteral("browser_nope"))},
+       {},
+       QStringLiteral("cannot be a step")},
+      {{scroll, QStringLiteral("browser_scroll")},
+       {},
+       QStringLiteral("must be an object")},
+      {{}, {}, QStringLiteral("1 to 25")},
+  };
+  QStringList wrong;
+  std::optional<QJsonObject> locked;
+  std::optional<QJsonObject> elsewhere;
+  QString sent_by_refused;
+  QVERIFY(withAttachedControl({}, extension, [&](BrowserControl &control) {
+    for (const Case &one : refused) {
+      const auto response =
+          handleRequest(batchCall(one.steps), &control, one.policy);
+      const QString text = textOf(response);
+      if (!failedCall(response) || !text.contains(one.says) ||
+          !text.contains(QStringLiteral("No step was run"))) {
+        wrong << text;
+      }
+    }
+    locked = handleRequest(batchCall({scroll}), &control, read_only);
+    sent_by_refused = sentCommands(extension);
+    // An address the origin policy bars stops the batch where it stands, by
+    // the check a navigation of its own would meet.
+    elsewhere = handleRequest(
+        batchCall({scroll,
+                   step(QStringLiteral("browser_navigate"),
+                        QJsonObject{{QStringLiteral("url"),
+                                     QStringLiteral("https://other.test/")}}),
+                   scroll}),
+        &control, one_origin);
+  }));
+  QVERIFY2(wrong.isEmpty(), qPrintable(wrong.join(QLatin1Char('\n'))));
+  QVERIFY(locked.has_value() && locked->contains(QStringLiteral("error")));
+  QCOMPARE(sent_by_refused, QString());
+  QVERIFY2(failedCall(elsewhere), qPrintable(textOf(elsewhere)));
+  QCOMPARE(sentCommands(extension), QStringLiteral("scroll"));
+}
+
 void BrowserBridgeRelayTests::
     profiles_newTabGoesToTheOneNamedOrTheLastFocused() {
   ProfileExtension work;
@@ -1657,6 +1972,49 @@ void BrowserBridgeRelayTests::
               .contains(QStringLiteral("uploadChunk")));
   QVERIFY(!commandNames(clipboard_extension)
                .contains(QStringLiteral("uploadStage")));
+}
+
+// A node's number means something in the frame it was read in and in no other:
+// pieces that said only the number were for whatever the page has by it.
+void BrowserBridgeRelayTests::upload_sendsThePiecesToTheFrameOfTheRef() {
+  QTemporaryDir dir;
+  const QString path = uploadFile(dir, QStringLiteral("note.txt"), 100);
+  QVERIFY(!path.isEmpty());
+  const QString frame = QStringLiteral("4F1A");
+  FakeExtension extension;
+  extension.reply_payload = QJsonObject{
+      {QStringLiteral("url"), QStringLiteral("https://frame.test/")},
+      {QStringLiteral("title"), QStringLiteral("Upload")},
+      {QStringLiteral("frameId"), frame},
+      {QStringLiteral("nodes"),
+       QJsonArray{
+           QJsonObject{{QStringLiteral("backendNodeId"), 7},
+                       {QStringLiteral("role"), QStringLiteral("button")},
+                       {QStringLiteral("name"), QStringLiteral("Upload")},
+                       {QStringLiteral("interactable"), true}}}}};
+  ToolResult sent;
+  QVERIFY(withAttachedControl(
+      {.extension = thisVersion(), .installed = thisVersion()}, extension,
+      [&](BrowserControl &control) {
+        (void)control.invoke(QStringLiteral("browser_snapshot"),
+                             {{QStringLiteral("tab_id"), 1},
+                              {QStringLiteral("frame_id"), frame}});
+        sent = control.invoke(QStringLiteral("browser_upload"),
+                              {{QStringLiteral("ref"), QStringLiteral("e1")},
+                               {QStringLiteral("paths"), QJsonArray{path}}});
+      }));
+  QVERIFY2(!sent.is_error, qPrintable(sent.text));
+  int seen = 0;
+  for (const QJsonObject &command : extension.commands) {
+    const QString name = command.value(QStringLiteral("cmd")).toString();
+    if (name == QLatin1String("uploadStage") ||
+        name == QLatin1String("upload")) {
+      ++seen;
+      QCOMPARE(command.value(QStringLiteral("backendNodeId")).toInt(), 7);
+      QCOMPARE(command.value(QStringLiteral("frame_id")).toString(), frame);
+    }
+  }
+  QCOMPARE(seen, 2);
 }
 
 void BrowserBridgeRelayTests::

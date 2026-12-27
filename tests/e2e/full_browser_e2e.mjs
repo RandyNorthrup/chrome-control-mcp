@@ -50,6 +50,7 @@ const EXPECTED_TOOLS = [
   "browser_select",
   "browser_set_value",
   "browser_fill_form",
+  "browser_batch",
   "browser_media",
   "browser_tabs",
   "browser_select_tab",
@@ -72,6 +73,7 @@ const EXPECTED_TOOLS = [
   "browser_cookies",
   "browser_download",
   "browser_http_auth",
+  "browser_route",
   "browser_js_click",
   "browser_upload",
   "browser_console",
@@ -553,6 +555,23 @@ async function main() {
     );
     assert.equal(formFilled.filled, 2);
     assert.equal(typeof formFilled.changes.dom, "string");
+    // Two steps in one call: the second reads back what the first set, so each step's own answer
+    // must be there, in order. targets_batch_e2e.mjs has what happens when a step fails.
+    const batched = await runTool(
+      "browser_batch",
+      {
+        steps: [
+          {
+            tool: "browser_set_value",
+            arguments: { ref: rangeRef, value: "73" },
+          },
+          { tool: "browser_get_value", arguments: { ref: rangeRef } },
+        ],
+      },
+      "set a range and read it back in one call",
+    );
+    const answers = batched.content.map((block) => block.text).join("\n");
+    assert.match(answers, /browser_set_value[\s\S]*browser_get_value[\s\S]*73/);
 
     // A real file, from this machine's disk, into the page's own file input. The page reports
     // back what IT received, so the check is the page's view of the bytes rather than the
@@ -1534,6 +1553,26 @@ async function main() {
     );
 
     await runTool(
+      "browser_route",
+      { action: "block", url: `${fixture.origin}/page2` },
+      "block one address",
+    );
+    const refusedPage = await client.request("tools/call", {
+      name: "browser_navigate",
+      arguments: { url: `${fixture.origin}/page2` },
+    });
+    assert.equal(refusedPage.isError, true, "a blocked address does not load");
+    await runTool("browser_route", { action: "clear" }, "unblock it");
+    const unblocked = jsonContent(
+      await runTool(
+        "browser_navigate",
+        { url: `${fixture.origin}/page2` },
+        "navigate to it once unblocked",
+      ),
+    );
+    assertIncludes(unblocked.url, "/page2", "Unblocked URL");
+
+    await runTool(
       "browser_new_tab",
       { url: `${fixture.origin}/page2?group=one` },
       "open first group tab",
@@ -1575,7 +1614,7 @@ async function main() {
 
     const selectListing = await tabs("list tabs before selection");
     const primaryFixture = selectListing.tabs.find(
-      (tab) => tab.url === `${fixture.origin}/protected`,
+      (tab) => tab.url === `${fixture.origin}/page2`,
     );
     assert.ok(primaryFixture, "Primary fixture tab missing before selection");
     const selectedTab = jsonContent(

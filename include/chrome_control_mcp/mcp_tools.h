@@ -19,12 +19,15 @@ namespace chrome_control_mcp {
 /// transport sets the MCP `isError` flag rather than pretending success.
 /// `image_base64` (with `image_mime`) is an optional binary image -- a browser
 /// screenshot -- returned as an MCP `image` content block instead of a base64
-/// blob buried in text; empty means the result is text only.
+/// blob buried in text; empty means the result is text only. `note` is what the
+/// server adds about the call itself, sent as a text block of its own so that
+/// `text` stays the JSON it was.
 struct ToolResult {
   QString text;
   bool is_error{false};
   QString image_base64;
   QString image_mime;
+  QString note{};
 };
 
 /// The static tool catalog returned by `tools/list`: one object per tool with
@@ -42,6 +45,13 @@ struct ToolResult {
 /// invokeTool's own browser_extension_status, which has no connection to ask,
 /// is this with an empty @p running, which leaves the field out.
 [[nodiscard]] ToolResult browserExtensionStatus(const QJsonObject &running);
+
+/// The tool that runs several others in one call. It is answered by the MCP
+/// layer (mcp_dispatch.cpp), which holds each step to the policy that applies
+/// to it alone.
+inline constexpr QLatin1StringView kBatchTool{"browser_batch"};
+/// The most steps one batch takes.
+inline constexpr int kMaxBatchSteps = 25;
 
 /// Server identity for `initialize.serverInfo`.
 [[nodiscard]] QString serverName();

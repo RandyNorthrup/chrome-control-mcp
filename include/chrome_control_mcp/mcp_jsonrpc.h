@@ -16,12 +16,18 @@
 /// @brief Model Context Protocol JSON-RPC 2.0 framing and validation.
 namespace chrome_control_mcp::mcp {
 
-/// Latest MCP protocol revision this server speaks.
-inline constexpr char kProtocolVersion[] = "2025-06-18";
+/// Latest MCP protocol revision `initialize` can settle on.
+inline constexpr char kProtocolVersion[] = "2025-11-25";
 
-/// All MCP protocol revisions this server negotiates (newest first).
-inline constexpr std::array<std::string_view, 3> kSupportedProtocolVersions{
-    "2025-06-18", "2025-03-26", "2024-11-05"};
+/// All MCP protocol revisions `initialize` negotiates (newest first).
+inline constexpr std::array<std::string_view, 4> kSupportedProtocolVersions{
+    "2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"};
+
+/// The revisions without a handshake: every request names its own in `_meta`,
+/// and is answered on its own terms. Both kinds are served at once, each
+/// request by what it says of itself.
+inline constexpr std::array<std::string_view, 1> kStatelessProtocolVersions{
+    "2026-07-28"};
 
 /// Hard ceiling on a single newline-delimited JSON-RPC message. The stdio
 /// transports already bound their own reads, but this fails closed for every

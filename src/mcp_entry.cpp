@@ -348,13 +348,18 @@ bool serveRequests(const std::shared_ptr<BrowserControl> &browser,
     // request runs on this thread.
     McpCallContext call_ctx;
     call_ctx.cancelled = cancel_flag;
-    call_ctx.send_notification = [state](const QJsonObject &notification) {
-      if (!writeResponseLocked(*state, notification)) {
-        const std::lock_guard<std::mutex> lock(state->mutex);
-        state->stop_requested = true;
-        state->cv.notify_all();
-      }
-    };
+    call_ctx.send_notification =
+        [state, cancel_flag](const QJsonObject &notification) {
+          // A canceled request is not heard of again (MCP cancellation, stdio).
+          if (cancel_flag->load(std::memory_order_acquire)) {
+            return;
+          }
+          if (!writeResponseLocked(*state, notification)) {
+            const std::lock_guard<std::mutex> lock(state->mutex);
+            state->stop_requested = true;
+            state->cv.notify_all();
+          }
+        };
 
     const std::optional<QJsonObject> response =
         handleRequest(msg, browser.get(), policy, call_ctx);

@@ -64,6 +64,37 @@ export const STRUCTURAL_ROLES = new Set([
 // Hard caps so a hostile or enormous page cannot blow up the worker or the frame.
 export const MAX_CAPTURE_NODES = 2000;
 
+// How many a search may look through. A snapshot is text for a model to read, so it is kept
+// short; a search returns a handful of matches whatever it looked at, and one that stops at the
+// snapshot's cap reports a button that is on the page as not being there.
+export const MAX_SEARCH_NODES = 50000;
+
+// Out-of-process iframes captured along with the page that holds them: how many, how deeply
+// nested, the smallest box worth a capture (tracking frames are 0 or 1 px, and an <iframe> has a
+// border of 2 px a side unless told otherwise), and how long one may
+// take before the page is reported without it.
+export const MAX_INLINE_FRAMES = 20;
+export const MAX_INLINE_FRAME_DEPTH = 4;
+export const MIN_INLINE_FRAME_PX = 10;
+export const INLINE_FRAME_CAPTURE_MS = 1500;
+// The same for one that has not answered since it was last given that long.
+export const SILENT_FRAME_CAPTURE_MS = 100;
+
+// The computed styles a capture asks DOMSnapshot for, in the order every styles array has them:
+// the cursor says what the page wired to the pointer, and the rest say whether a person looking
+// at the page can see its text.
+export const SNAPSHOT_STYLES = [
+  "cursor",
+  "opacity",
+  "font-size",
+  "color",
+  "background-color",
+  "background-image",
+  "clip-path",
+  "overflow-y",
+  "color-scheme",
+];
+
 export const MAX_READ_CHARS = 200000;
 
 // What one read returns when the caller names no size: a page at a time, under the size at

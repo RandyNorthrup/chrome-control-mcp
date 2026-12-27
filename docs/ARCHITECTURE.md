@@ -185,7 +185,7 @@ Several agents can share one server -- sub-agents, parallel tasks of one client 
 cannot tell them apart, because they arrive over one MCP connection. So the tab is addressed per
 call: every tab-scoped tool takes `tab_id`, and every element ref is bound to the tab its snapshot
 came from and is never reused. An agent that names itself (`agent`) gets its own tab group and
-colour. One server still carries one command at a time, so agents behind it are isolated from each
+color. One server still carries one command at a time, so agents behind it are isolated from each
 other, not concurrent; separate servers run in parallel.
 
 Tabs are let go of when the agent calls `browser_release`, when its server exits, and -- partly --
@@ -292,16 +292,16 @@ Every held tab is marked, not only the one being driven: it sits in its agent's 
 page carries a frame, a badge and an agent cursor, and the toolbar icon shows an `AI` badge for that
 tab. Clicking the toolbar icon opens the extension popup (`popup.html` / `popup.js`) displaying live
 connection status, active clients, held tabs, managed policy summary, a pause toggle, and one-click
-release controls. The group, frame, badge and toolbar badge share one colour -- a colour no other
+release controls. The group, frame, badge and toolbar badge share one color -- a color no other
 live group has -- and the group and badge share one name: `AI · <agent>`, `AI · <client>`, or
-`AI CONTROL`. A session stood down for idleness loses the frame and badge, and its groups turn grey.
+`AI CONTROL`. A session stood down for idleness loses the frame and badge, and its groups turn gray.
 
 The frame, badge and cursor are registered with `Page.addScriptToEvaluateOnNewDocument`, so each new
 document draws them as it is created. They are built node by node, never through `innerHTML`, so a
 page that enforces Trusted Types draws them too and nothing lands in the page's console. They use
 `pointer-events: none`, so they do not intercept page input or hit testing, and the overlay subtree
 is `aria-hidden`, so it does not contaminate the assistant-facing accessibility snapshot. When a
-tab's debugger attachment has already ended -- the user cancelled Chrome's debugging bar or opened
+tab's debugger attachment has already ended -- the user canceled Chrome's debugging bar or opened
 DevTools -- the overlay is removed through `chrome.scripting` instead.
 
 ## Repository layout

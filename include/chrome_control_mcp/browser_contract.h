@@ -50,6 +50,7 @@ struct SnapshotLine {
   bool interactable{false};
   bool editable{false};
   bool offscreen{false};
+  bool invisible{false};
 };
 
 /// One live element ref in the session's O(1) index, replacing repeated
@@ -60,6 +61,10 @@ struct RefEntry {
   QString name;
   qint64 tab_id{0};
   QString frame_id;
+  // Which document of that frame it is in, for a frame of another site: such a
+  // frame keeps its id when it navigates, and its new page can use the same
+  // node ids again. Empty when the extension did not say.
+  QString frame_document;
   bool has_tab_id{false};
   bool tab_id_valid{true};
 };
@@ -69,10 +74,21 @@ using RefIndexMap = QHash<QString, RefEntry>;
 /// Controls optional outputs of renderSnapshot() so callers like browser_find
 /// or BrowserBridgeSession can skip building unused outline strings or
 /// QJsonObject ref_index maps on the hot path.
+///
+/// `max_nodes` is how many records may become lines (0 for the snapshot's own
+/// cap): a search looks through more of a page than a snapshot shows.
+/// `frame_refs` carries the refs already issued to the nodes of each inline
+/// frame, by frame id, as `carried_by_backend` does for the capture itself.
 struct SnapshotRenderOptions {
   bool build_outline{true};
   bool build_json_ref_index{true};
+  int max_nodes{0};
+  QHash<QString, QHash<qint64, QString>> frame_refs{};
 };
+
+/// How many records of a page a search looks through; the extension is asked
+/// for as many.
+inline constexpr int kMaxSearchNodes = 50'000;
 
 /// The rendered view of one DOM capture, ready for the model.
 ///
@@ -88,7 +104,7 @@ struct SnapshotRenderOptions {
 /// first_new_ref. `lines` are the outline's lines as data, `notes` the
 /// truncation and omitted-frame lines that close it, and `positions` whether
 /// the capture said where the viewport is (an extension older than 1.12.0 does
-/// not).
+/// not). `truncated` is whether part of the page was left out for its size.
 struct SnapshotView {
   QString url;
   QString title;
@@ -101,6 +117,7 @@ struct SnapshotView {
   QVector<SnapshotLine> lines;
   QString notes;
   bool positions{false};
+  bool truncated{false};
 };
 
 /// What part of a snapshot to show: the subtree under `ref`, `depth` levels
@@ -111,6 +128,9 @@ struct OutlineOptions {
   int depth{-1};
   QString filter;
   int max_chars{0};
+  /// Only what differs from the last capture of the tab (outlineChanges); the
+  /// other options are for when there is none, or too much does.
+  bool changes{false};
   [[nodiscard]] bool any() const {
     return !ref.isEmpty() || depth >= 0 || !filter.isEmpty() || max_chars > 0;
   }
@@ -128,6 +148,22 @@ struct Outline {
   QString error;
 };
 
+/// A capture's lines, kept to say later what has changed since: `truncated`
+/// when the page went on past them.
+struct CapturedLines {
+  QVector<SnapshotLine> lines;
+  QString frame_id;
+  bool truncated{false};
+};
+
+/// What @p after shows that @p before did not, and what it no longer shows: a
+/// count, then the lines, each run under the element that holds it. A new line
+/// is marked +, one that says something else about the same element ~, and one
+/// that is gone -, with how many went inside it. Nothing when so much differs
+/// that the outline itself says it better.
+[[nodiscard]] std::optional<QString> outlineChanges(const CapturedLines &before,
+                                                    const CapturedLines &after);
+
 /// What browser_find looks for: `text` (literal words; with `natural`, a
 /// phrase whose role words become a role filter), `queries` (1-10 natural
 /// phrases searched against one capture), or a `regex`, optionally within one
@@ -141,6 +177,36 @@ struct FindQuery {
   int max_results{10};
   bool include_href{false};
 };
+
+/// Whether @p tool works on one tab, and so takes a tab_id.
+[[nodiscard]] bool toolTakesTab(const QString &tool);
+
+/// How the error of resolveTarget() starts when nothing on the page matches,
+/// as opposed to too much: the page may still be drawing it.
+inline constexpr QLatin1StringView kNoTargetMatch{"No element matches target "};
+
+/// The elements a call names by description rather than by ref: `target` on
+/// the tools that act on or inspect one element, `to_target` on browser_drag,
+/// and `target` / `submit_target` in browser_fill_form. `phrases` are what to
+/// look for, in the order withTargetRefs() expects the refs back; `error` says
+/// what is wrong when both a ref and a target are given, or one is no string.
+struct TargetPhrases {
+  QStringList phrases;
+  QString error;
+};
+[[nodiscard]] TargetPhrases targetPhrases(const QString &tool,
+                                          const QJsonObject &arguments);
+
+/// @p arguments with each target replaced by the ref found for it.
+[[nodiscard]] QJsonObject withTargetRefs(const QJsonObject &arguments,
+                                         const QStringList &refs);
+
+/// The one element @p phrase names in @p view, matched as browser_find's
+/// `query` matches. Empty with @p error set when nothing matches well enough,
+/// or when several do equally: acting on a guess is worse than asking, so the
+/// error lists the candidates with their refs.
+[[nodiscard]] QString resolveTarget(const SnapshotView &view,
+                                    const QString &phrase, QString *error);
 
 /// Which part of a page browser_read returns: `max_chars` characters from
 /// `offset`, and whether it asked for one element or the main content
