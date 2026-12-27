@@ -1144,11 +1144,12 @@ ToolResult BrowserControl::deliverUpload(quint64 id, const QString &name,
   // file opened then. A path is looked up again by Chrome, and could by then
   // lead out of them.
   const auto known = known_.find(id);
-  if (!roots.isEmpty() || known == known_.end() ||
-      !known->second.opens_files.has_value()) {
+  const std::optional<bool> opens_files =
+      known == known_.end() ? std::nullopt : known->second.opens_files;
+  if (!roots.isEmpty() || !opens_files.has_value()) {
     return uploadInPieces(id, name, arguments, plan);
   }
-  if (*known->second.opens_files) {
+  if (*opens_files) {
     std::optional<ToolResult> done = uploadByPath(id, name, arguments, plan);
     return done.has_value() ? *std::move(done)
                             : uploadInPieces(id, name, arguments, plan);
