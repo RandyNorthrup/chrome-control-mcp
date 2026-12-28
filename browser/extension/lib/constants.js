@@ -547,6 +547,12 @@ export const MAX_NETWORK_ENTRIES = 200;
 
 export const MAX_PENDING_REQUESTS = 500;
 
+// Of how many frames in the page's process the requests from before the attachment are asked for, and how
+// long whoever wants to see them waits for the answers. A page that is free answers in a few milliseconds.
+export const MAX_EARLIER_FRAMES = 20;
+
+export const EARLIER_REQUESTS_MS = 1000;
+
 export const MAX_ENTRY_TEXT_CHARS = 512;
 
 export const MAX_ENTRY_URL_CHARS = 512;

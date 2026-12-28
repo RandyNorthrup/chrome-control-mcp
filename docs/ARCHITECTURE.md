@@ -307,6 +307,10 @@ ID. There is no private key, package signing, browser-store dependency, or enter
   no records. With `snapshot: true` the extension waits for the counter to go quiet, captures a
   snapshot and returns it with the document generation it was taken in; the bridge installs its refs
   through the same path as `browser_snapshot`, and only when that generation is the reply's.
+- A tab is attached to as soon as it is held, which for a new one is while it loads. The commands that have
+  Chrome tell of dialogs, requests and the console go right behind the attachment, without waiting to hear that
+  it was made, and every event counts from then on. The requests from before are read from each document's own
+  performance timeline, in an isolated world, and matched by address and time with those the debugger told of.
 - `browser_snapshot`'s `if_changed` is answered by the bridge: it keeps a digest of each tab's last
   outline as shown, with the options it was shown under, and marks refs new since that snapshot.
 - `browser_click_at`, `browser_hover` and `browser_drag`'s x/y are pixels of the latest view, bound

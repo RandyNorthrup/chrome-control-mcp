@@ -195,6 +195,9 @@ export async function open(root, options = {}) {
   const run = (doc, expression) => {
     const small = doc.box && (doc.box[2] < 10 || doc.box[3] < 10);
     asked.push([doc.id, expression]);
+    if (expression.includes("earlierRequestsFn")) {
+      return JSON.stringify({ url: doc.url, whole: true, made: [] });
+    }
     if (expression.includes("devicePixelRatio")) {
       const counted = { count: doc.changes, styleCount: 0 };
       const view = { dpr: 1, sx: 0, sy: 0, iw: 1000, ih: 700 };

@@ -661,11 +661,19 @@ throws whenever it likes.
 Read it when an action appeared to do nothing. A click that changed nothing usually threw, and
 until this existed nothing in the toolset could see that.
 
-`browser_network` reports the requests the page made since the session attached to that tab: method,
-URL, resource type, status, MIME type, and the milliseconds until the response arrived. A request
+`browser_network` reports the requests the page made: method, URL, resource type, status, MIME type, and
+the milliseconds until the response arrived. A request
 that never got a response carries the browser's error text instead of a status, because a transport
 failure has no status and reporting `0` would read as a server answering `0`. `failed_only: true`
 narrows to failures and `4xx`/`5xx`.
+
+Chrome tells of a request as it is made, to whoever is attached to the tab, and never again. A tab the
+session opens is attached to while its page loads, so little escapes; what did, and all that a tab taken over
+later had asked for, is in the page's own account of its loading and comes from there, with `earlier: true`.
+Such an entry has no `request_id`, so no headers or body, and no method; no status when the server of another
+site keeps that to itself; of a redirect it has only where it ended; and one whose answer the page never
+read is not in that account at all. A request that was under way at the time has `earlier` and everything but
+the method, and is of type `Other` if the page never read the answer. `browser_wait_for` with `response_url` finds them as well.
 
 A redirect is two hops under one request id, and both are logged: the hop that redirected carries
 its own status (302) and `redirected_to`, and the request it landed on is its own entry. Without
@@ -693,9 +701,9 @@ what the server took, not what the body cost to stream.
 
 Requests of a frame from another site carry its `frame_id`. They are not part of what
 `browser_wait_for` `network_idle` waits for, since an advertisement can go on asking for ever, and when
-there are too many entries they make way before the page's own. Chrome reports them from the moment the
-frame is attached to, so the first few can be missing unless a `browser_route` rule is in place, which
-holds the frame until it is.
+there are too many entries they make way before the page's own. Such a frame is attached to as it comes, and
+its first few can be `earlier` ones too, unless a `browser_route` rule is in place, which holds the frame
+until it is.
 
 Both are per-tab rings with a hard cap, because every field in them is written by the site. Each
 reply says what it left out in two different senses, and they mean different things:
@@ -761,8 +769,9 @@ break it and the first three, by selector and in words; `rule: "image-alt"` list
   `frames_not_checked` counts those that gave no answer. Selectors of an element in a frame go with `in_frame`.
 - **The extension asks the site for robots.txt**, without cookies. Nothing else is asked of anyone, and nothing of
   the page leaves the computer.
-- The security headers come with the page, so `not_checked` says when it was loaded before the session
-  attached to the tab. `browser_reload` first, then.
+- The security headers come with the page, so `not_checked` says when it had come before the session
+  was attached to the tab, as it can in a new one when the server is on the same computer. `browser_reload`
+  first, then.
 - Speed is `browser_performance`'s. What a page looks like on a phone is audited after `browser_emulate`.
 
 An audit finds what a program can: 57% of WCAG issues on average, by the word of axe-core's makers. It can tell
