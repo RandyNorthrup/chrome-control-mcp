@@ -52,6 +52,12 @@ export function domChangesFn() {
     characterData: true,
   };
   let observer = null;
+  // Not by `children`: that is an object of its own, which the page would then have for each element.
+  const pushChildren = (parent, stack) => {
+    for (let c = parent.firstElementChild; c; c = c.nextElementSibling) {
+      stack.push(c);
+    }
+  };
   const observeShadowIn = (node, budget) => {
     if (!node || budget.left <= 0 || isOurs(node)) {
       return;
@@ -60,20 +66,12 @@ export function domChangesFn() {
     while (stack.length > 0 && budget.left > 0) {
       const cur = stack.pop();
       budget.left -= 1;
-      if (cur && cur.shadowRoot && !observedRoots.has(cur.shadowRoot)) {
+      if (cur.shadowRoot && !observedRoots.has(cur.shadowRoot)) {
         observedRoots.add(cur.shadowRoot);
         observer.observe(cur.shadowRoot, obsOpts);
-        if (cur.shadowRoot.children) {
-          for (let i = 0; i < cur.shadowRoot.children.length; i += 1) {
-            stack.push(cur.shadowRoot.children[i]);
-          }
-        }
+        pushChildren(cur.shadowRoot, stack);
       }
-      if (cur && cur.children) {
-        for (let i = 0; i < cur.children.length; i += 1) {
-          stack.push(cur.children[i]);
-        }
-      }
+      pushChildren(cur, stack);
     }
   };
   observer = new MutationObserver((records) => {

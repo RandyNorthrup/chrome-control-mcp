@@ -23,6 +23,8 @@ import {
   MAX_LIST_TABS,
   MAX_MEDIA_NODES,
   MAX_NETWORK_BODY_CHARS,
+  MAX_EARLIER_FRAMES,
+  EARLIER_REQUESTS_MS,
   MAX_NETWORK_ENTRIES,
   MAX_PDF_BASE64,
   MAX_PENDING_REQUESTS,
@@ -107,6 +109,13 @@ import {
   MAX_AUDIT_ERROR_CHARS,
   MAX_HEARD_ISSUES,
   MAX_KEPT_DOCUMENTS,
+  COUNTING_MS,
+  DETACHED_MS,
+  MAX_COUNTED_FRAMES,
+  MAX_COUNTED_HEAP_BYTES,
+  MAX_COUNTED_KINDS,
+  MEMORY_LIMIT,
+  MEMORY_NAME_CHARS,
 } from "./lib/constants.js";
 import {
   areaPictureFn,
@@ -155,6 +164,14 @@ import {
   whollyInViewFn,
 } from "./lib/dom_scripts.js";
 import {
+  SAME_REQUEST_MS,
+  earlierRequestsFn,
+  missedRequests,
+  eventTime,
+  requestedAt,
+  toldByDocument,
+} from "./lib/earlier_requests.js";
+import {
   boundedCount,
   boundedMs,
   clickCountOf,
@@ -172,6 +189,17 @@ import {
   scrollDirection,
   scrollEdge,
 } from "./lib/input_keys.js";
+import {
+  COUNTING_TOOLS,
+  areBuiltIn,
+  countKindsFn,
+  detachedTreesFn,
+  listKindsFn,
+  memoryReport,
+  mergedTallies,
+  mergedTrees,
+  readKinds,
+} from "./lib/page_memory.js";
 import {
   base64ToBytes,
   bytesToBase64,
@@ -514,6 +542,15 @@ function setBounded(map, key, value, most) {
   map.set(key, value);
 }
 
+// Those of @p entries that a request of the frame @p frameId can be among: another document may well ask for
+// the same thing at the same time.
+function requestsOfFrame(entries, frameId) {
+  return entries.filter((entry) => {
+    const { frameId: owner = "" } = RECORDED_OF.get(entry) || {};
+    return !owner || !frameId || owner === frameId;
+  });
+}
+
 function recordNetwork(tab, entry, of, detail = null, requestId = undefined) {
   RECORDED_OF.set(entry, of);
   const how = tab.routedRequests.get(requestId);
@@ -522,10 +559,21 @@ function recordNetwork(tab, entry, of, detail = null, requestId = undefined) {
     entry.routed = how;
     tab.routedRequests.delete(requestId);
   }
+  const told =
+    tab.earlier.known.size > 0 &&
+    toldByDocument(entry, requestsOfFrame(tab.networkEntries, of.frameId));
+  if (told) {
+    tab.networkEntries = without(tab.networkEntries, [told]);
+    entry.type = entry.type === "Other" ? told.type : entry.type;
+  }
   tab.networkEntries.push(entry);
   if (detail && entry.request_id) {
     tab.networkDetails.set(entry.request_id, detail);
   }
+  keepNetworkBounded(tab);
+}
+
+function keepNetworkBounded(tab) {
   const kept = framesDroppedFirst(tab.networkEntries, MAX_NETWORK_ENTRIES);
   if (kept.length < tab.networkEntries.length) {
     tab.networkDropped += tab.networkEntries.length - kept.length;
@@ -828,6 +876,8 @@ function makeTabState(tabId, origin) {
     // The trace being taken for browser_performance, { ended, end, frames, seen }: a promise of what Chrome
     // says of it when it stops, what settles that, the hold on the tab's frames, and what else was seen.
     trace: null,
+    // What the last look at the page's memory found, of which document (see lookAtMemory).
+    memoryLook: null,
     // The script that draws the control presence into each new document, as Chrome numbers it.
     presenceScript: "",
 
@@ -909,6 +959,12 @@ function makeTabState(tabId, origin) {
     // audit looks at; and what Chrome tells of the page's issues while it is asked for them.
     documentHeaders: new Map(),
     issuesHeard: null,
+    // Since when Chrome tells of the page's requests; and of those its documents made before, which are
+    // in the log, whether there may be more, and the reading of them that is under way.
+    watchedSince: 0,
+    earlier: { known: new Set(), due: false, reading: null, late: null },
+    // How far apart the clock of the debugger's events and that of documents are (see eventTime).
+    networkClock: {},
 
     // Timestamp when the last action command started on this tab, letting
     // browser_wait_for(response_url) match responses triggered by the preceding action
@@ -1045,17 +1101,15 @@ function attachedHolderOf(tabId) {
   return held && held.tab.attached ? held : null;
 }
 
-// The events that count while an attachment is still being made. Chrome reports the frames of
-// other sites and the script contexts a page already has during it and never again; and a request
-// held for a rule then would be held for good if nobody answered it.
-const ATTACHING_EVENTS = /^(?:Target\.|Fetch\.|Runtime\.executionContext)/;
-
 // What Chrome has kept of what a page said before: it tells that during the attachment, once more.
 const KEPT_EVENTS =
   /^(?:Runtime\.(?:consoleAPICalled|exceptionThrown)|Log\.entryAdded)$/;
 const MAX_KEPT_EVENTS = 2000;
 
-// The same, counting an attachment still being made (see ATTACHING_EVENTS).
+// The same, counting an attachment still being made. Chrome reports the frames of other sites and the
+// script contexts a page already has during it and never again; a request held for a rule then, or a
+// dialog, would hold the page for good if nobody answered; and a page that is loading asks for most of
+// what it needs in that time.
 function attachingHolderOf(tabId) {
   const held = holderOf(tabId);
   return held && (held.tab.attached || held.tab.attaching) ? held : null;
@@ -3060,7 +3114,28 @@ const OBSERVING_COMMANDS = new Set([
   "box",
   "screenshot",
   "waitFor",
+  "audit",
 ]);
+
+// Commands that set up what comes and do nothing on the page themselves: they leave an armed dialog answer
+// to the action it was given for as well.
+const PREPARING_COMMANDS = new Set([
+  "emulate",
+  "httpAuth",
+  "print",
+  "recordStart",
+  "route",
+]);
+
+function spendsDialogAnswer(cmd, args) {
+  const watching =
+    cmd === "performance" && args && args.action && args.action !== "load";
+  return !(
+    OBSERVING_COMMANDS.has(cmd) ||
+    PREPARING_COMMANDS.has(cmd) ||
+    watching
+  );
+}
 
 // Those of them that say how the page is, and so look once it is as the last scroll left it.
 const LOOKING_COMMANDS = new Set([
@@ -4017,7 +4092,7 @@ async function dispatchCommand(session, cmd, args) {
     tab && cmd !== "dialog" && cmd !== "uploadStage"
       ? tab.pendingDialogPolicy
       : null;
-  const spendsDialogArm = !OBSERVING_COMMANDS.has(cmd);
+  const spendsDialogArm = spendsDialogAnswer(cmd, args);
   // Expose the arm to the dialog handler only for the duration of this dispatch, so a dialog the
   // page fires on its own schedule (between tool calls, or while the agent looks) cannot consume
   // it. Waiting is the exception: a dialog on a timer is one an agent arms for and waits out.
@@ -7025,16 +7100,16 @@ async function releaseCdpObjects(session) {
   }
 }
 
-async function enableChildFrameDomains(tabId, sessionId) {
+async function enableChildFrameDomains(tabId, sessionId, watched) {
   if (!sessionId) {
     return;
   }
   const changesShim = domChangesScript();
   await Promise.all([
-    sendCdp(tabId, "DOM.enable", {}, sessionId).catch(() => {}),
+    sendCdp(tabId, "Network.enable", {}, sessionId).then(watched, () => {}),
     sendCdp(tabId, "Page.enable", {}, sessionId).catch(() => {}),
+    sendCdp(tabId, "DOM.enable", {}, sessionId).catch(() => {}),
     sendCdp(tabId, "Runtime.enable", {}, sessionId).catch(() => {}),
-    sendCdp(tabId, "Network.enable", {}, sessionId).catch(() => {}),
     // Each process of a tab decides for itself whether the page has the focus. One that finds out
     // with the first press takes the focus for the page as a whole, and with two at it, one field
     // in seven lost what a click had just given it.
@@ -7099,23 +7174,29 @@ function unlessSilent(error) {
 
 // The script context of a frame's own document, which for a frame that shares a process is not the
 // one its session speaks for, in a world of ours: the page's scripts cannot reach in.
-async function frameWorld(tab, frame) {
+async function frameWorld(tab, frame, aside = false) {
   const known = [...tab.contexts.values()].find(
     (context) =>
       context.name === READ_WORLD &&
       context.frameId === frame.frameId &&
       context.sessionId === (frame.sessionId || ""),
   );
-  return known ? known.id : await makeWorld(tab, frame);
+  return known ? known.id : await makeWorld(tab, frame, READ_WORLD, aside);
 }
 
 // The same, of @p frame itself: Chrome gives the world there is, if there is one.
-async function makeWorld(tab, { frameId, sessionId }, worldName = READ_WORLD) {
+async function makeWorld(
+  tab,
+  { frameId, sessionId },
+  worldName = READ_WORLD,
+  aside = false,
+) {
   const world = await sendCdp(
     tab.id,
     "Page.createIsolatedWorld",
     { frameId, worldName },
     sessionId,
+    aside,
   ).catch(unlessSilent);
   if (!world || typeof world.executionContextId !== "number") {
     throw transientReadError(
@@ -7765,29 +7846,40 @@ async function scrollFrameOwnerIntoView(turn, frameId) {
 // accessibility tree while the page loads and whenever it changes, which doubles the time a page of
 // ten thousand elements takes to load. Asked for a tree without that, it makes one then and keeps it
 // for the document. So nothing here may use the few of its commands that do need it enabled.
-async function enableSessionDomains(session, state) {
+// Asks Chrome to tell of the page: required, any failure ends the attachment. What it tells is counted as
+// it comes (see attachingHolderOf). Runtime carries console calls and uncaught exceptions; Log carries
+// browser-level diagnostics (blocked mixed-content, CSP violations, failed subresources). Both are
+// read-only.
+async function askForEvents(state) {
   const tabId = state.id;
   state.networkInstrumented = false;
   state.mainFrameId = "";
+  state.pageUrl = "";
   state.itself.tree = null;
-  // Wave 1: required CDP domains enabled in parallel (any failure aborts attach).
-  // Runtime carries console calls and uncaught exceptions; Log carries browser-level
-  // diagnostics (blocked mixed-content, CSP violations, failed subresources). Both are read-only.
+  // Before Chrome tells of any: a page that is loading makes them from here on.
+  state.inflightRequests.clear();
+  state.keptEvents = [];
   await Promise.all([
-    sendCdp(tabId, "DOM.enable"),
     sendCdp(tabId, "Page.enable"),
-    sendCdp(tabId, "Network.enable"),
+    sendCdp(tabId, "Network.enable").then(() => {
+      state.watchedSince = Date.now();
+    }),
+    sendCdp(tabId, "DOM.enable"),
     sendCdp(tabId, "Runtime.enable"),
     sendCdp(tabId, "Log.enable"),
     // Which frame is the page itself: later on it may be too busy to say.
     outermostFrame(state, ""),
   ]);
   state.networkInstrumented = true;
-  state.inflightRequests.clear();
   state.lastNetworkActivityMs = Date.now();
+}
+
+async function enableSessionDomains(session, state) {
+  const tabId = state.id;
   const { url } = await chrome.tabs.get(tabId);
-  state.pageUrl = typeof url === "string" ? url : "";
-  // Wave 2: optional focus emulation, bindings, init scripts, and current-document installs in
+  // Unless the page went somewhere meanwhile, and said where.
+  state.pageUrl ||= typeof url === "string" ? url : "";
+  // Optional: focus emulation, bindings, init scripts, and current-document installs in
   // parallel (10 independent CDP calls -> 1 round-trip wave).
   const pickerShim = filePickerShimScript();
   const clipboardShim = clipboardStandInScript();
@@ -7862,9 +7954,11 @@ async function ensureAttached(session, tabId) {
     // One attach per tab at a time: a command and a background attach for the same tab share it
     // rather than racing into "Another debugger is already attached".
     if (!state.attaching) {
-      state.attaching = attachTab(session, state).finally(() => {
-        state.attaching = null;
-      });
+      state.attaching = Promise.resolve()
+        .then(() => attachTab(session, state)) // which is to be known of when the first event comes
+        .finally(() => {
+          state.attaching = null;
+        });
     }
     await state.attaching;
   }
@@ -7881,8 +7975,20 @@ async function ensureAttached(session, tabId) {
 
 async function attachTab(session, state) {
   const tabId = state.id;
+  let told = null;
+  // The first commands go right behind the attachment, not once it is known to have been made. From then
+  // on Chrome shows the dialogs of a tab nobody looks at as well, and only a debugger that listens by the
+  // time one opens is told of it and can answer it: any other waits for a page that waits for the user.
+  const attach = async () => {
+    const attached = chrome.debugger.attach({ tabId }, "1.3");
+    if (!state.leaving) {
+      told = askForEvents(state);
+      told.catch(() => {}); // awaited below, once there is an attachment
+    }
+    await attached;
+  };
   try {
-    await chrome.debugger.attach({ tabId }, "1.3");
+    await attach();
   } catch (error) {
     const m = String(error && error.message ? error.message : error);
     if (!m.includes("Another debugger") || !(await ownStaleAttachment(tabId))) {
@@ -7896,7 +8002,7 @@ async function attachTab(session, state) {
     }
     // Our own attachment from a worker that no longer exists: take it over.
     await chrome.debugger.detach({ tabId }).catch(() => {});
-    await chrome.debugger.attach({ tabId }, "1.3");
+    await attach();
   }
   // Claim the tab only once initialization has fully succeeded. Marking it attached first makes a
   // failed enable PERMANENT: every later command finds the tab already attached, skips this, and
@@ -7906,6 +8012,7 @@ async function attachTab(session, state) {
     if (state.leaving) {
       await freePage(state);
     }
+    await (told || askForEvents(state));
     await enableSessionDomains(session, state);
   } catch (error) {
     await chrome.debugger.detach({ tabId }).catch(() => {});
@@ -7928,6 +8035,112 @@ async function attachTab(session, state) {
   state.attached = true;
   noteKeptEvents(state);
   void learnFrames(state);
+  learnEarlierRequests(state, documentsOf(state));
+}
+
+// The page itself and the frames in its process, as their script contexts name them.
+function documentsOf(tab) {
+  const inside = [...tab.contexts.values()]
+    .filter(({ main, sessionId }) => main && !sessionId)
+    .map(({ frameId }) => frameId);
+  return [...new Set([tab.mainFrameId, ...inside])]
+    .filter(Boolean)
+    .slice(0, MAX_EARLIER_FRAMES)
+    .map((frameId) => ({ frameId, sessionId: null }));
+}
+
+// Has the documents in @p frames say what they asked for before Chrome told of it. Nothing waits for that
+// but what is about to show the log (see earlierRequestsKnown).
+function learnEarlierRequests(tab, frames) {
+  const { earlier } = tab;
+  const before = earlier.reading;
+  const reading = Promise.all([
+    before,
+    ...frames.map((frame) =>
+      noteEarlierRequests(tab, frame).catch(() => {
+        // It is between two documents, or too busy to say, or gone. What Chrome tells of is in the log
+        // all the same, and it is asked again when somebody looks.
+        earlier.due = true;
+      }),
+    ),
+  ]).then(() => {
+    if (earlier.reading === reading) {
+      earlier.reading = null;
+    }
+  });
+  earlier.reading = reading;
+}
+
+async function noteEarlierRequests(tab, frame) {
+  const { frameId, sessionId } = frame;
+  const child = tab.childSessions.get(frameId);
+  if (child) {
+    await child.ready;
+  }
+  const { watchedSince } = child || tab;
+  const contextId = await frameWorld(tab, frame, true);
+  const said = await sendCdp(
+    tab.id,
+    "Runtime.evaluate",
+    {
+      expression: `(${earlierRequestsFn.toString()})(${watchedSince},${MAX_NETWORK_ENTRIES},${MAX_ENTRY_URL_CHARS})`,
+      contextId,
+      returnByValue: true,
+    },
+    sessionId,
+    true,
+  );
+  const { url, made, whole } = JSON.parse(said.result.value);
+  if (!whole) {
+    tab.earlier.due = true;
+  }
+  const { known } = tab.earlier;
+  const fresh = made.filter(({ id }) => !known.has(frameId + id));
+  if (!tab.attached || fresh.length === 0) {
+    return;
+  }
+  for (const { id } of fresh) {
+    known.add(frameId + id);
+  }
+  const waiting = [...tab.networkPending.values()].map((one) => {
+    const entry = { url: one.url, timestamp_ms: one.startedMs };
+    RECORDED_OF.set(entry, one.of);
+    return entry;
+  });
+  const missed = missedRequests(
+    fresh,
+    requestsOfFrame([...tab.networkEntries, ...waiting], frameId),
+  );
+  const of = { frameId, url };
+  for (const entry of missed) {
+    if (child) {
+      entry.frame_id = frameId;
+    }
+    RECORDED_OF.set(entry, of);
+  }
+  tab.networkEntries = [...tab.networkEntries, ...missed].sort(
+    (one, other) => one.timestamp_ms - other.timestamp_ms,
+  );
+  keepNetworkBounded(tab);
+}
+
+// The log is as whole as it gets, or its documents take too long to say.
+async function earlierRequestsKnown(tab) {
+  const { earlier } = tab;
+  // One that kept somebody waiting in vain keeps nobody else, and is not asked more meanwhile.
+  const stuck = earlier.reading !== null && earlier.late === earlier.reading;
+  if (earlier.due && !stuck) {
+    earlier.due = false;
+    learnEarlierRequests(tab, [
+      ...documentsOf(tab),
+      ...tab.childSessions.values(),
+    ]);
+  }
+  const { timedOut } = await raceDeadline(
+    Promise.resolve(earlier.reading),
+    stuck ? 0 : EARLIER_REQUESTS_MS,
+  );
+  earlier.late = timedOut ? earlier.reading : null;
 }
 
 // Records what the page said before this attachment was made. No action of ours brought it about, so it is
@@ -8020,6 +8233,12 @@ function releaseTabState(session, state, { went = false } = {}) {
   state.networkEntries = [];
   state.networkDetails.clear();
   state.networkDropped = 0;
+  state.earlier = {
+    known: new Set(),
+    due: false,
+    reading: null,
+    late: null,
+  };
   state.networkPending.clear();
   state.preflights.clear();
   state.promised = [];
@@ -8258,6 +8477,35 @@ function answerPausedRequest(source, tab, params) {
   });
 }
 
+// What is known of a request whose answer came though Chrome never told that it was made, if that was
+// before Chrome was asked to: not its method, which nothing says. Null for any other.
+function askedEarlier(tab, params, frame) {
+  const { requestId, frameId, type, response } = params;
+  const { watchedSince } =
+    (frame && childOfSession(tab, frame.sessionId)) || tab;
+  const answered = eventTime(tab.networkClock, params, Date.now());
+  const startedMs = requestedAt(params, answered);
+  if (
+    isInlineRequestUrl(response.url) ||
+    tab.networkDetails.has(requestId) ||
+    !(startedMs <= watchedSince + SAME_REQUEST_MS)
+  ) {
+    return null;
+  }
+  const url = String(response.url || "");
+  const documentURL = type === "Document" ? url : "";
+  return {
+    frame,
+    of: ownerOf(tab, { requestId, frameId, documentURL }, frame),
+    requestId: boundedText(requestId, 64),
+    url: boundedText(url, MAX_ENTRY_URL_CHARS),
+    type: boundedText(type, 32),
+    requestHeaders: sanitizeHeaders(response.requestHeaders),
+    startedMs,
+    earlier: true,
+  };
+}
+
 function frameOf(pending) {
   return pending.frame ? { frame_id: pending.frame.frameId } : {};
 }
@@ -8272,6 +8520,12 @@ function noteNetwork(tab, method, params, frame) {
       tab.lastNetworkActivityMs = Date.now();
     }
   };
+  const happened = eventTime(tab.networkClock, params || {}, Date.now());
+  // How long a request had been under way by then, and when that was.
+  const since = ({ startedMs }) => ({
+    ms: Math.max(0, Math.round(happened - startedMs)),
+    timestamp_ms: happened,
+  });
   // Network-activity tracking for browser_wait_for network_idle. A request starting records its
   // id; finishing/failing drops it. Set semantics are what make a REDIRECT harmless: the hop
   // re-sends requestWillBeSent under the same requestId and only one completion ever arrives, so
@@ -8316,8 +8570,7 @@ function noteNetwork(tab, method, params, frame) {
           // that follows looks like an unrelated request to a different URL.
           redirected_to: boundedText(requestUrl, MAX_ENTRY_URL_CHARS),
           ...frameOf(superseded),
-          ms: Math.max(0, Date.now() - superseded.startedMs),
-          timestamp_ms: Date.now(),
+          ...since(superseded),
         };
         if (mime) {
           entry.mime_type = mime;
@@ -8340,7 +8593,7 @@ function noteNetwork(tab, method, params, frame) {
         requestHeaders: sanitizeHeaders(
           params.request && params.request.headers,
         ),
-        startedMs: Date.now(),
+        startedMs: happened,
       };
       setBounded(
         tab.networkPending,
@@ -8366,21 +8619,23 @@ function noteNetwork(tab, method, params, frame) {
   // `ms` is therefore time-to-response rather than time-to-last-byte, which is the number worth
   // having anyway: it is what the server took, not what the body cost to stream.
   if (method === "Network.responseReceived") {
+    if (!params || !params.requestId || !params.response) {
+      return;
+    }
+    if (!frame && params.requestId === params.loaderId) {
+      // The answer that a document came with, which is the page's or that of a frame in its process.
+      setBounded(
+        tab.documentHeaders,
+        params.loaderId,
+        auditedHeaders(params.response.headers),
+        MAX_KEPT_DOCUMENTS,
+      );
+    }
     const pending =
-      params && params.requestId
-        ? tab.networkPending.get(params.requestId)
-        : null;
-    if (pending && params.response) {
+      tab.networkPending.get(params.requestId) ||
+      askedEarlier(tab, params, frame);
+    if (pending) {
       tab.networkPending.delete(params.requestId);
-      if (!frame && params.requestId === params.loaderId) {
-        // The answer that a document came with, which is the page's or that of a frame in its process.
-        setBounded(
-          tab.documentHeaders,
-          params.loaderId,
-          auditedHeaders(params.response.headers),
-          MAX_KEPT_DOCUMENTS,
-        );
-      }
       const mime = boundedText(params.response.mimeType, 64);
       const entry = {
         request_id: pending.requestId || boundedText(params.requestId, 64),
@@ -8389,11 +8644,15 @@ function noteNetwork(tab, method, params, frame) {
         type: pending.type,
         status: Number(params.response.status) || 0,
         ...frameOf(pending),
-        ms: Math.max(0, Date.now() - pending.startedMs),
-        timestamp_ms: Date.now(),
+        ...since(pending),
+        ...(pending.earlier ? { earlier: true } : {}),
       };
       if (mime) {
         entry.mime_type = mime;
+      }
+      if (pending.earlier && entry.type === "Other") {
+        // Chrome knows no better, but its document will once it is whole.
+        tab.earlier.due = true;
       }
       recordNetwork(
         tab,
@@ -8417,8 +8676,13 @@ function noteNetwork(tab, method, params, frame) {
     method === "Network.loadingFailed"
   ) {
     if (params && params.requestId) {
-      if (!frame) {
-        tab.inflightRequests.delete(params.requestId);
+      const known =
+        tab.inflightRequests.delete(params.requestId) ||
+        tab.networkPending.has(params.requestId) ||
+        tab.networkDetails.has(params.requestId);
+      if (!known) {
+        // Even its answer was there before Chrome was asked: now that it is whole, its document tells.
+        tab.earlier.due = true;
       }
       // A request still pending here never got a response: it failed outright (DNS, refused,
       // blocked). One that did get a response was logged and removed at that point, so reaching
@@ -8442,8 +8706,7 @@ function noteNetwork(tab, method, params, frame) {
               ...frameOf(pending),
               error:
                 boundedText(params.errorText, MAX_ENTRY_TEXT_CHARS) || "failed",
-              ms: Math.max(0, Date.now() - pending.startedMs),
-              timestamp_ms: Date.now(),
+              ...since(pending),
             },
             pending.of,
             {
@@ -8606,9 +8869,7 @@ function noteDebuggerEvent(source, method, params) {
   // Same routing as onDetach: the event belongs to whichever session holds that
   // attachment, and to that session's record of the tab. Resolved once here and used for the
   // whole body, including the callbacks below that run after this listener has returned.
-  const held = ATTACHING_EVENTS.test(method)
-    ? attachingHolderOf(source.tabId)
-    : attachedHolderOf(source.tabId);
+  const held = attachingHolderOf(source.tabId);
   if (!held) {
     return;
   }
@@ -8645,6 +8906,8 @@ function noteDebuggerEvent(source, method, params) {
         presenceCssEpoch: -1,
         lastSnapshotEpoch: null,
         ready: null,
+        // As for the page itself.
+        watchedSince: 0,
         // The question it has not answered yet, once it is late with that (see askFrame), and what it
         // said too late, by what it was asked (see askAndKeep), and how often something became of the
         // frames in it.
@@ -8656,7 +8919,14 @@ function noteDebuggerEvent(source, method, params) {
       tab.sessionToFrame.set(childSessionId, frameId);
       // Settles once the frame answers for itself and has said which frames are inside it, which
       // must find it recorded above.
-      child.ready = enableChildFrameDomains(source.tabId, childSessionId);
+      child.ready = enableChildFrameDomains(
+        source.tabId,
+        childSessionId,
+        () => {
+          child.watchedSince = Date.now();
+        },
+      );
+      learnEarlierRequests(tab, [child]);
       if (tab.pickersArmed) {
         void catchFileChoosers(tab, childSessionId, true).catch(() => {});
       }
@@ -15105,6 +15375,9 @@ async function handleWaitFor(session, tabId, args) {
     throw new Error("browser_wait_for any must hold 1 to 6 conditions.");
   }
   const started = Date.now();
+  if (conditions.some((cond) => cond.responseUrl)) {
+    await earlierRequestsKnown(tab);
+  }
   // Match responses from the preceding action (if any) onward so a fast API response arriving
   // between an agent's click turn and wait turn is not missed, while stale prior turns are ignored.
   const sinceMs = tab.lastActionStartedMs || 0;
@@ -17478,6 +17751,7 @@ function without(record, told) {
 async function handleNetwork(session, tabId, args) {
   const tab = tabStateOf(session, tabId);
   await ensureAttached(session, tabId);
+  await earlierRequestsKnown(tab);
   const policy = commandOriginPolicy(args);
   const entries = [...tab.networkEntries];
   const denied = await recordDenials(tab, policy, entries);
@@ -19647,6 +19921,14 @@ async function handlePerformance(session, tabId, args) {
   const { command } = session;
   await ensureAttached(session, tabId);
   const action = args.action || "load";
+  if (action === "memory") {
+    return await raceWithCancel(
+      session,
+      session.commandGeneration,
+      lookAtMemory(tab, args),
+      "Looking at the memory was cancelled.",
+    );
+  }
   // Ends what was begun when the command, or what it did next, failed.
   const orEnd = async (next) => {
     try {
@@ -19717,7 +19999,7 @@ async function measured(tab, args) {
   if (lost) {
     report.incomplete = true; // Chrome had no room for all of it
   }
-  if (args.save_trace === true) {
+  if (args.save === true) {
     const kept = eventsOfTab(
       traceEvents,
       seen,
@@ -19741,6 +20023,203 @@ async function packedTrace(traceEvents) {
     new CompressionStream("gzip"),
   );
   return bytesToBase64(new Uint8Array(await packed.arrayBuffer()));
+}
+
+// -- what a page keeps in memory ---------------------------------------------------------------------
+
+// Asks the page for something that it may take long over, and that is let go of when the command ends.
+function askAtLength(tab, method, params) {
+  const all = { ...params, objectGroup: CDP_OBJECT_GROUP };
+  LONG_WORK.add(all);
+  return sendCdp(tab.id, method, all, null);
+}
+
+// The object @p expression gives in a script context of the page, by Chrome's number for it.
+async function objectIn(tab, contextId, expression) {
+  const { result } = await askAtLength(tab, "Runtime.evaluate", {
+    expression,
+    contextId,
+    throwOnSideEffect: true,
+  });
+  if (!result || !result.objectId) {
+    throw new Error("The page has none.");
+  }
+  return result.objectId;
+}
+
+// All objects that come from the one that @p expression gives in a script context of the page: a list of
+// theirs. Chrome collects the garbage first.
+async function objectsOf(tab, contextId, expression) {
+  const { objects } = await askAtLength(tab, "Runtime.queryObjects", {
+    prototypeObjectId: await objectIn(tab, contextId, expression),
+  });
+  return objects;
+}
+
+// What @p fn gives when called on the object @p objectId of the page's. Unless @p given holds all that it
+// calls, it ends at the first thing it would change.
+async function callOnObject(tab, objectId, fn, given, params = {}) {
+  const { result, exceptionDetails } = await askAtLength(
+    tab,
+    "Runtime.callFunctionOn",
+    {
+      objectId,
+      functionDeclaration: fn.toString(),
+      arguments: given,
+      throwOnSideEffect: true,
+      ...params,
+    },
+  );
+  if (exceptionDetails || !result) {
+    throw new Error(IN_THE_WAY);
+  }
+  return result;
+}
+
+const IN_THE_WAY =
+  "The page has replaced some of the browser's own functions that counting needs.";
+
+async function propertiesOf(tab, objectId) {
+  const { result } = await askAtLength(tab, "Runtime.getProperties", {
+    objectId,
+    ownProperties: true,
+  });
+  return result;
+}
+
+// How many objects of which class the document of a script context has.
+async function countObjects(tab, contextId) {
+  const listed = await propertiesOf(
+    tab,
+    await objectIn(tab, contextId, COUNTING_TOOLS),
+  );
+  const tools = listed.map(({ value }) => value);
+  if (!areBuiltIn(tools)) {
+    throw new Error(IN_THE_WAY);
+  }
+  const all = await objectsOf(tab, contextId, "Object.prototype");
+  const given = tools.slice(0, 5).map(({ objectId }) => ({ objectId }));
+  await callOnObject(tab, all.objectId, countKindsFn, given, {
+    throwOnSideEffect: false,
+  });
+  const kinds = await callOnObject(tab, given[4].objectId, listKindsFn, [
+    { value: MAX_COUNTED_KINDS },
+  ]);
+  return {
+    size: Number(/\d+/.exec(all.description)[0]),
+    ...readKinds(await propertiesOf(tab, kinds.objectId)),
+  };
+}
+
+// The elements the scripts of a document hold that are in none, found on @p nodes, a list of all they hold.
+async function findDetached(tab, nodes) {
+  const { value } = await callOnObject(
+    tab,
+    nodes.objectId,
+    detachedTreesFn,
+    [{ value: DETACHED_MS }, { value: MEMORY_NAME_CHARS }],
+    { returnByValue: true },
+  );
+  return JSON.parse(value);
+}
+
+// What Chrome counts in the page's process.
+async function memoryMetrics(tab) {
+  await sendCdp(tab.id, "Performance.enable", {}, null);
+  const { metrics } = await sendCdp(tab.id, "Performance.getMetrics", {}, null);
+  await sendCdp(tab.id, "Performance.disable", {}, null).catch(() => {});
+  return Object.fromEntries(metrics.map(({ name, value }) => [name, value]));
+}
+
+// What Chrome calls the tab, to whoever holds its debugging pipe.
+async function targetIdOf(tabId) {
+  const targets = await chrome.debugger.getTargets();
+  const own = targets.find(
+    (target) => target.tabId === tabId && target.type === "page",
+  );
+  return own ? own.id : "";
+}
+
+// What the page keeps in memory now, and what has come on top since the last time this was asked of the same
+// document. Nothing on the page changes.
+async function lookAtMemory(tab, args) {
+  if (tab.trace) {
+    throw new Error(
+      'This tab is being measured, and that would be in the numbers; end it with action "stop" first.',
+    );
+  }
+  const denied = await frameDenials(tab, commandOriginPolicy(args));
+  const tree = await treeOfPage(tab);
+  const contexts = [...tab.contexts.values()].filter(
+    ({ main, sessionId }) => main && !sessionId,
+  );
+  const own = contexts.find(({ frameId }) => frameId === tree.frame.id);
+  if (!own) {
+    throw new Error("The page is not ready yet; try again in a moment.");
+  }
+  // Chrome holds on to whatever a page logs, for a console that may be opened, and that is not the page's
+  // doing. What was said is in the tab's log.
+  await sendCdp(tab.id, "Runtime.discardConsoleEntries", {}, null);
+  // The search for lost elements comes before the count: it has Chrome make script objects for those around
+  // what a script holds, which would be new at the next look.
+  const first = await objectsOf(tab, own.id, "Node.prototype");
+  const now = {
+    of: tree.frame.loaderId,
+    at: Date.now(),
+    metrics: await memoryMetrics(tab),
+    tally: null,
+    detached: null,
+  };
+  const others = contexts.filter(
+    (context) => context !== own && !denied(context.frameId),
+  );
+  const looked =
+    now.metrics.JSHeapUsedSize > MAX_COUNTED_HEAP_BYTES
+      ? []
+      : [own, ...others].slice(0, MAX_COUNTED_FRAMES);
+  const counts = [];
+  let why = "There are too many to go over.";
+  for (const context of looked) {
+    if (Date.now() - now.at > COUNTING_MS) {
+      break;
+    }
+    try {
+      const nodes =
+        context === own
+          ? first
+          : await objectsOf(tab, context.id, "Node.prototype");
+      const detached = await findDetached(tab, nodes);
+      counts.push({ detached, tally: await countObjects(tab, context.id) });
+    } catch (error) {
+      if (error instanceof PageSilentError) {
+        throw error;
+      }
+      why = String((error && error.message) || error);
+    }
+  }
+  if (counts.length > 0) {
+    now.tally = mergedTallies(counts.map(({ tally }) => tally));
+    now.detached = mergedTrees(counts.map(({ detached }) => detached));
+    // Objects that could not be counted now are not gone, nor new when they can be again.
+    const all = counts.length === 1 + others.length;
+    now.tally.whole &&= all;
+    now.detached.whole &&= all;
+  }
+  const before =
+    tab.memoryLook && tab.memoryLook.of === now.of ? tab.memoryLook : null;
+  tab.memoryLook = now;
+  const left =
+    contexts.length +
+    [...tab.childSessions.values()].filter(({ sessionId }) => sessionId)
+      .length -
+    counts.length;
+  return {
+    ok: true,
+    ...memoryReport(now, before, MEMORY_LIMIT),
+    ...(counts.length === 0 ? { objects_not_counted: why } : {}),
+    ...(left > 0 ? { frames_not_counted: left } : {}),
+    ...(args.save === true ? { target_id: await targetIdOf(tab.id) } : {}),
+  };
 }
 
 // The headers of an answer that an audit looks at, by their names in lower case.

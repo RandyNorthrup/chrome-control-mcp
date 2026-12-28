@@ -635,13 +635,40 @@ void BrowserControl::closeReleasedBrowser(quint64 id,
   closeSeparateBrowser(known->second.clean, note);
 }
 
-void BrowserControl::closeEmptiedBrowser(quint64 id, QString &note) {
+CleanBrowser *BrowserControl::separateBrowser(quint64 id) {
   const auto known = known_.find(id);
   const auto open =
       known != known_.end() ? clean_.find(known->second.clean) : clean_.end();
-  if (open != clean_.end() && open->second->isEmpty(true)) {
-    closeSeparateBrowser(known->second.clean, note);
+  return open != clean_.end() ? open->second.get() : nullptr;
+}
+
+void BrowserControl::closeEmptiedBrowser(quint64 id, QString &note) {
+  CleanBrowser *const browser = separateBrowser(id);
+  if (browser != nullptr && browser->isEmpty(true)) {
+    closeSeparateBrowser(QString(browser->name()), note);
   }
+}
+
+void BrowserControl::saveHeapSnapshot(CleanBrowser &browser,
+                                      const QJsonObject &reply,
+                                      QString &note) const {
+  QFile file;
+  QString why;
+  const bool saved =
+      browser::openOutputFile(QStringLiteral("memory-"),
+                              QStringLiteral(".heapsnapshot"),
+                              QStringLiteral("heap snapshot"), &file, &why) &&
+      browser.saveHeapSnapshot(
+          reply.value(browser::kTargetIdKey).toString(), &file,
+          [this] { return isCancelled(); }, &why);
+  if (!saved && file.isOpen()) {
+    file.remove();
+  }
+  note += (note.isEmpty() ? QString() : QStringLiteral("\n")) +
+          (saved ? QStringLiteral("The heap snapshot, for the Memory panel of "
+                                  "DevTools: %1")
+                       .arg(QDir::toNativeSeparators(file.fileName()))
+                 : QStringLiteral("There is no heap snapshot: %1").arg(why));
 }
 
 void BrowserControl::closeSeparateBrowser(const QString &name, QString &note) {
@@ -1288,6 +1315,19 @@ ToolResult BrowserControl::dispatch(const QString &name,
     }
     return sent;
   }
+  const bool wants_snapshot =
+      name == QLatin1String("browser_performance") &&
+      arguments.value(QStringLiteral("action")) == QLatin1String("memory") &&
+      arguments.value(QStringLiteral("save")).toBool();
+  if (wants_snapshot && pipe_.clientConnected() &&
+      separateBrowser(target) == nullptr) {
+    return errorResult(QStringLiteral(
+        "Chrome gives a heap snapshot to whoever started it, not to an "
+        "extension. Open the page in a separate browser (browser_new_tab with "
+        "profile \"clean\") to save one. Without save, action \"memory\" says "
+        "in "
+        "any browser what grew, by class."));
+  }
   const browser::BrowserBridgeSession::Outgoing outgoing =
       session_.beginCommand(name, arguments);
   // "The extension is not attached" is true but unhelpful when the reason is
@@ -1323,6 +1363,9 @@ ToolResult BrowserControl::dispatch(const QString &name,
   } else if (name == QLatin1String("browser_close_tab") ||
              name == QLatin1String("browser_window") || clean.asked) {
     closeEmptiedBrowser(target, note);
+  } else if (CleanBrowser *const browser = separateBrowser(target);
+             wants_snapshot && browser != nullptr && !result.is_error) {
+    saveHeapSnapshot(*browser, payload, note);
   }
   result.note = std::move(note);
   if (name == QLatin1String("browser_record_start") && !result.is_error &&

@@ -4,6 +4,7 @@
 #pragma once
 
 #include <QByteArray>
+#include <QFile>
 #include <QJsonObject>
 #include <QLockFile>
 #include <QString>
@@ -227,6 +228,12 @@ public:
   /// Whether it says that it has no tab open. With @p one_closed, a tab was
   /// closed just now, which it can go on counting for a moment.
   [[nodiscard]] bool isEmpty(bool one_closed);
+  /// Write what the tab that Chrome calls @p target_id keeps in memory to
+  /// @p into, as DevTools reads it. An extension is not given that, only
+  /// whoever holds the browser's debugging pipe. The page stands still for it.
+  [[nodiscard]] bool saveHeapSnapshot(const QString &target_id, QFile *into,
+                                      const Cancelled &cancelled,
+                                      QString *error);
   /// What the browser itself said about not working, for an error message.
   [[nodiscard]] QString lastWords() const;
 
@@ -244,11 +251,16 @@ private:
   // Take the profile that is kept for this server, making it the first time.
   [[nodiscard]] bool takeSaved(QString *error);
 
-  // These three are called with mutex_ held.
+  // What is said beside the answer to a call: { method, params }. False ends
+  // the call.
+  using Heard = std::function<bool(const QJsonObject &)>;
+
+  // These are called with mutex_ held. A call goes to the browser, or to what
+  // session_ is attached to.
   [[nodiscard]] bool call(const QString &method, const QJsonObject &params,
                           std::chrono::milliseconds timeout,
                           const Cancelled &cancelled, QJsonObject *result,
-                          QString *error);
+                          QString *error, const Heard &heard = {});
   [[nodiscard]] std::optional<int> countTabs();
   void end();
 
@@ -272,6 +284,7 @@ private:
   std::atomic<bool> had_tab_{false};
   QByteArray unread_;
   int last_call_{0};
+  QString session_;
 
   std::mutex stop_mutex_;
   std::condition_variable stop_told_;

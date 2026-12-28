@@ -741,7 +741,7 @@ QHash<QString, CmdSpec> renderingCommandSpecs() {
         QStringLiteral("none"),
         {{QStringLiteral("action"), QStringLiteral("string"), false},
          {QStringLiteral("keep_cache"), QStringLiteral("bool"), false},
-         {QStringLiteral("save_trace"), QStringLiteral("bool"), false}}}},
+         {QStringLiteral("save"), QStringLiteral("bool"), false}}}},
       {QStringLiteral("browser_audit"),
        {QStringLiteral("audit"),
         QStringLiteral("none"),
@@ -2544,6 +2544,13 @@ QString applyPrintExtra(const QJsonObject &arguments, QJsonObject &command) {
   return QString();
 }
 
+const QStringList &performanceActions() {
+  static const QStringList kActions{
+      QStringLiteral("load"), QStringLiteral("start"), QStringLiteral("stop"),
+      QStringLiteral("memory")};
+  return kActions;
+}
+
 // Validate browser_performance's action, and the options only some of them
 // have.
 QString applyPerformanceExtra(const QJsonObject &arguments) {
@@ -2551,19 +2558,18 @@ QString applyPerformanceExtra(const QJsonObject &arguments) {
       arguments.contains(QStringLiteral("action"))
           ? arguments.value(QStringLiteral("action")).toString()
           : QStringLiteral("load");
-  if (action != QLatin1String("load") && action != QLatin1String("start") &&
-      action != QLatin1String("stop")) {
-    return QStringLiteral(
-        "browser_performance action must be \"load\", \"start\", or "
-        "\"stop\"");
+  if (!performanceActions().contains(action)) {
+    return QStringLiteral("browser_performance action must be one of: ") +
+           performanceActions().join(QStringLiteral(", "));
   }
   if (action != QLatin1String("load") &&
       arguments.contains(QStringLiteral("keep_cache"))) {
     return QStringLiteral("keep_cache is only for action \"load\"");
   }
   if (action == QLatin1String("start") &&
-      arguments.contains(QStringLiteral("save_trace"))) {
-    return QStringLiteral("save_trace is only for action \"load\" or \"stop\"");
+      arguments.contains(QStringLiteral("save"))) {
+    return QStringLiteral("save is not for action \"start\"; give it to the "
+                          "\"stop\" that ends it");
   }
   return QString();
 }
@@ -3995,14 +4001,13 @@ void appendPerformanceTool(QJsonArray &tools) {
       QStringLiteral(
           "Measure how fast a page is: Core Web Vitals and what they are owed "
           "to (largest paint, shifts, long tasks, scripts, requests). Reloads "
-          "it, or measures its use from start to stop."),
+          "it, or measures its use from start to stop. memory: heap, objects "
+          "by class, detached elements, and what grew since the last look."),
       toolSchema(QJsonObject{{QStringLiteral("action"),
-                              bareChoiceProperty({QStringLiteral("load"),
-                                                  QStringLiteral("start"),
-                                                  QStringLiteral("stop")})},
+                              bareChoiceProperty(performanceActions())},
                              {QStringLiteral("keep_cache"),
                               bareProperty(QStringLiteral("boolean"))},
-                             {QStringLiteral("save_trace"),
+                             {QStringLiteral("save"),
                               typedProperty(
                                   QStringLiteral("boolean"),
                                   QStringLiteral("To a file for DevTools."))}},

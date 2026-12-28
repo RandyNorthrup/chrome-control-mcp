@@ -661,11 +661,19 @@ throws whenever it likes.
 Read it when an action appeared to do nothing. A click that changed nothing usually threw, and
 until this existed nothing in the toolset could see that.
 
-`browser_network` reports the requests the page made since the session attached to that tab: method,
-URL, resource type, status, MIME type, and the milliseconds until the response arrived. A request
+`browser_network` reports the requests the page made: method, URL, resource type, status, MIME type, and
+the milliseconds until the response arrived. A request
 that never got a response carries the browser's error text instead of a status, because a transport
 failure has no status and reporting `0` would read as a server answering `0`. `failed_only: true`
 narrows to failures and `4xx`/`5xx`.
+
+Chrome tells of a request as it is made, to whoever is attached to the tab, and never again. A tab the
+session opens is attached to while its page loads, so little escapes; what did, and all that a tab taken over
+later had asked for, is in the page's own account of its loading and comes from there, with `earlier: true`.
+Such an entry has no `request_id`, so no headers or body, and no method; no status when the server of another
+site keeps that to itself; of a redirect it has only where it ended; and one whose answer the page never
+read is not in that account at all. A request that was under way at the time has `earlier` and everything but
+the method, and is of type `Other` if the page never read the answer. `browser_wait_for` with `response_url` finds them as well.
 
 A redirect is two hops under one request id, and both are logged: the hop that redirected carries
 its own status (302) and `redirected_to`, and the request it landed on is its own entry. Without
@@ -693,9 +701,9 @@ what the server took, not what the body cost to stream.
 
 Requests of a frame from another site carry its `frame_id`. They are not part of what
 `browser_wait_for` `network_idle` waits for, since an advertisement can go on asking for ever, and when
-there are too many entries they make way before the page's own. Chrome reports them from the moment the
-frame is attached to, so the first few can be missing unless a `browser_route` rule is in place, which
-holds the frame until it is.
+there are too many entries they make way before the page's own. Such a frame is attached to as it comes, and
+its first few can be `earlier` ones too, unless a `browser_route` rule is in place, which holds the frame
+until it is.
 
 Both are per-tab rings with a hard cap, because every field in them is written by the site. Each
 reply says what it left out in two different senses, and they mean different things:
@@ -730,7 +738,7 @@ load and an interaction agree within 10 milliseconds, and the layout shift withi
 - **Nothing of ours is drawn into the page meanwhile.** The control frame would be the first thing painted on a
   page that comes up empty: on one that shows its first words after 0.7 seconds, Chrome gave 0.1 seconds, and
   the frame's badge as its largest paint.
-- **`save_trace: true`** writes the trace beside `browser_print`'s PDFs, for the Performance panel of DevTools.
+- **`save: true`** writes the trace beside `browser_print`'s PDFs, for the Performance panel of DevTools.
   It names nothing of other tabs, and is not written when a frame's origin is blocked.
 - What frames of other sites compute goes on in processes of their own, and is not in the main thread's numbers;
   their requests are in `network`. Workers' are not.
@@ -738,6 +746,35 @@ load and an interaction agree within 10 milliseconds, and the layout shift withi
 
 One measurement is one visit. Times differ from load to load, so compare several before calling a change an
 improvement.
+
+### What a page keeps in memory
+
+`browser_performance` with `action: "memory"` counts what the page holds on to once Chrome has collected the
+garbage, and says what has come on top since the last look at the same document. So a leak is found by looking,
+doing the thing that is suspected, such as opening a dialog and closing it, a few times over, and looking again:
+what grows by as many as it was done is not let go of.
+
+| In the reply                                | What it says                                                                                               |
+| ------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| `heap_mb`                                   | What the scripts of the page's process keep                                                                |
+| `nodes`, `listeners`, `documents`           | How many of each there are, in the page or not                                                             |
+| `objects`, `classes`, `built_in`            | All objects, and the ten classes with the most: the page's own, and the browser's                          |
+| `detached`                                  | Elements in no document that a script still holds, with all that is in them, by their outermost element    |
+| `since_last_look`                           | The difference of each, and the classes and elements there are more of                                     |
+| `objects_not_counted`, `frames_not_counted` | Why there are no classes, and how many frames were left out: of other sites, blocked, or not to be counted |
+
+- **Nothing on the page changes, and none of its code runs.** A page that has replaced what counting uses, such
+  as `Map.prototype.set`, would be handed every object there is by it. Its objects are not counted then, and
+  the reply says so.
+- **What a page logs, Chrome keeps**, watched or not: the last thousand messages and all that was in them. The
+  look has Chrome drop that first, or whatever is logged would seem to leak. `browser_console` still has the
+  messages; a console that is opened later does not.
+- The page stands still meanwhile: for a tenth of a second or two as a rule, for one to three seconds with a
+  million objects. A heap over 1 GB is told by its size alone.
+- The first action in a page adds some built-in functions of its own, so compare from the second time on.
+- **`save: true`** also writes a heap snapshot, which says who holds what, for the Memory panel of DevTools.
+  Chrome gives one to whoever started it and to no extension, so this takes a
+  [separate browser](#a-separate-empty-browser): `profile: "clean"`. All text the page has is in that file.
 
 ### What is wrong with a page
 
@@ -761,8 +798,9 @@ break it and the first three, by selector and in words; `rule: "image-alt"` list
   `frames_not_checked` counts those that gave no answer. Selectors of an element in a frame go with `in_frame`.
 - **The extension asks the site for robots.txt**, without cookies. Nothing else is asked of anyone, and nothing of
   the page leaves the computer.
-- The security headers come with the page, so `not_checked` says when it was loaded before the session
-  attached to the tab. `browser_reload` first, then.
+- The security headers come with the page, so `not_checked` says when it had come before the session
+  was attached to the tab, as it can in a new one when the server is on the same computer. `browser_reload`
+  first, then.
 - Speed is `browser_performance`'s. What a page looks like on a phone is audited after `browser_emulate`.
 
 An audit finds what a program can: 57% of WCAG issues on average, by the word of axe-core's makers. It can tell

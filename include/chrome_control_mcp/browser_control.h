@@ -239,6 +239,12 @@ private:
   /// when it is a separate one and has no other. What was closed is added to
   /// @p note.
   void closeEmptiedBrowser(quint64 id, QString &note);
+  /// The separate browser of connection @p id, or null when it is the user's.
+  [[nodiscard]] CleanBrowser *separateBrowser(quint64 id);
+  /// Save what the page keeps in memory that @p reply, of @p browser, is about.
+  /// Where it is, or why it is not there, is added to @p note.
+  void saveHeapSnapshot(CleanBrowser &browser, const QJsonObject &reply,
+                        QString &note) const;
   /// Why separate browsers are off, when they are.
   [[nodiscard]] QString cleanBrowsersOff() const;
   /// browser_release's delete_saved: delete what is kept of a saved browser.

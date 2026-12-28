@@ -6,6 +6,7 @@
 #include "chrome_control_mcp/browser_contract.h"
 
 #include <QByteArray>
+#include <QFile>
 #include <QHash>
 #include <QJsonObject>
 #include <QSet>
@@ -45,6 +46,17 @@ namespace chrome_control_mcp::browser {
 /// In a search's reply: the page was given the pause that beginLocate asked
 /// for.
 inline constexpr QLatin1StringView kPausedKey{"paused"};
+/// In a reply about a page's memory that is to be saved: Chrome's name for the
+/// tab, by which the browser's owner can ask for more. Agents are not shown it.
+inline constexpr QLatin1StringView kTargetIdKey{"target_id"};
+
+/// Open @p file, new, in the folder where what a tool makes is put: a name of
+/// @p requested_filename if that is one, else of @p prefix and the time. False
+/// with @p error_out set, which calls it @p what, when it cannot be.
+[[nodiscard]] bool openOutputFile(const QString &prefix,
+                                  const QString &extension, const QString &what,
+                                  QFile *file, QString *error_out,
+                                  const QString &requested_filename = {});
 
 class BrowserBridgeSession {
 public:

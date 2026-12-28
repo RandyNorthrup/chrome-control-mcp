@@ -181,6 +181,17 @@ export const MEASURED_CAP_MS = 10000;
 export const MEASURED_DRAWN_MS = 5000;
 export const MEASURED_TAIL_MS = 250;
 export const TRACE_END_MS = 15000;
+// How much of each kind a report on a page's memory names, the most first.
+export const MEMORY_LIMIT = 10;
+export const MEMORY_NAME_CHARS = 80;
+// How many kinds of objects are told apart in one document, how many documents are gone over and within what
+// time, and how long the search for lost elements in one may take. The page stands still meanwhile.
+export const MAX_COUNTED_KINDS = 1000;
+export const MAX_COUNTED_FRAMES = 20;
+export const COUNTING_MS = 15000;
+export const DETACHED_MS = 3000;
+// Chrome makes a list of all objects to count them, and goes over the whole heap for it.
+export const MAX_COUNTED_HEAP_BYTES = 1024 * 1024 * 1024;
 // How much browser_audit tells: of each thing wrong the first few elements, and all it can of one that was
 // asked for.
 export const AUDIT_LIMITS = {
@@ -546,6 +557,12 @@ export const MAX_CONSOLE_ENTRIES = 200;
 export const MAX_NETWORK_ENTRIES = 200;
 
 export const MAX_PENDING_REQUESTS = 500;
+
+// Of how many frames in the page's process the requests from before the attachment are asked for, and how
+// long whoever wants to see them waits for the answers. A page that is free answers in a few milliseconds.
+export const MAX_EARLIER_FRAMES = 20;
+
+export const EARLIER_REQUESTS_MS = 1000;
 
 export const MAX_ENTRY_TEXT_CHARS = 512;
 

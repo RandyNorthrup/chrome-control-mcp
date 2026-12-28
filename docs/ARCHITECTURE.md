@@ -307,6 +307,10 @@ ID. There is no private key, package signing, browser-store dependency, or enter
   no records. With `snapshot: true` the extension waits for the counter to go quiet, captures a
   snapshot and returns it with the document generation it was taken in; the bridge installs its refs
   through the same path as `browser_snapshot`, and only when that generation is the reply's.
+- A tab is attached to as soon as it is held, which for a new one is while it loads. The commands that have
+  Chrome tell of dialogs, requests and the console go right behind the attachment, without waiting to hear that
+  it was made, and every event counts from then on. The requests from before are read from each document's own
+  performance timeline, in an isolated world, and matched by address and time with those the debugger told of.
 - `browser_snapshot`'s `if_changed` is answered by the bridge: it keeps a digest of each tab's last
   outline as shown, with the options it was shown under, and marks refs new since that snapshot.
 - `browser_click_at`, `browser_hover` and `browser_drag`'s x/y are pixels of the latest view, bound
@@ -354,6 +358,23 @@ hundred times the size of what there is to say of it. Two things it does that a 
   How long each run took is known exactly, so the samples only say which function had what share of it.
 - **What another tab does in the same process is left out**, as is what a frame does whose origin is blocked,
   by the frame each event names.
+
+## Memory reports
+
+The `HeapProfiler` domain is closed to extensions, but `Runtime.queryObjects` is not: given `Object.prototype`, it
+has Chrome collect the garbage and list every object of a document. What is made of the list is made in the page,
+where the objects are, so `lib/page_memory.js` keeps the page's own code from getting at them. `countKindsFn`
+goes by each object, so it runs as any script does, but looks nothing up: the four functions it calls are given
+to it, after Chrome has described each as native code, which no function of a page's can be made to read like. The
+others are called with `throwOnSideEffect`, with which Chrome ends a script at the first thing it would change; that
+costs some five microseconds for each call, which for a million objects would be five seconds and not a tenth of one.
+
+A class is known by its prototype, and named by the constructor's own `name` property or, for the browser's, by Chrome.
+Lost elements are sought before the objects are counted, because climbing from an element to the outermost one
+around it has Chrome make script objects for those between, which would look new the next time.
+
+A heap snapshot is taken by the server, over the debugging pipe of a separate browser (`CleanBrowser::saveHeapSnapshot`),
+and written to the file as it comes. The extension says which target the tab is.
 
 ## Audits
 

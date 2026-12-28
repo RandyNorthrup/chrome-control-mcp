@@ -549,7 +549,11 @@ async function audited({ answers = {}, policy, args = {}, robotsTxt } = {}) {
       if (method === "DOM.describeNode") {
         return { node: { frameId: frames[params.objectId] } };
       }
-      if (method !== "Runtime.evaluate" || !frameOf.has(params.contextId)) {
+      if (
+        method !== "Runtime.evaluate" ||
+        !frameOf.has(params.contextId) ||
+        params.expression.includes("earlierRequestsFn") // each frame is asked that as it comes
+      ) {
         return undefined;
       }
       const what = kind(params.expression);

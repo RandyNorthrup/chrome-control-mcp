@@ -1624,24 +1624,28 @@ void BrowserContractTests::buildCommand_performanceTakesOnlyWhatItsActionHas() {
   };
   const QString action = QStringLiteral("action");
   const QString keep_cache = QStringLiteral("keep_cache");
-  const QString save_trace = QStringLiteral("save_trace");
+  const QString save = QStringLiteral("save");
   const QString tab_id = QStringLiteral("tab_id");
   const ExtensionCommand load =
-      build({{keep_cache, true}, {save_trace, true}, {tab_id, 7}});
+      build({{keep_cache, true}, {save, true}, {tab_id, 7}});
   QVERIFY2(load.ok, qPrintable(load.error));
   QCOMPARE(load.command.value(QStringLiteral("cmd")).toString(),
            QStringLiteral("performance"));
   QCOMPARE(load.command.value(tab_id).toInt(), 7);
   QVERIFY(load.command.value(keep_cache).toBool());
   QVERIFY(build({{action, QStringLiteral("start")}}).ok);
-  QVERIFY(build({{action, QStringLiteral("stop")}, {save_trace, true}}).ok);
+  QVERIFY(build({{action, QStringLiteral("stop")}, {save, true}}).ok);
+  QVERIFY(build({{action, QStringLiteral("memory")}, {save, true}}).ok);
 
   QVERIFY(build({{action, QStringLiteral("reload")}})
-              .error.contains(QStringLiteral("must be")));
-  QVERIFY(build({{action, QStringLiteral("stop")}, {keep_cache, true}})
-              .error.contains(QStringLiteral("only for action \"load\"")));
-  QVERIFY(build({{action, QStringLiteral("start")}, {save_trace, true}})
-              .error.contains(QStringLiteral("save_trace is only")));
+              .error.contains(QStringLiteral("load, start, stop, memory")));
+  for (const QString &other :
+       {QStringLiteral("stop"), QStringLiteral("memory")}) {
+    QVERIFY(build({{action, other}, {keep_cache, true}})
+                .error.contains(QStringLiteral("only for action \"load\"")));
+  }
+  QVERIFY(build({{action, QStringLiteral("start")}, {save, true}})
+              .error.contains(QStringLiteral("save is not for")));
 }
 
 void BrowserContractTests::buildCommand_auditTakesASectionOrARule() {

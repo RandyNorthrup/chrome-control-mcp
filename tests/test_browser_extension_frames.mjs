@@ -2496,7 +2496,10 @@ test("a scroll of the page goes ahead over a frame that is busy, or on its way e
     ],
     [
       "leaving",
-      ({ hooks }) => {
+      ({ hooks, event, docs }) => {
+        const { context, session } = byId(docs, "OTHER");
+        const gone = { executionContextId: context };
+        event("Runtime.executionContextDestroyed", gone, session);
         hooks.late = (method) => {
           if (method === "Page.createIsolatedWorld") {
             throw new Error("No frame for given id found");
