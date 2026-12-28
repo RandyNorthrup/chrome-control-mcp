@@ -931,6 +931,7 @@ export function pageReadFn(
   maxChars,
   presenceIds,
   readAll = false,
+  alwaysDrawn = "^$",
 ) {
   const lifted = [];
   for (const id of presenceIds) {
@@ -961,7 +962,26 @@ export function pageReadFn(
           return false;
         }
       }
-      return true;
+      // What is folded away has a size all the same.
+      return typeof el.checkVisibility !== "function" || el.checkVisibility();
+    };
+    // Which of what is in an element is folded away with it: all, or in a closed <details> all but
+    // its summary. (bodyContainsText has the same.)
+    const foldedIn = (el, cs) => {
+      if (
+        cs &&
+        cs.contentVisibility === "hidden" &&
+        !new RegExp(alwaysDrawn).test(cs.display)
+      ) {
+        return () => true;
+      }
+      const content =
+        el.tagName === "DETAILS" && getComputedStyle(el, "::details-content");
+      if (!content || content.contentVisibility !== "hidden") {
+        return () => false;
+      }
+      const summary = el.querySelector(":scope > summary");
+      return (node) => node !== summary;
     };
     const deepQueryAll = (root, sel, acc) => {
       if (!root || typeof root.querySelectorAll !== "function") {
@@ -1135,6 +1155,33 @@ export function pageReadFn(
           (color === null || (ink[3] !== 0 && !alike(ink, color))),
       );
     };
+    // Chrome puts off drawing some parts of a page until they are scrolled to, and one may have no size
+    // until then. All in the document or shadow tree @p el is in are tried at once.
+    const grown = new Map();
+    const growsOnceDrawn = (el) => {
+      if (!grown.has(el)) {
+        const parts = [...el.getRootNode().querySelectorAll("*")].filter(
+          (each) => getComputedStyle(each).contentVisibility === "auto",
+        );
+        const drawn = { contentVisibility: "visible" };
+        const tried = parts.map((each) => {
+          const animation = each.animate([drawn, drawn], {
+            duration: 1,
+            fill: "both",
+          });
+          animation.pause();
+          return animation;
+        });
+        for (const each of parts) {
+          const { width, height } = each.getBoundingClientRect();
+          grown.set(each, width > 1 && height > 1);
+        }
+        for (const animation of tried) {
+          animation.cancel();
+        }
+      }
+      return grown.get(el) === true;
+    };
     const hidesItsText = (el, cs, clipped) => {
       if (
         /^(?:inset\((?:[5-9]\d|100)(?:\.\d+)?%|(?:circle|ellipse)\(0)/.test(
@@ -1156,8 +1203,11 @@ export function pageReadFn(
         return false;
       }
       const r = el.getBoundingClientRect();
+      const nothing = r.width <= 1 || r.height <= 1;
       return (
-        (clips && (r.width <= 1 || r.height <= 1)) ||
+        (clips &&
+          nothing &&
+          !(cs.contentVisibility === "auto" && growsOnceDrawn(el))) ||
         (moved &&
           r.width > 0 &&
           (r.right + (window.scrollX || 0) <= -1000 ||
@@ -1284,8 +1334,11 @@ export function pageReadFn(
               tag !== "HTML" &&
               Boolean(cs && cs.overflow && cs.overflow !== "visible")),
         };
+        const folded = foldedIn(node, cs);
+        const within = (child) =>
+          folded(child) ? { ...inside, hidden: true } : inside;
         if (node.shadowRoot) {
-          walk(node.shadowRoot, false, nextPre, inside);
+          walk(node.shadowRoot, false, nextPre, within(node.shadowRoot));
         } else {
           if (
             tag.indexOf("-") > 0 &&
@@ -1298,7 +1351,7 @@ export function pageReadFn(
             }
           }
           for (let c = node.firstChild; c; c = c.nextSibling) {
-            walk(c, false, nextPre, inside);
+            walk(c, false, nextPre, within(c));
           }
         }
         if (tag === "TD" || tag === "TH") {

@@ -1,6 +1,7 @@
 import {
   AGENT_CURSOR_ID,
   ALLOWED_COMPUTED_STYLES,
+  ALWAYS_DRAWN,
   CLICK_SAMPLES,
   CLIPBOARD_BINDING,
   CLIPBOARD_STATE_KEY,
@@ -10809,6 +10810,7 @@ async function handleRead(session, tabId, args) {
       maxChars,
       PRESENCE_IDS,
       Boolean(args && args.all === true),
+      ALWAYS_DRAWN,
     ];
     const contextId =
       frameTarget && frameTarget.sameProcess && scope !== "ref"
@@ -13724,7 +13726,7 @@ async function selectorPresent(tabId, selector, visibleOnly = false) {
     "    const s = getComputedStyle(el);" +
     "    if (!s || s.display === 'none' || s.visibility === 'hidden' || s.visibility === 'collapse') return false;" +
     "    if (parseFloat(s.opacity) <= 0) return false;" +
-    "    return true;" +
+    "    return typeof el.checkVisibility !== 'function' || el.checkVisibility();" +
     "  }" +
     "  function walk(root) {" +
     "    if (!visOnly) { if (root.querySelector(sel)) return true; }" +
@@ -13775,18 +13777,16 @@ async function bodyContainsText(tabId, needle, opts = {}) {
       ? opts.selector
       : null;
   const visibleOnly = opts.visible === true;
-  const checkFn = function (q, cs, exEdit, sel, visOnly) {
+  const checkFn = function (q, cs, exEdit, sel, visOnly, alwaysDrawn) {
     if (typeof document === "undefined" || !document) {
       return { transient: true };
     }
     const target = cs ? q : q.toLowerCase();
-    const matchesStr = (s) => {
-      if (!s) {
-        return false;
-      }
-      const clean = String(s).replace(/[\u200B-\u200D\uFEFF\u2060]/g, "");
-      return (cs ? clean : clean.toLowerCase()).includes(target);
+    const timesIn = (s) => {
+      const clean = String(s || "").replace(/[\u200B-\u200D\uFEFF\u2060]/g, "");
+      return (cs ? clean : clean.toLowerCase()).split(target).length - 1;
     };
+    const matchesStr = (s) => timesIn(s) > 0;
     const isVis = (el) => {
       if (!el || typeof el.getBoundingClientRect !== "function") {
         return true;
@@ -13807,8 +13807,27 @@ async function bodyContainsText(tabId, needle, opts = {}) {
           return false;
         }
       }
-      return true;
+      return typeof el.checkVisibility !== "function" || el.checkVisibility();
     };
+    // Which of what is in an element is folded away with it: all, or in a closed <details> all but
+    // its summary. (pageReadFn has the same.)
+    const foldedIn = (el, st) => {
+      if (
+        st &&
+        st.contentVisibility === "hidden" &&
+        !new RegExp(alwaysDrawn).test(st.display)
+      ) {
+        return () => true;
+      }
+      const content =
+        el.tagName === "DETAILS" && getComputedStyle(el, "::details-content");
+      if (!content || content.contentVisibility !== "hidden") {
+        return () => false;
+      }
+      const summary = el.querySelector(":scope > summary");
+      return (node) => node !== summary;
+    };
+    const clear = []; // what is there and cannot be seen
     const SKIP = {
       SCRIPT: 1,
       STYLE: 1,
@@ -13857,17 +13876,22 @@ async function bodyContainsText(tabId, needle, opts = {}) {
       if (exEdit && isEditableEl(node)) {
         return false;
       }
+      let folded = () => false;
       if (typeof getComputedStyle === "function") {
         const st = getComputedStyle(node);
         if (
           st &&
           (st.display === "none" ||
             st.visibility === "hidden" ||
-            st.visibility === "collapse" ||
-            parseFloat(st.opacity) <= 0)
+            st.visibility === "collapse")
         ) {
           return false;
         }
+        if (st && parseFloat(st.opacity) <= 0) {
+          clear.push(node);
+          return false;
+        }
+        folded = foldedIn(node, st);
       }
       // Match accessible labels (aria-label / alt / title) on visible elements just like browser_find.
       if (
@@ -13879,11 +13903,15 @@ async function bodyContainsText(tabId, needle, opts = {}) {
           return true;
         }
       }
-      if (node.shadowRoot && walkHasText(node.shadowRoot)) {
+      if (
+        node.shadowRoot &&
+        !folded(node.shadowRoot) &&
+        walkHasText(node.shadowRoot)
+      ) {
         return true;
       }
       for (let c = node.firstChild; c; c = c.nextSibling) {
-        if (walkHasText(c)) {
+        if (!folded(c) && walkHasText(c)) {
           return true;
         }
       }
@@ -13925,12 +13953,11 @@ async function bodyContainsText(tabId, needle, opts = {}) {
     if (walkHasText(root)) {
       return { matched: true };
     }
-    if (
-      !exEdit &&
-      typeof root.innerText === "string" &&
-      matchesStr(root.innerText)
-    ) {
-      return { matched: true };
+    // Words put together from several elements, or in the capitals a style sheet gives them. What is
+    // clear is in there too, and does not count.
+    if (!exEdit && typeof root.innerText === "string") {
+      const unseen = clear.reduce((sum, el) => sum + timesIn(el.innerText), 0);
+      return { matched: timesIn(root.innerText) > unseen };
     }
     return { matched: false };
   };
@@ -13947,6 +13974,8 @@ async function bodyContainsText(tabId, needle, opts = {}) {
       JSON.stringify(selector) +
       "," +
       (visibleOnly ? "true" : "false") +
+      "," +
+      JSON.stringify(ALWAYS_DRAWN) +
       ")",
   );
   const { frame } = opts;

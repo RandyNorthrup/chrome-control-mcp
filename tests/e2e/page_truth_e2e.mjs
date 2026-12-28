@@ -30,7 +30,7 @@ import { commandIn, devtoolsEndpoint } from "./devtools.mjs";
 import { waitForExtensionAttached } from "./extension_attach.mjs";
 import { McpClient } from "./mcp_client.mjs";
 
-const EXPECTED_CHECKS = 42;
+const EXPECTED_CHECKS = 43;
 // What Chrome paints a tab group of each color, which the frame and badge on its pages share.
 const GROUP_COLORS = {
   grey: "rgb(95, 99, 104)",
@@ -58,13 +58,31 @@ const HIDDEN = {
   clipword: "clip-path:inset(50%)",
   parkedword: "position:absolute;left:-9999px",
   foldedword: "height:0;overflow:hidden",
+  lockedword: "content-visibility:hidden",
+  sparefoldword: "content-visibility:auto;height:0;overflow:hidden",
 };
 const SEEN = {
   plainword: "",
   bannerword: "color:#fff;background:#123",
   fadedword: "opacity:.6",
   farword: "margin-top:3000px",
+  latedrawnword: "content-visibility:auto",
+  latecutword: "content-visibility:auto;overflow:hidden",
+  inlineword: "display:inline;content-visibility:hidden",
+  loudword: "text-transform:uppercase",
 };
+// What a closed <details> has under its heading, by itself and in an element, and the same in an open
+// one and in one whose page shows it all the time.
+const under = (word) =>
+  `Say loose${word} now<p>Say boxed${word} now</p></details>`;
+const HEADINGS = `<style>.all::details-content{content-visibility:visible}</style>
+  <details><summary>Say headword now</summary>${under("shut")}
+  <details open><summary>Open</summary>${under("open")}
+  <details class="all"><summary>All</summary>${under("all")}`;
+const SHUT = ["looseshut", "boxedshut"];
+const OPEN = ["headword", "looseopen", "boxedopen", "looseall", "boxedall"];
+// What Chrome does not draw at all, which no wait may take for shown.
+const UNDRAWN = ["opacityword", "lockedword", ...SHUT];
 
 const html = (title, body) =>
   `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>${title}</title></head><body>${body}</body></html>`;
@@ -164,7 +182,7 @@ async function startSites() {
     "/hidden": () =>
       html(
         "Words",
-        `<div style="position:relative">${paragraphs(SEEN)}${paragraphs(HIDDEN)}</div>`,
+        `<div style="position:relative">${paragraphs(SEEN)}${paragraphs(HIDDEN)}</div>${HEADINGS}`,
       ),
     // Says how what the extension draws on it looks: whether the badge was ever in the page's own
     // flow, whether it ended up where it belongs, and in which color. Its own rules are against
@@ -440,20 +458,18 @@ async function main() {
     // -- words nobody can see ----------------------------------------------------------------------
     await go("/hidden");
     const words = (await tool("browser_snapshot")).text.split("\n");
-    const marked = (word) =>
-      words.some((l) => l.includes(word) && l.includes("(invisible)"));
-    const listed = (word) => words.some((l) => l.includes(word));
-    const unmarked = Object.keys(HIDDEN).filter(
-      (word) => listed(word) && !marked(word),
-    );
+    const about = (word) => words.filter((l) => l.toLowerCase().includes(word));
+    const marked = (word) => about(word).some((l) => l.includes("(invisible)"));
+    const listed = (word) => about(word).length > 0;
+    const hidden = [...Object.keys(HIDDEN), ...SHUT];
+    const seen = [...Object.keys(SEEN), ...OPEN];
+    const unmarked = hidden.filter((word) => listed(word) && !marked(word));
     check(
       unmarked.length === 0,
       "a snapshot marks every hidden word it shows",
       unmarked.join(", "),
     );
-    const slandered = Object.keys(SEEN).filter(
-      (word) => !listed(word) || marked(word),
-    );
+    const slandered = seen.filter((word) => !listed(word) || marked(word));
     check(
       slandered.length === 0,
       "and shows every visible one unmarked",
@@ -462,17 +478,41 @@ async function main() {
     const read = (await client.json("browser_read", { tab_id, format: "text" }))
       .content;
     const bare = read.replace(/\[invisible: [^\]]*\]/g, "");
-    const passed = Object.keys(HIDDEN).filter((word) => bare.includes(word));
+    const passed = hidden.filter((word) => bare.includes(word));
     check(
       passed.length === 0,
       "a read marks or leaves out every hidden word",
       `${passed.join(", ")} in ${read}`,
     );
-    const lost = Object.keys(SEEN).filter((word) => !bare.includes(word));
+    const lost = seen.filter((word) => !bare.includes(word));
     check(
       lost.length === 0,
       "and keeps every visible one as it is",
       `${lost.join(", ")} not in ${bare}`,
+    );
+    const satisfied = async (text) =>
+      /"satisfied":true/.test(
+        (await tool("browser_wait_for", { text, timeout_ms: 300 })).text,
+      );
+    const wrong = [];
+    for (const word of UNDRAWN) {
+      if (await satisfied(`Say ${word} now`)) {
+        wrong.push(word);
+      }
+    }
+    // The last is in capitals only on the screen.
+    for (const text of [
+      ...seen.map((word) => `Say ${word} now`),
+      "SAY LOUDWORD",
+    ]) {
+      if (!(await satisfied(text))) {
+        wrong.push(text);
+      }
+    }
+    check(
+      wrong.length === 0,
+      "a wait for words ends when they are drawn, and not before",
+      wrong.join(", "),
     );
 
     await go("/dark");

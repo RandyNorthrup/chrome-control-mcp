@@ -16,9 +16,11 @@ import { open, plain, treeOf } from "./frames_model.mjs";
 
 const lib = loadWorker([
   "ALWAYS_DRAWN",
+  "DRAWN_FOR_READING",
   "NAME_SCAN_LIMITS",
   "SHOWN_TEXT_CHARS",
   "SNAPSHOT_STYLES",
+  "buildInvisibleSet",
   "framesWithParts",
   "lacksText",
   "searchPhrases",
@@ -469,8 +471,11 @@ function fakePage(elements, { hidden = false } = {}) {
         spec.shown !== false &&
         !(options && options.contentVisibilityAuto && spec.drawn === false),
       getBoundingClientRect: () => {
-        const [left, top, width, height] = spec.box || [0, 5000, 100, 50];
-        return { left, top, right: left + width, bottom: top + height };
+        const drawn = node.animations.some(({ canceled }) => !canceled);
+        const [left, top, width, height] = (drawn && spec.once) ||
+          spec.box || [0, 5000, 100, 50];
+        const [right, bottom] = [left + width, top + height];
+        return { left, top, right, bottom, width, height };
       },
       animate(frames, options) {
         const animation = {
@@ -508,6 +513,8 @@ function fakePage(elements, { hidden = false } = {}) {
       width: "100.5px",
       height: "auto",
       transform: spec.transform || "none",
+      overflowY: spec.overflow || "visible",
+      clipPath: spec.clipPath || "none",
     }),
     setTimeout: (run, ms, ...args) => timers.push({ run, ms, args }),
     requestAnimationFrame: (run) => timers.push({ run, ms: "frame", args: [] }),
@@ -571,6 +578,51 @@ test("parts that are put off are drawn where they are for a reading, and no othe
   const all = () => page.made.flatMap(({ animations }) => animations);
   assert.ok(all().every(({ canceled }) => canceled));
   assert.equal(page.uncover(false), 0);
+});
+
+test("a part with no size until it is drawn is told from one folded for good", () => {
+  const none = [0, 5000, 100, 0];
+  const part = (spec) => ({ visibility: "auto", box: none, ...spec });
+  const page = fakePage([
+    part(),
+    part({ overflow: "hidden", once: [0, 5000, 100, 80] }),
+    part({ overflow: "hidden" }),
+    part({ clipPath: "circle(0px)" }),
+    part({ box: [0, 5000, 100, 50] }),
+  ]);
+  assert.equal(page.uncover(true), 5);
+  // Those that cut off what does not fit are drawn once to find out, and put back before the rest.
+  assert.deepEqual(
+    page.tops.map(({ animations }) => animations.length),
+    [1, 2, 2, 1, 1],
+  );
+  const shapes = page.tops.map(({ animations }) => {
+    const [{ clipPath }] = animations.at(-1).frames;
+    assert.equal(animations.at(-1).canceled, false);
+    assert.ok(animations.slice(0, -1).every(({ canceled }) => canceled));
+    return clipPath;
+  });
+  const { DRAWN_FOR_READING: shape } = lib;
+  assert.deepEqual(shapes, [shape, shape, undefined, undefined, undefined]);
+  // That shape is how a reading knows that its words are there to be seen.
+  const texts = (look) => {
+    const { strings, documents } = capture(
+      ["#document", -1],
+      ["DIV", 0, { "overflow-y": "hidden", ...look }],
+      ["#text", 1, { "font-size": "16px" }],
+    );
+    const [doc] = documents;
+    doc.nodes.nodeType = [9, 1, 3];
+    doc.nodes.backendNodeId = [1, 2, 3];
+    doc.layout.bounds = [
+      [0, 0, 1000, 700],
+      [0, 5000, 100, 0],
+      [0, 5000, 50, 20],
+    ];
+    return plain([...lib.buildInvisibleSet({ strings, documents })]);
+  };
+  assert.ok(texts({}).includes(3));
+  assert.deepEqual(texts({ "clip-path": shape }), []);
 });
 
 test("a part on the screen is there again before anyone looks", async () => {

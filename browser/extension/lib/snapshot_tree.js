@@ -4,6 +4,7 @@
 
 import {
   ALWAYS_DRAWN,
+  DRAWN_FOR_READING,
   AX_VALUE_MAX_CHARS,
   INTERACTABLE_ROLES,
   MAX_CAPTURE_NODES,
@@ -597,7 +598,8 @@ function hidesItsText(style, strings, box) {
     CLIPPED_AWAY.test(strings[style[STYLE_CLIP_PATH]] || "") ||
     (box !== null &&
       (box[2] <= 1 || box[3] <= 1) &&
-      strings[style[STYLE_OVERFLOW]] !== "visible")
+      strings[style[STYLE_OVERFLOW]] !== "visible" &&
+      strings[style[STYLE_CLIP_PATH]] !== DRAWN_FOR_READING)
   );
 }
 

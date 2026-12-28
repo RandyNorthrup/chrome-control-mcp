@@ -101,6 +101,10 @@ export const SNAPSHOT_STYLES = [
 export const ALWAYS_DRAWN =
   "^(?:contents|inline(?: list-item)?|(?:inline-)?table|table-(?:caption|row|(?:row|header|footer)-group)|ruby.*)$";
 
+// What a part drawn for a reading is given as its `clip-path` when it has no size to be seen in until
+// then: a shape that cuts nothing away, which no page has a reason to ask for.
+export const DRAWN_FOR_READING = "inset(0px -1px -1px 0px)";
+
 export const MAX_READ_CHARS = 200000;
 
 // What one read returns when the caller names no size: a page at a time, under the size at
