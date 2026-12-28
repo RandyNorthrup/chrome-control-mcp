@@ -9,10 +9,15 @@
 #include <QStringList>
 #include <QtGlobal>
 
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
+#include <optional>
+#include <thread>
 
 /// @file clean_browser.h
 /// @brief A separate browser this server starts itself, on an empty profile
@@ -31,6 +36,10 @@
 /// port is opened. And the relay finds this server alone, because the browser
 /// is started with a rendezvous directory of its own, so no other server on the
 /// computer is ever offered the browser.
+///
+/// Chrome started this way goes on running, unseen, once its last window is
+/// closed. CleanBrowser looks after that: a browser without a tab is closed
+/// within a few seconds, whoever closed the last one, and its profile deleted.
 ///
 /// The browser ends with the server however the server ends: Chrome quits when
 /// its debugging pipe closes. A folder a killed server left is removed by the
@@ -104,7 +113,7 @@ public:
 
   /// Start it, with everything it starts ending with it. Null with @p error
   /// set when it cannot be.
-  [[nodiscard]] static std::unique_ptr<BrowserProcess> start(const Start &start,
+  [[nodiscard]] static std::unique_ptr<BrowserProcess> start(const Start &what,
                                                              QString *error);
 
   /// Ends the browser if it is still running.
@@ -156,6 +165,9 @@ public:
     QString host_executable; ///< What its native-messaging host is to be.
     QString folder_base;     ///< cleanBrowserFolderBase().
     std::chrono::milliseconds start_timeout{30'000};
+    /// How often to look whether it has a tab left. Twice without one in a row
+    /// is the end of it.
+    std::chrono::milliseconds look_every{2'000};
   };
   using Cancelled = std::function<bool()>;
 
@@ -178,9 +190,19 @@ public:
   /// Load the extension, which then connects by itself.
   [[nodiscard]] bool loadExtension(const Cancelled &cancelled, QString *error);
 
+  /// From now on, close it once its last tab is gone. Until hadTab() it gets
+  /// half a minute to have one.
+  void watch();
+  /// A tab was opened in it.
+  void hadTab() { had_tab_ = true; }
+
   [[nodiscard]] const QString &name() const { return plan_.name; }
-  [[nodiscard]] quint64 pid() const;
+  [[nodiscard]] quint64 pid() const { return pid_; }
+  /// Whether it is there to be used. One being closed is not.
   [[nodiscard]] bool running();
+  /// Whether it says that it has no tab open. With @p one_closed, a tab was
+  /// closed just now, which it can go on counting for a moment.
+  [[nodiscard]] bool isEmpty(bool one_closed);
   /// What the browser itself said about not working, for an error message.
   [[nodiscard]] QString lastWords() const;
 
@@ -192,16 +214,35 @@ public:
                                                const QString &folder);
 
 private:
+  // These three are called with mutex_ held.
   [[nodiscard]] bool call(const QString &method, const QJsonObject &params,
                           std::chrono::milliseconds timeout,
                           const Cancelled &cancelled, QJsonObject *result,
                           QString *error);
+  [[nodiscard]] std::optional<int> countTabs();
+  void end();
 
-  Plan plan_;
+  // The watching thread: looks every Plan::look_every until told to stop.
+  void lookAfter();
+  // Whether it was told to stop, waiting up to @p time to be.
+  [[nodiscard]] bool toldToStop(std::chrono::milliseconds time);
+
+  const Plan plan_;
   QString folder_;
+  quint64 pid_{0};
+  // Held for whatever is done with the process or said over its pipe, which
+  // the calling thread and the watching one both do.
+  std::mutex mutex_;
   std::unique_ptr<BrowserProcess> process_;
+  std::atomic<bool> ending_{false};
+  std::atomic<bool> had_tab_{false};
   QByteArray unread_;
   int last_call_{0};
+
+  std::mutex stop_mutex_;
+  std::condition_variable stop_told_;
+  bool stop_{false};
+  std::thread watcher_;
 };
 
 } // namespace chrome_control_mcp

@@ -229,6 +229,13 @@ test("up to four at once, each with a name and a browser of its own", async (t) 
   await refused(client, { profile: "clean:no spaces" }, /1 to 20 letters/);
   await refused(client, { profile: `clean:${"x".repeat(21)}` }, /1 to 20/);
   assert.deepEqual(folders(pidOf(client)), [], "a bad name starts nothing");
+  const cookies = await client.tool("browser_cookies", {
+    action: "list",
+    url: "https://shop.test/",
+    profile: "clean",
+  });
+  assert.match(cookies.text, /No separate browser "clean" is open/);
+  assert.deepEqual(folders(pidOf(client)), [], "nor does a call for cookies");
 
   const names = ["clean", "clean:b", "clean:c-3", "clean:d_4"];
   const pids = new Set();
@@ -315,6 +322,48 @@ test("one kept open stays until it is released for good", async (t) => {
   assert.match(await release(client), /"clean" is closed/);
   assert.equal(alive(tab.browser_pid), false);
   await client.close();
+});
+
+test("it goes with its last tab, whoever closes that", async (t) => {
+  if (skip) {
+    t.skip(skip);
+    return;
+  }
+  const client = await server();
+  const open = async () => {
+    const reply = await client.tool("browser_new_tab", { profile: "clean" });
+    assert.equal(reply.isError, false, reply.text);
+    return JSON.parse(reply.text);
+  };
+  const close = async ({ tab_id }) => {
+    const reply = await client.tool("browser_close_tab", { tab_id });
+    assert.equal(reply.isError, false, reply.text);
+    return reply.result.content.map((block) => block.text).join("\n");
+  };
+  const first = await open();
+  const second = await open();
+  assert.doesNotMatch(await close(first), /profile deleted/);
+  assert.ok(alive(first.browser_pid));
+  assert.match(await close(second), /"clean" is closed and its profile dele/);
+  assert.equal(alive(first.browser_pid), false);
+  assert.deepEqual(folders(pidOf(client)), []);
+  await client.close();
+
+  // The user closes its window, and no agent asks for anything after that.
+  const left = await server("--fake-closed-after=100");
+  const tab = await left.json("browser_new_tab", { profile: "clean" });
+  await until("the browser ended", () => !alive(tab.browser_pid));
+  await until("its folder is gone", () => folders(pidOf(left)).length === 0);
+  assert.deepEqual(await profilesOf(left), []);
+  const next = await left.tool("browser_new_tab", { profile: "clean" });
+  assert.match(next.result.content[1].text, /its tabs and sign-ins are gone/);
+  await left.close();
+
+  // One that no tab opens in is not kept for later.
+  const without = await server("--fake-no-tab");
+  await refused(without, { profile: "clean" }, /does not do this/);
+  assert.deepEqual(folders(pidOf(without)), []);
+  await without.close();
 });
 
 test("the person running the server can turn them off", async (t) => {

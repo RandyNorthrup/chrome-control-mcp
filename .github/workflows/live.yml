@@ -456,6 +456,31 @@ jobs:
             "${chrome_args[@]}" tests/e2e/profiles_e2e.mjs \
             | tee live-reports/profiles-upgrade.json
 
+      # Separate empty browsers beside the user's, headless and then visible (on Linux under Xvfb): what
+      # they send a web server, what they are used for, and that no process and no file is left of them
+      # -- released, closed, or with their server killed. The last one is the Chrome installed on the
+      # runner, which is Google's own build and not the one for testing.
+      - name: Separate browsers E2E
+        if: ${{ !cancelled() && steps.chrome.outcome == 'success' }}
+        shell: bash
+        env:
+          CHROME_PATH: ${{ steps.chrome.outputs.path }}
+          SERVER_EXECUTABLE: ${{ matrix.executable }}
+          CHROME_ARGS: ${{ matrix.chrome-args }}
+        run: |
+          read -r -a chrome_args <<< "$CHROME_ARGS"
+          display=()
+          if [ "$RUNNER_OS" = Linux ]; then display=(xvfb-run -a); fi
+          ended=0
+          for windows in headless visible; do
+            CHROME_CONTROL_MCP_CLEAN_BROWSER=$windows "${display[@]}" \
+              node tests/e2e/isolated_run.mjs --chrome="$CHROME_PATH" \
+              --executable="$SERVER_EXECUTABLE" \
+              "${chrome_args[@]}" tests/e2e/clean_browser_e2e.mjs \
+              | tee "live-reports/clean-browser-$windows.json" || ended=1
+          done
+          exit "$ended"
+
       # Files far past the old 16 MiB bound, staged in the page a piece at a time: a 300 MiB file by
       # ref and 40 MiB ones through a caught picker, a drop zone and showOpenFilePicker, each hashed
       # by the page; a page reloading mid-delivery; and the operator's bound on a second server.

@@ -215,9 +215,11 @@ private:
   /// the most recently focused, else the oldest connection.
   [[nodiscard]] quint64 lastFocusedConnection();
   /// Have the separate browser @p wanted names running and connected, starting
-  /// it when it is not. False with @p error set when it cannot be. @p note is
+  /// it when it is not and @p may_start says so, as for a call that opens a
+  /// tab in it. False with @p error set when it cannot be. @p note is
   /// what to tell the agent when it is not the browser it had before.
-  [[nodiscard]] bool openCleanBrowser(const CleanProfile &wanted, QString *note,
+  [[nodiscard]] bool openCleanBrowser(const CleanProfile &wanted,
+                                      bool may_start, QString *note,
                                       QString *error);
   /// Start one, up to its extension being connected.
   [[nodiscard]] std::unique_ptr<CleanBrowser>
@@ -233,6 +235,12 @@ private:
   /// more. What was closed is added to @p note.
   void closeReleasedBrowser(quint64 id, const QJsonObject &arguments,
                             const QJsonObject &reply, QString &note);
+  /// After a tab of connection @p id closed, or did not open: close its browser
+  /// when it is a separate one and has no other. What was closed is added to
+  /// @p note.
+  void closeEmptiedBrowser(quint64 id, QString &note);
+  /// closeCleanBrowser(), said in @p note.
+  void closeSeparateBrowser(const QString &name, QString &note);
   /// Whether @p tab_id, which a reply of @p id names, is already the number of
   /// a tab in another browser. The numbers are drawn at random by each, so
   /// this all but never happens; when it does, neither tab can be told from

@@ -16,6 +16,7 @@
 #include <array>
 #include <cerrno>
 #include <csignal>
+#include <iterator>
 #include <limits>
 #include <system_error>
 #include <thread>
@@ -94,9 +95,9 @@ class CStrings {
 public:
   explicit CStrings(const QList<QByteArray> &strings) : strings_(strings) {
     pointers_.reserve(static_cast<std::size_t>(strings_.size()) + 1);
-    for (QByteArray &each : strings_) {
-      pointers_.push_back(each.data());
-    }
+    std::transform(strings_.begin(), strings_.end(),
+                   std::back_inserter(pointers_),
+                   [](QByteArray &each) { return each.data(); });
     pointers_.push_back(nullptr);
   }
   [[nodiscard]] char *const *data() const { return pointers_.data(); }
@@ -106,11 +107,30 @@ private:
   std::vector<char *> pointers_;
 };
 
+// waitpid, asked again when a signal interrupted it.
+pid_t waitForProcess(pid_t pid, int options) {
+  pid_t seen = ::waitpid(pid, nullptr, options);
+  while (seen < 0 && errno == EINTR) {
+    seen = ::waitpid(pid, nullptr, options);
+  }
+  return seen;
+}
+
+unsigned int spawnFlags() {
+  const unsigned int flags = static_cast<unsigned int>(POSIX_SPAWN_SETPGROUP) |
+                             static_cast<unsigned int>(POSIX_SPAWN_SETSIGMASK) |
+                             static_cast<unsigned int>(POSIX_SPAWN_SETSIGDEF);
+#ifdef Q_OS_MACOS
+  return flags | static_cast<unsigned int>(POSIX_SPAWN_CLOEXEC_DEFAULT);
+#else
+  return flags;
+#endif
+}
+
 // How the new process differs from this one.
 class SpawnSetup {
 public:
-  SpawnSetup() {
-    ok_ = posix_spawn_file_actions_init(&actions_) == 0;
+  SpawnSetup() : ok_(posix_spawn_file_actions_init(&actions_) == 0) {
     if (ok_ && posix_spawnattr_init(&attributes_) != 0) {
       (void)posix_spawn_file_actions_destroy(&actions_);
       ok_ = false;
@@ -138,12 +158,6 @@ public:
     (void)sigemptyset(&none);
     (void)sigemptyset(&defaults);
     (void)sigaddset(&defaults, SIGPIPE);
-    unsigned int flags = static_cast<unsigned int>(POSIX_SPAWN_SETPGROUP) |
-                         static_cast<unsigned int>(POSIX_SPAWN_SETSIGMASK) |
-                         static_cast<unsigned int>(POSIX_SPAWN_SETSIGDEF);
-#ifdef Q_OS_MACOS
-    flags |= static_cast<unsigned int>(POSIX_SPAWN_CLOEXEC_DEFAULT);
-#endif
     return ok_ &&
            posix_spawn_file_actions_addopen(&actions_, STDIN_FILENO,
                                             "/dev/null", O_RDONLY, 0) == 0 &&
@@ -159,8 +173,8 @@ public:
            posix_spawnattr_setpgroup(&attributes_, 0) == 0 &&
            posix_spawnattr_setsigmask(&attributes_, &none) == 0 &&
            posix_spawnattr_setsigdefault(&attributes_, &defaults) == 0 &&
-           posix_spawnattr_setflags(&attributes_, static_cast<short>(flags)) ==
-               0;
+           posix_spawnattr_setflags(&attributes_,
+                                    static_cast<short>(spawnFlags())) == 0;
   }
 
   [[nodiscard]] const posix_spawn_file_actions_t *actions() const {
@@ -173,12 +187,12 @@ public:
 private:
   posix_spawn_file_actions_t actions_{};
   posix_spawnattr_t attributes_{};
-  bool ok_{false};
+  bool ok_;
 };
 
 } // namespace
 
-std::unique_ptr<BrowserProcess> BrowserProcess::start(const Start &start,
+std::unique_ptr<BrowserProcess> BrowserProcess::start(const Start &what,
                                                       QString *error) {
   Descriptor browser_reads;
   Descriptor to_browser;
@@ -192,18 +206,18 @@ std::unique_ptr<BrowserProcess> BrowserProcess::start(const Start &start,
     return nullptr;
   }
   SpawnSetup setup;
-  if (!setup.fill(QFile::encodeName(start.log_path), browser_reads.get(),
+  if (!setup.fill(QFile::encodeName(what.log_path), browser_reads.get(),
                   browser_writes.get())) {
     setError(error, QStringLiteral("Cannot prepare the browser's process."));
     return nullptr;
   }
-  const QByteArray program = QFile::encodeName(start.program);
+  const QByteArray program = QFile::encodeName(what.program);
   QList<QByteArray> arguments{program};
-  for (const QString &argument : start.arguments) {
+  for (const QString &argument : what.arguments) {
     arguments.append(QFile::encodeName(argument));
   }
   QList<QByteArray> environment;
-  for (const QString &variable : start.environment) {
+  for (const QString &variable : what.environment) {
     environment.append(variable.toLocal8Bit());
   }
   pid_t pid = -1;
@@ -212,7 +226,7 @@ std::unique_ptr<BrowserProcess> BrowserProcess::start(const Start &start,
                                  CStrings(environment).data());
   if (failed != 0 || pid <= 0) {
     setError(error, QStringLiteral("Cannot start %1: %2")
-                        .arg(start.program, reason(failed)));
+                        .arg(what.program, reason(failed)));
     return nullptr;
   }
   std::unique_ptr<BrowserProcess> process(new BrowserProcess);
@@ -232,14 +246,9 @@ bool BrowserProcess::running() {
   if (pid_ == 0 || ended_) {
     return false;
   }
-  const pid_t pid = static_cast<pid_t>(pid_);
-  pid_t seen = -1;
-  do {
-    seen = ::waitpid(pid, nullptr, WNOHANG);
-  } while (seen < 0 && errno == EINTR);
   // Zero is a process that has not ended. An error is one that is not this
   // process's to wait for any more, which is as gone as one that ended.
-  ended_ = seen != 0;
+  ended_ = waitForProcess(static_cast<pid_t>(pid_), WNOHANG) != 0;
   return !ended_;
 }
 
@@ -258,15 +267,12 @@ void BrowserProcess::end() {
   if (!running()) {
     return;
   }
-  const pid_t pid = static_cast<pid_t>(pid_);
+  const auto browser = static_cast<pid_t>(pid_);
   // The group, which the browser leads, and the browser itself should the
   // group not exist yet.
-  (void)::kill(-pid, SIGKILL);
-  (void)::kill(pid, SIGKILL);
-  pid_t seen = -1;
-  do {
-    seen = ::waitpid(pid, nullptr, 0);
-  } while (seen < 0 && errno == EINTR);
+  (void)::kill(-browser, SIGKILL);
+  (void)::kill(browser, SIGKILL);
+  (void)waitForProcess(browser, 0);
   ended_ = true;
 }
 

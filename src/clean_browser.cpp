@@ -21,6 +21,7 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QLatin1StringView>
 #include <QProcessEnvironment>
@@ -49,6 +50,15 @@ constexpr milliseconds kRemoveGrace{3'000};
 constexpr milliseconds kRemovePoll{100};
 // How often a wait on the pipe looks at whether the call was canceled.
 constexpr milliseconds kReadSlice{100};
+// How long it gets to say how many tabs it has, and how often a closed one that
+// is still counted is asked after.
+constexpr milliseconds kCountTimeout{2'000};
+constexpr milliseconds kCountPoll{20};
+constexpr int kCountTries = 5;
+// How many looks in a row without a tab are the end of it, and how many before
+// it has had one.
+constexpr int kLooksWithoutATab = 2;
+constexpr int kLooksBeforeTheFirstTab = 15;
 // How much of the browser's error output an error message quotes.
 constexpr qint64 kLastWordsBytes = 4'096;
 constexpr qsizetype kLastWordsChars = 300;
@@ -292,7 +302,7 @@ QString cleanBrowserProgram(const CleanBrowserSettings &settings,
                  .arg(settings.program));
     return {};
   }
-  const QString running =
+  QString running =
       user_browser_pid != 0 ? imageOf(user_browser_pid) : QString();
   if (!running.isEmpty() && isProgram(running)) {
     return running;
@@ -457,6 +467,7 @@ QStringList CleanBrowser::commandLine(const Plan &plan, const QString &folder) {
 }
 
 bool CleanBrowser::launch(const Cancelled &cancelled, QString *error) {
+  const std::lock_guard<std::mutex> lock(mutex_);
   QProcessEnvironment environment = QProcessEnvironment::systemEnvironment();
   environment.insert(QString::fromLatin1(kBrowserBridgeRuntimeDirVariable),
                      QDir::toNativeSeparators(runtimeDirectory()));
@@ -469,6 +480,7 @@ bool CleanBrowser::launch(const Cancelled &cancelled, QString *error) {
   if (!process_) {
     return false;
   }
+  pid_ = process_->pid();
   QString why;
   if (!call(QStringLiteral("Browser.getVersion"), {}, plan_.start_timeout,
             cancelled, nullptr, &why)) {
@@ -484,6 +496,7 @@ bool CleanBrowser::launch(const Cancelled &cancelled, QString *error) {
 }
 
 bool CleanBrowser::loadExtension(const Cancelled &cancelled, QString *error) {
+  const std::lock_guard<std::mutex> lock(mutex_);
   QJsonObject result;
   QString why;
   if (!call(QStringLiteral("Extensions.loadUnpacked"),
@@ -507,9 +520,69 @@ bool CleanBrowser::loadExtension(const Cancelled &cancelled, QString *error) {
   return true;
 }
 
-quint64 CleanBrowser::pid() const { return process_ ? process_->pid() : 0; }
+bool CleanBrowser::running() {
+  const std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
+  // When the watching thread has it, it is asking a running browser something.
+  return !ending_ && (!lock.owns_lock() || (process_ && process_->running()));
+}
 
-bool CleanBrowser::running() { return process_ && process_->running(); }
+void CleanBrowser::watch() {
+  if (!watcher_.joinable()) {
+    watcher_ = std::thread([this] { lookAfter(); });
+  }
+}
+
+void CleanBrowser::lookAfter() {
+  int without = 0;
+  while (!toldToStop(plan_.look_every)) {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    if (!process_ || !process_->running()) {
+      end(); // it is gone, and its folder has no more use
+      return;
+    }
+    const std::optional<int> tabs = countTabs();
+    if (!tabs) {
+      continue; // too busy to say, or being told to stop
+    }
+    without = *tabs > 0 ? 0 : without + 1;
+    if (without >= (had_tab_ ? kLooksWithoutATab : kLooksBeforeTheFirstTab)) {
+      end();
+      return;
+    }
+  }
+}
+
+bool CleanBrowser::toldToStop(milliseconds time) {
+  std::unique_lock<std::mutex> lock(stop_mutex_);
+  return stop_told_.wait_for(lock, time, [this] { return stop_; });
+}
+
+bool CleanBrowser::isEmpty(bool one_closed) {
+  const std::lock_guard<std::mutex> lock(mutex_);
+  std::optional<int> tabs = countTabs();
+  for (int tries = 1; one_closed && tabs == 1 && tries < kCountTries; ++tries) {
+    std::this_thread::sleep_for(kCountPoll);
+    tabs = countTabs();
+  }
+  return tabs == 0;
+}
+
+std::optional<int> CleanBrowser::countTabs() {
+  QJsonObject result;
+  if (!call(
+          QStringLiteral("Target.getTargets"), {}, kCountTimeout,
+          [this] { return toldToStop(milliseconds::zero()); }, &result,
+          nullptr)) {
+    return std::nullopt;
+  }
+  const QJsonArray targets =
+      result.value(QStringLiteral("targetInfos")).toArray();
+  return static_cast<int>(
+      std::count_if(targets.cbegin(), targets.cend(), [](const auto &target) {
+        return target.toObject().value(QStringLiteral("type")).toString() ==
+               QLatin1String("page");
+      }));
+}
 
 QString CleanBrowser::lastWords() const {
   QFile log(QDir(folder_).filePath(QStringLiteral("browser.log")));
@@ -534,6 +607,20 @@ QString CleanBrowser::lastWords() const {
 }
 
 void CleanBrowser::close() {
+  {
+    const std::lock_guard<std::mutex> lock(stop_mutex_);
+    stop_ = true;
+  }
+  stop_told_.notify_all();
+  if (watcher_.joinable()) {
+    watcher_.join();
+  }
+  const std::lock_guard<std::mutex> lock(mutex_);
+  end();
+}
+
+void CleanBrowser::end() {
+  ending_ = true;
   if (process_) {
     if (process_->running() &&
         !(process_->write(

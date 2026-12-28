@@ -22,6 +22,9 @@
 //   --fake-no-relay         loads it, and the extension never connects
 //   --fake-dies-loaded      ends once it has loaded it
 //   --fake-stays            does not close when asked to, or when its pipe does
+//   --fake-closed-after=<n> the user closes its window, n ms after the first
+//   tab
+//   --fake-no-tab           cannot open one
 
 #include "chrome_control_mcp/native_messaging.h"
 
@@ -35,11 +38,13 @@
 #include <QProcess>
 #include <QSettings>
 #include <QStringList>
+#include <QTimer>
 
 #include <array>
 #include <cstdio>
 #include <cstdlib>
 #include <map>
+#include <set>
 #include <thread>
 
 #ifdef Q_OS_WIN
@@ -317,6 +322,17 @@ private:
       quit();
       return;
     }
+    if (method == QLatin1String("Target.getTargets")) {
+      QJsonArray targets{QJsonObject{
+          {QStringLiteral("type"), QStringLiteral("service_worker")}}};
+      for (qsizetype tab = 0; tab < static_cast<qsizetype>(open_.size());
+           ++tab) {
+        targets.append(
+            QJsonObject{{QStringLiteral("type"), QStringLiteral("page")}});
+      }
+      answer(message, result, {{QStringLiteral("targetInfos"), targets}});
+      return;
+    }
     if (method == QLatin1String("Extensions.loadUnpacked")) {
       load(message);
     }
@@ -408,8 +424,11 @@ private:
   void run(const QJsonObject &frame) {
     const QString command = frame.value(QStringLiteral("cmd")).toString();
     QJsonObject payload{{QStringLiteral("ok"), true}};
-    if (command == QLatin1String("newTab")) {
+    if (command == QLatin1String("newTab") &&
+        !has(QStringLiteral("--fake-no-tab"))) {
       const qint64 tab = next_tab_++;
+      open_.insert(tab);
+      closeLater();
       tabs_.emplace(tab, frame.value(QStringLiteral("agent")).toString());
       payload.insert(QStringLiteral("tab_id"), tab);
       payload.insert(QStringLiteral("profile"), profileName());
@@ -424,6 +443,7 @@ private:
     } else if (command == QLatin1String("closeTab")) {
       const qint64 tab = frame.value(QStringLiteral("tab_id")).toInteger();
       tabs_.erase(tab);
+      open_.erase(tab);
       payload.insert(QStringLiteral("closed"), tab);
     } else if (command == QLatin1String("release")) {
       release(frame, &payload);
@@ -449,6 +469,16 @@ private:
          {QStringLiteral("id"), frame.value(QStringLiteral("id"))},
          {QStringLiteral("cmd"), command},
          {QStringLiteral("payload"), payload}});
+  }
+
+  void closeLater() {
+    const int after = valueOf(QStringLiteral("--fake-closed-after=")).toInt();
+    if (after > 0 && open_.size() == 1) {
+      QTimer::singleShot(after, this, [this] {
+        tabs_.clear();
+        open_.clear();
+      });
+    }
   }
 
   [[nodiscard]] QJsonArray tabList() const {
@@ -481,6 +511,7 @@ private:
         kept.append(it->first);
       } else {
         closed.append(it->first);
+        open_.erase(it->first);
       }
       it = tabs_.erase(it);
     }
@@ -496,7 +527,8 @@ private:
   QByteArray unread_;
   QProcess relay_;
   QByteArray frames_;
-  std::map<qint64, QString> tabs_;
+  std::map<qint64, QString> tabs_; // held, and by which agent
+  std::set<qint64> open_;
   qint64 next_tab_{0};
   qsizetype offered_{0};
 };

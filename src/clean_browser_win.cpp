@@ -196,7 +196,7 @@ HANDLE makeJob() {
 
 } // namespace
 
-std::unique_ptr<BrowserProcess> BrowserProcess::start(const Start &start,
+std::unique_ptr<BrowserProcess> BrowserProcess::start(const Start &what,
                                                       QString *error) {
   Handle browser_reads;
   Handle to_browser;
@@ -209,7 +209,7 @@ std::unique_ptr<BrowserProcess> BrowserProcess::start(const Start &start,
     return nullptr;
   }
   Handle log;
-  log.put(openForBrowser(start.log_path, GENERIC_WRITE, CREATE_NEW));
+  log.put(openForBrowser(what.log_path, GENERIC_WRITE, CREATE_NEW));
   Handle nothing;
   nothing.put(openForBrowser(QStringLiteral("NUL"),
                              GENERIC_READ | GENERIC_WRITE, OPEN_EXISTING));
@@ -228,15 +228,15 @@ std::unique_ptr<BrowserProcess> BrowserProcess::start(const Start &start,
   const auto number = [](HANDLE handle) {
     return static_cast<quint32>(reinterpret_cast<quintptr>(handle));
   };
-  QStringList words{quoted(QDir::toNativeSeparators(start.program)),
+  QStringList words{quoted(QDir::toNativeSeparators(what.program)),
                     QStringLiteral("--remote-debugging-io-pipes=%1,%2")
                         .arg(number(browser_reads.get()))
                         .arg(number(browser_writes.get()))};
-  for (const QString &argument : start.arguments) {
+  for (const QString &argument : what.arguments) {
     words.append(quoted(argument));
   }
   std::wstring command_line = words.join(QLatin1Char(' ')).toStdWString();
-  std::vector<wchar_t> environment = environmentBlock(start.environment);
+  std::vector<wchar_t> environment = environmentBlock(what.environment);
 
   STARTUPINFOEXW startup{};
   startup.StartupInfo.cb = sizeof(startup);
@@ -248,14 +248,13 @@ std::unique_ptr<BrowserProcess> BrowserProcess::start(const Start &start,
   PROCESS_INFORMATION started{};
   // Suspended until it is in its job, so nothing it starts is outside it.
   if (CreateProcessW(
-          QDir::toNativeSeparators(start.program).toStdWString().c_str(),
+          QDir::toNativeSeparators(what.program).toStdWString().c_str(),
           command_line.data(), nullptr, nullptr, TRUE,
           CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT |
               EXTENDED_STARTUPINFO_PRESENT,
           environment.data(), nullptr, &startup.StartupInfo,
           &started) == FALSE) {
-    setError(error,
-             lastError(QStringLiteral("Starting %1").arg(start.program)));
+    setError(error, lastError(QStringLiteral("Starting %1").arg(what.program)));
     return nullptr;
   }
   std::unique_ptr<BrowserProcess> process(new BrowserProcess);
@@ -272,8 +271,7 @@ std::unique_ptr<BrowserProcess> BrowserProcess::start(const Start &start,
   }
   const bool resumed = ResumeThread(started.hThread) != static_cast<DWORD>(-1);
   if (!resumed) {
-    setError(error,
-             lastError(QStringLiteral("Starting %1").arg(start.program)));
+    setError(error, lastError(QStringLiteral("Starting %1").arg(what.program)));
   }
   CloseHandle(started.hThread);
   return resumed ? std::move(process) : nullptr;

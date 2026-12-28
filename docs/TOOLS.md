@@ -95,6 +95,38 @@ had focus the oldest connection counts as last focused, and a profile whose exte
 by `index`, `browser_group_tabs`) act in the current profile, whose listing the indices
 come from -- prefer `tab_id`.
 
+### A separate, empty browser
+
+`profile: "clean"` on `browser_new_tab`, or on `browser_window` with `action: "new"`, opens the tab
+in a browser the server starts for it: the same Chrome, Edge, Brave or Chromium the user has, on an
+empty profile, with none of their sign-ins, cookies, history or tabs in it. Nothing done there
+reaches the user's own profile. Every tool works in it as it does in the user's browser, and calls
+with its `tab_id` go to it.
+
+- `clean:<name>` keeps several apart -- two accounts of one site side by side, say. A name has 1 to 20
+  letters, digits, `-` or `_`. The same name is the same browser until it closes; four can be open at
+  once.
+- It closes, and its profile is deleted, when its last tab is closed or released, when the user closes
+  its windows, or when the server ends in any way. The reply that closed it says so. `browser_release`
+  with `keep_open: true` leaves it to the user until the server ends.
+- Naming one that has closed or crashed opens a new one, and the reply says that the tabs and sign-ins
+  of the last are gone. Only a call that opens a tab starts one; any other that names one which is not
+  open is refused.
+- The first tab in one takes a second or two, for a browser to start. Later ones take what any tab does.
+- `browser_tabs` gives `clean` as the `profile` of its tabs, and `browser_extension_status` lists it with
+  `separate_browser: true`.
+- A profile of the user's that is itself called `clean` is reached by its account email, or by giving it
+  another name on the extension's options page.
+
+On Windows the server has to be registered first (`browser_extension_install`); the extension itself
+needs no loading into it anywhere. These environment variables of the server decide the rest:
+
+| Variable                                | Meaning                                                                                                                      |
+| --------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| `CHROME_CONTROL_MCP_CLEAN_BROWSER`      | `visible` (the default), `headless` (the default on Linux without a display), or `off`. Always off in the read-only profile. |
+| `CHROME_CONTROL_MCP_CLEAN_BROWSER_PATH` | The browser to start, by its full path. Otherwise the one the user is running, else the first one found installed.           |
+| `CHROME_CONTROL_MCP_CLEAN_BROWSER_ARGS` | More switches for its command line, separated by spaces.                                                                     |
+
 ## Navigation and capture
 
 - `browser_navigate`
@@ -818,7 +850,9 @@ pinned ID (`extension_id`) and the Chrome Web Store build's (`store_extension_id
 `installed_version` (null when not said: older than 1.9.0), and `notice`, the same advice the first
 reply on a connection carries, empty when everything agrees -- all of the newest connection -- and
 `profiles`, one entry per connected Chrome profile with its `name`, `email` (null when not signed
-in), versions and `notice`.
+in), versions, `notice` and whether it is a [separate browser](#a-separate-empty-browser) of this
+server's (`separate_browser`). The versions outside `profiles` are those of the user's browser where one
+is connected.
 
 `browser_extension_uninstall` reports whether it actually removed anything. Removing a registration
 that was never there succeeds at the system-call level on both platforms -- a missing key and a

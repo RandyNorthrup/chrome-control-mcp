@@ -84,6 +84,15 @@ bool extensionBehind(const BridgePeerVersions &peer) {
              QVersionNumber::fromString(serverVersionText());
 }
 
+// Whether a call opens a tab, in a window there is or a new one.
+bool opensTab(const QString &name, const QJsonObject &arguments) {
+  return name == QLatin1String("browser_new_tab") ||
+         (name == QLatin1String("browser_window") &&
+          arguments.value(QStringLiteral("action"))
+                  .toString()
+                  .compare(QStringLiteral("new"), Qt::CaseInsensitive) == 0);
+}
+
 } // namespace
 
 QString bridgeVersionNotice(const QString &server,
@@ -439,7 +448,8 @@ quint64 BrowserControl::cleanConnection(const QString &name) const {
   return found != known_.crend() ? found->first : 0;
 }
 
-bool BrowserControl::openCleanBrowser(const CleanProfile &wanted, QString *note,
+bool BrowserControl::openCleanBrowser(const CleanProfile &wanted,
+                                      bool may_start, QString *note,
                                       QString *error) {
   if (!wanted.error.isEmpty()) {
     setError(error, wanted.error);
@@ -453,12 +463,19 @@ bool BrowserControl::openCleanBrowser(const CleanProfile &wanted, QString *note,
   }
   if (const auto open = clean_.find(wanted.name); open != clean_.end()) {
     // Its extension may be a moment from connecting again.
-    if (open->second->running() &&
+    if (open->second->running() && !open->second->isEmpty(false) &&
         pipe_.waitForBrowser(open->second->pid(), relay_attach_wait_)) {
       return true;
     }
     closeCleanBrowser(wanted.name);
     lost_browsers_.insert(wanted.name);
+  }
+  if (!may_start) {
+    setError(error, QStringLiteral("No separate browser \"%1\" is open. "
+                                   "browser_new_tab with that profile opens "
+                                   "one.")
+                        .arg(wanted.name));
+    return false;
   }
   if (clean_.size() >= static_cast<std::size_t>(kMaxCleanBrowsers)) {
     QStringList names;
@@ -480,6 +497,7 @@ bool BrowserControl::openCleanBrowser(const CleanProfile &wanted, QString *note,
   if (!browser) {
     return false;
   }
+  browser->watch();
   clean_.emplace(wanted.name, std::move(browser));
   if (lost_browsers_.remove(wanted.name)) {
     *note = QStringLiteral("The separate browser \"%1\" there was had closed "
@@ -580,12 +598,25 @@ void BrowserControl::closeReleasedBrowser(quint64 id,
       reply.value(QStringLiteral("other_agents_tabs_held")).toInteger() > 0) {
     return;
   }
-  const QString name = known->second.clean;
-  closeCleanBrowser(name);
+  closeSeparateBrowser(known->second.clean, note);
+}
+
+void BrowserControl::closeEmptiedBrowser(quint64 id, QString &note) {
+  const auto known = known_.find(id);
+  const auto open =
+      known != known_.end() ? clean_.find(known->second.clean) : clean_.end();
+  if (open != clean_.end() && open->second->isEmpty(true)) {
+    closeSeparateBrowser(known->second.clean, note);
+  }
+}
+
+void BrowserControl::closeSeparateBrowser(const QString &name, QString &note) {
+  // Told first: the name may be the browser's own, and goes with it.
   note += (note.isEmpty() ? QString() : QStringLiteral("\n")) +
           QStringLiteral("The separate browser \"%1\" is closed and its "
                          "profile deleted.")
               .arg(name);
+  closeCleanBrowser(name);
 }
 
 bool BrowserControl::numberIsTaken(quint64 id, qint64 tab_id) const {
@@ -771,11 +802,7 @@ quint64 BrowserControl::routeOne(const QString &name,
     const quint64 owner = ownerOfWindow(window_id);
     return owner != 0 ? owner : currentConnection();
   }
-  if (name == QLatin1String("browser_new_tab") ||
-      (name == QLatin1String("browser_window") &&
-       arguments.value(QStringLiteral("action"))
-               .toString()
-               .compare(QStringLiteral("new"), Qt::CaseInsensitive) == 0)) {
+  if (opensTab(name, arguments)) {
     return lastFocusedConnection();
   }
   return currentConnection();
@@ -1083,7 +1110,8 @@ ToolResult BrowserControl::dispatch(const QString &name,
   QString note;
   if (clean.asked) {
     QString why = session_.argumentsError(name, given);
-    if (!why.isEmpty() || !openCleanBrowser(clean, &note, &why)) {
+    if (!why.isEmpty() ||
+        !openCleanBrowser(clean, opensTab(name, given), &note, &why)) {
       return errorResult(why);
     }
   }
@@ -1176,6 +1204,13 @@ ToolResult BrowserControl::dispatch(const QString &name,
   ToolResult result = exchange(target, outgoing, &payload);
   if (name == QLatin1String("browser_release") && !result.is_error) {
     closeReleasedBrowser(target, arguments, payload, note);
+  } else if (const auto opened = clean_.find(clean.name);
+             opened != clean_.end() && opensTab(name, arguments) &&
+             !result.is_error) {
+    opened->second->hadTab();
+  } else if (name == QLatin1String("browser_close_tab") ||
+             name == QLatin1String("browser_window") || clean.asked) {
+    closeEmptiedBrowser(target, note);
   }
   result.note = std::move(note);
   if (name == QLatin1String("browser_record_start") && !result.is_error &&
