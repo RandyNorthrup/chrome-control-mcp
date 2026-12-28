@@ -738,7 +738,7 @@ load and an interaction agree within 10 milliseconds, and the layout shift withi
 - **Nothing of ours is drawn into the page meanwhile.** The control frame would be the first thing painted on a
   page that comes up empty: on one that shows its first words after 0.7 seconds, Chrome gave 0.1 seconds, and
   the frame's badge as its largest paint.
-- **`save_trace: true`** writes the trace beside `browser_print`'s PDFs, for the Performance panel of DevTools.
+- **`save: true`** writes the trace beside `browser_print`'s PDFs, for the Performance panel of DevTools.
   It names nothing of other tabs, and is not written when a frame's origin is blocked.
 - What frames of other sites compute goes on in processes of their own, and is not in the main thread's numbers;
   their requests are in `network`. Workers' are not.
@@ -746,6 +746,35 @@ load and an interaction agree within 10 milliseconds, and the layout shift withi
 
 One measurement is one visit. Times differ from load to load, so compare several before calling a change an
 improvement.
+
+### What a page keeps in memory
+
+`browser_performance` with `action: "memory"` counts what the page holds on to once Chrome has collected the
+garbage, and says what has come on top since the last look at the same document. So a leak is found by looking,
+doing the thing that is suspected, such as opening a dialog and closing it, a few times over, and looking again:
+what grows by as many as it was done is not let go of.
+
+| In the reply                                | What it says                                                                                               |
+| ------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| `heap_mb`                                   | What the scripts of the page's process keep                                                                |
+| `nodes`, `listeners`, `documents`           | How many of each there are, in the page or not                                                             |
+| `objects`, `classes`, `built_in`            | All objects, and the ten classes with the most: the page's own, and the browser's                          |
+| `detached`                                  | Elements in no document that a script still holds, with all that is in them, by their outermost element    |
+| `since_last_look`                           | The difference of each, and the classes and elements there are more of                                     |
+| `objects_not_counted`, `frames_not_counted` | Why there are no classes, and how many frames were left out: of other sites, blocked, or not to be counted |
+
+- **Nothing on the page changes, and none of its code runs.** A page that has replaced what counting uses, such
+  as `Map.prototype.set`, would be handed every object there is by it. Its objects are not counted then, and
+  the reply says so.
+- **What a page logs, Chrome keeps**, watched or not: the last thousand messages and all that was in them. The
+  look has Chrome drop that first, or whatever is logged would seem to leak. `browser_console` still has the
+  messages; a console that is opened later does not.
+- The page stands still meanwhile: for a tenth of a second or two as a rule, for one to three seconds with a
+  million objects. A heap over 1 GB is told by its size alone.
+- The first action in a page adds some built-in functions of its own, so compare from the second time on.
+- **`save: true`** also writes a heap snapshot, which says who holds what, for the Memory panel of DevTools.
+  Chrome gives one to whoever started it and to no extension, so this takes a
+  [separate browser](#a-separate-empty-browser): `profile: "clean"`. All text the page has is in that file.
 
 ### What is wrong with a page
 

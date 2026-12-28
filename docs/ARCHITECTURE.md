@@ -359,6 +359,23 @@ hundred times the size of what there is to say of it. Two things it does that a 
 - **What another tab does in the same process is left out**, as is what a frame does whose origin is blocked,
   by the frame each event names.
 
+## Memory reports
+
+The `HeapProfiler` domain is closed to extensions, but `Runtime.queryObjects` is not: given `Object.prototype`, it
+has Chrome collect the garbage and list every object of a document. What is made of the list is made in the page,
+where the objects are, so `lib/page_memory.js` keeps the page's own code from getting at them. `countKindsFn`
+goes by each object, so it runs as any script does, but looks nothing up: the four functions it calls are given
+to it, after Chrome has described each as native code, which no function of a page's can be made to read like. The
+others are called with `throwOnSideEffect`, with which Chrome ends a script at the first thing it would change; that
+costs some five microseconds for each call, which for a million objects would be five seconds and not a tenth of one.
+
+A class is known by its prototype, and named by the constructor's own `name` property or, for the browser's, by Chrome.
+Lost elements are sought before the objects are counted, because climbing from an element to the outermost one
+around it has Chrome make script objects for those between, which would look new the next time.
+
+A heap snapshot is taken by the server, over the debugging pipe of a separate browser (`CleanBrowser::saveHeapSnapshot`),
+and written to the file as it comes. The extension says which target the tab is.
+
 ## Audits
 
 `browser_audit` runs axe-core (`vendor/axe.min.js`, read only when it is asked for) in a script world of its own in

@@ -1178,12 +1178,12 @@ void BrowserBridgeTests::
   const auto shown = [&session](const QString &data, bool asked) {
     const auto out = session.beginCommand(
         QStringLiteral("browser_performance"),
-        asked ? QJsonObject{{QStringLiteral("save_trace"), true}}
-              : QJsonObject{});
+        asked ? QJsonObject{{QStringLiteral("save"), true}} : QJsonObject{});
     const auto in = session.onReply(
         resultFrame(frameId(out), QStringLiteral("performance"),
                     QJsonObject{{QStringLiteral("ok"), true},
                                 {QStringLiteral("over_ms"), 1200},
+                                {QStringLiteral("target_id"), data.left(8)},
                                 {QStringLiteral("trace_data"), data}}));
     return in.is_error ? QJsonObject{{QStringLiteral("error"), in.error}}
                        : QJsonDocument::fromJson(in.text.toUtf8()).object();
@@ -1197,6 +1197,7 @@ void BrowserBridgeTests::
   const QJsonObject saved = shown(QString::fromLatin1(packed.toBase64()), true);
   QCOMPARE(saved.value(over).toInt(), 1200);
   QVERIFY(!saved.contains(trace_data));
+  QVERIFY(!saved.contains(QStringLiteral("target_id")));
   QVERIFY(!saved.contains(not_saved));
   QFile file(saved.value(trace).toString());
   QVERIFY2(file.fileName().endsWith(QStringLiteral(".json.gz")),

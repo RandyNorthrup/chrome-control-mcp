@@ -78,6 +78,10 @@ constexpr qsizetype kLastWordsChars = 300;
 // One answer over the pipe is a few hundred bytes. Far above that, it is not
 // an answer.
 constexpr qsizetype kMaxAnswerBytes = qsizetype{4} * 1024 * 1024;
+// Chrome takes some ten seconds over the memory of a page that has a million
+// objects, and writes about a hundred bytes for each.
+constexpr milliseconds kSnapshotTimeout{120'000};
+constexpr qint64 kMaxSnapshotBytes = qint64{2} * 1024 * 1024 * 1024;
 
 QString imageOf(quint64 pid) {
 #ifdef Q_OS_WIN
@@ -744,6 +748,56 @@ std::optional<int> CleanBrowser::countTabs() {
       }));
 }
 
+bool CleanBrowser::saveHeapSnapshot(const QString &target_id, QFile *into,
+                                    const Cancelled &cancelled,
+                                    QString *error) {
+  const std::lock_guard<std::mutex> lock(mutex_);
+  QJsonObject attached;
+  if (!call(QStringLiteral("Target.attachToTarget"),
+            {{QStringLiteral("targetId"), target_id},
+             {QStringLiteral("flatten"), true}},
+            kCountTimeout, cancelled, &attached, error)) {
+    return false;
+  }
+  const QString session =
+      attached.value(QStringLiteral("sessionId")).toString();
+  QString problem;
+  const Heard write = [&](const QJsonObject &event) {
+    if (event.value(QStringLiteral("method")).toString() !=
+            QLatin1String("HeapProfiler.addHeapSnapshotChunk") ||
+        event.value(QStringLiteral("sessionId")).toString() != session) {
+      return true;
+    }
+    const QByteArray piece = event.value(QStringLiteral("params"))
+                                 .toObject()
+                                 .value(QStringLiteral("chunk"))
+                                 .toString()
+                                 .toUtf8();
+    if (into->size() + piece.size() > kMaxSnapshotBytes) {
+      problem = QStringLiteral("it is larger than 2 GB.");
+    } else if (into->write(piece) != piece.size()) {
+      problem = into->errorString();
+    }
+    return problem.isEmpty();
+  };
+  session_ = session;
+  bool saved = call(QStringLiteral("HeapProfiler.takeHeapSnapshot"),
+                    {{QStringLiteral("reportProgress"), false}},
+                    kSnapshotTimeout, cancelled, nullptr, error, write);
+  session_.clear();
+  if (saved && !into->flush()) {
+    saved = false;
+    problem = into->errorString();
+  }
+  if (!problem.isEmpty()) {
+    setError(error, problem);
+  }
+  (void)call(QStringLiteral("Target.detachFromTarget"),
+             {{QStringLiteral("sessionId"), session}}, kCountTimeout, cancelled,
+             nullptr, nullptr);
+  return saved;
+}
+
 QString CleanBrowser::lastWords() const {
   QFile log(QDir(folder_).filePath(QStringLiteral("browser.log")));
   if (folder_.isEmpty() || !log.open(QIODevice::ReadOnly)) {
@@ -803,12 +857,16 @@ void CleanBrowser::end() {
 
 bool CleanBrowser::call(const QString &method, const QJsonObject &params,
                         milliseconds timeout, const Cancelled &cancelled,
-                        QJsonObject *result, QString *error) {
+                        QJsonObject *result, QString *error,
+                        const Heard &heard) {
   const auto deadline = Clock::now() + timeout;
   const int id = ++last_call_;
-  const QJsonObject message{{QStringLiteral("id"), id},
-                            {QStringLiteral("method"), method},
-                            {QStringLiteral("params"), params}};
+  QJsonObject message{{QStringLiteral("id"), id},
+                      {QStringLiteral("method"), method},
+                      {QStringLiteral("params"), params}};
+  if (!session_.isEmpty()) {
+    message.insert(QStringLiteral("sessionId"), session_);
+  }
   if (!process_ ||
       !process_->write(QJsonDocument(message).toJson(QJsonDocument::Compact) +
                        '\0')) {
@@ -822,7 +880,12 @@ bool CleanBrowser::call(const QString &method, const QJsonObject &params,
           QJsonDocument::fromJson(unread_.first(end)).object();
       unread_.remove(0, end + 1);
       if (answer.value(QStringLiteral("id")).toInt() != id) {
-        continue; // an event, or the answer to a call given up on
+        // An event, or the answer to a call given up on.
+        if (heard && !heard(answer)) {
+          setError(error, QStringLiteral("it was ended."));
+          return false;
+        }
+        continue;
       }
       const QJsonObject refused =
           answer.value(QStringLiteral("error")).toObject();

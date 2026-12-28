@@ -207,10 +207,11 @@ QString normalizedOutputStem(const QString &requested_filename,
   return prefix + stamp;
 }
 
-bool writeUniqueOutputFile(const QString &prefix, const QString &extension,
-                           const QByteArray &bytes, const QString &what,
-                           QString *path_out, QString *error_out,
-                           const QString &requested_filename = {}) {
+} // namespace
+
+bool openOutputFile(const QString &prefix, const QString &extension,
+                    const QString &what, QFile *file, QString *error_out,
+                    const QString &requested_filename) {
   const QString dir = outputDirectory();
   if (!QDir().mkpath(dir)) {
     *error_out = QStringLiteral("Cannot create the output folder %1.").arg(dir);
@@ -219,23 +220,31 @@ bool writeUniqueOutputFile(const QString &prefix, const QString &extension,
   const QString stem =
       normalizedOutputStem(requested_filename, prefix, extension);
   constexpr int kMaxCollisionAttempts = 100;
-  QString chosen;
-  QFile file;
-  bool opened = false;
   for (int attempt = 0; attempt < kMaxCollisionAttempts; ++attempt) {
     const QString suffix =
         attempt == 0 ? QString() : QStringLiteral("-%1").arg(attempt);
-    chosen = QDir(dir).filePath(stem + suffix + extension);
-    file.setFileName(chosen);
-    if (file.open(QIODevice::WriteOnly | QIODevice::NewOnly)) {
-      opened = true;
-      break;
+    file->setFileName(QDir(dir).filePath(stem + suffix + extension));
+    if (file->open(QIODevice::WriteOnly | QIODevice::NewOnly)) {
+      return true;
     }
   }
-  if (!opened) {
-    *error_out = QStringLiteral("Cannot write the %1 to %2.").arg(what, chosen);
+  *error_out =
+      QStringLiteral("Cannot write the %1 to %2.").arg(what, file->fileName());
+  return false;
+}
+
+namespace {
+
+bool writeUniqueOutputFile(const QString &prefix, const QString &extension,
+                           const QByteArray &bytes, const QString &what,
+                           QString *path_out, QString *error_out,
+                           const QString &requested_filename = {}) {
+  QFile file;
+  if (!openOutputFile(prefix, extension, what, &file, error_out,
+                      requested_filename)) {
     return false;
   }
+  const QString chosen = file.fileName();
   // flush() forces the buffered bytes to the OS and surfaces a write error
   // (disk full, quota) that a bare write()==size check would miss. Remove the
   // partial file on any failure so no corrupt artifact is left behind.
@@ -246,7 +255,7 @@ bool writeUniqueOutputFile(const QString &prefix, const QString &extension,
     return false;
   }
   file.close();
-  *path_out = std::move(chosen);
+  *path_out = chosen;
   return true;
 }
 
@@ -947,7 +956,7 @@ qint64 BrowserBridgeSession::fillResult(const QString &sent_cmd,
     return 0;
   }
   if (sent_cmd == QLatin1String("performance") &&
-      sent_args.value(QStringLiteral("save_trace")).toBool()) {
+      sent_args.value(QStringLiteral("save")).toBool()) {
     fillPerformanceResult(frame, incoming);
     return 0;
   }
@@ -1748,12 +1757,13 @@ void BrowserBridgeSession::fillClipboardResult(const QJsonObject &frame,
   fillGenericResult(stripped, incoming);
 }
 
-// Write the trace a report was made from to the output folder, at a path WE
-// choose, and name that in its place. The report stands without it: a trace
-// that cannot be saved is said to be so, beside the numbers.
+// Write the trace a report was made from, if it has one, to the output folder,
+// at a path WE choose, and name that in its place. The report stands without
+// it: a trace that cannot be saved is said to be so, beside the numbers.
 void BrowserBridgeSession::fillPerformanceResult(const QJsonObject &frame,
                                                  Incoming &incoming) {
   QJsonObject payload = frame.value(QStringLiteral("payload")).toObject();
+  payload.remove(kTargetIdKey); // Chrome's name for the tab, for this server
   const QString data = payload.take(QStringLiteral("trace_data")).toString();
   if (!data.isEmpty()) {
     QString problem;

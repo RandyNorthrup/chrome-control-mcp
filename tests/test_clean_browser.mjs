@@ -17,6 +17,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   readdirSync,
   realpathSync,
   rmSync,
@@ -506,6 +507,73 @@ test("a start that is canceled ends at once and leaves nothing", async (t) => {
     assert.deepEqual(profiles, []);
     await client.close();
   }
+});
+
+test("what a page keeps in memory is saved to a file, from a separate browser only", async (t) => {
+  if (skip) {
+    t.skip(skip);
+    return;
+  }
+  const saved = path.join(root, "saved");
+  const files = () => (existsSync(saved) ? readdirSync(saved) : []);
+  const look = (client, tab_id, save = true) =>
+    client.tool("browser_performance", { action: "memory", tab_id, save });
+  const all = ({ result }) => result.content.map(({ text }) => text).join("\n");
+  const open = async (fake) => {
+    const client = await server(fake, {
+      CHROME_CONTROL_MCP_OUTPUT_DIR: saved,
+    });
+    const args = { profile: "clean" };
+    return [client, (await client.json("browser_new_tab", args)).tab_id];
+  };
+
+  const [client, first] = await open("--fake-first-tab=40");
+  const { tab_id } = await client.json("browser_new_tab", { profile: "clean" });
+  const without = all(await look(client, tab_id, false));
+  assert.match(without, /"heap_mb": ?1.5/);
+  assert.doesNotMatch(without, /snapshot|target/);
+  assert.deepEqual(files(), []);
+
+  for (const tab of [tab_id, first]) {
+    const reply = all(await look(client, tab));
+    assert.match(reply, /"heap_mb": ?1.5/);
+    assert.doesNotMatch(reply, /target/, "nor is the tab's other name told");
+    const [, file] = /DevTools: (.*\.heapsnapshot)$/m.exec(reply);
+    assert.equal(path.dirname(realpathSync(file)), realpathSync(saved));
+    assert.deepEqual(JSON.parse(readFileSync(file, "utf8")), {
+      of: `target-${tab} é`,
+    });
+  }
+  assert.equal(files().length, 2);
+  assert.equal((await look(client, tab_id, false)).isError, false);
+
+  // Nor does the user's own browser give one, which is said before anything is asked of the page.
+  const users = userBrowser(700);
+  await connected(client, 2);
+  const theirs = await client.json("browser_new_tab", { profile: "work" });
+  const refusal = await look(client, theirs.tab_id);
+  assert.equal(refusal.isError, true);
+  assert.match(refusal.text, /profile "clean"/);
+  assert.equal((await look(client, theirs.tab_id, false)).isError, false);
+  await client.close();
+  users.kill("SIGKILL");
+
+  // One that comes to nothing leaves no part of a file, and the numbers are told all the same.
+  const [other, tab] = await open("--fake-snapshot=refused");
+  const reply = all(await look(other, tab));
+  assert.match(reply, /"heap_mb": ?1.5/);
+  assert.match(reply, /There is no heap snapshot: Not now/);
+  assert.equal(files().length, 2);
+  await other.close();
+
+  const [slow, slowTab] = await open("--fake-snapshot=endless");
+  const id = slow.nextId;
+  look(slow, slowTab).catch(() => {}); // a canceled request is not answered
+  await until("it is being written", () => files().length === 3);
+  slow.notify("notifications/cancelled", { requestId: id });
+  await until("what there was of it is gone", () => files().length === 2);
+  assert.equal((await look(slow, slowTab, false)).isError, false);
+  await slow.close();
 });
 
 test("one that will not close is ended", async (t) => {

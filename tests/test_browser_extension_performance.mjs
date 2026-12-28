@@ -939,7 +939,7 @@ test("a page in use is measured from start to stop, once at a time", async () =>
     /measured already/,
   );
   assert.match((await at.measure()).error, /measured already/);
-  const told = await at.measure({ action: "stop", save_trace: true });
+  const told = await at.measure({ action: "stop", save: true });
   assert.equal(told.metrics.cls, 0.02);
   assert.equal(at.drawn(), 1);
   assert.ok(draws() > before, "and is there when it is over");
@@ -1079,9 +1079,9 @@ test("a trace with a blocked frame in it is not handed over, and that is said", 
     answer: (method) => (method === "Page.getFrameTree" ? frames : undefined),
   });
   const policy = { blocked: [ADS] };
-  const told = await at.measure({ save_trace: true, origin_policy: policy });
+  const told = await at.measure({ save: true, origin_policy: policy });
   assert.equal(told.metrics.fcp_ms, 100);
   assert.ok(!("trace_data" in told));
   assert.match(told.trace_not_saved, /origin policy blocks/);
-  assert.ok("trace_data" in (await at.measure({ save_trace: true })));
+  assert.ok("trace_data" in (await at.measure({ save: true })));
 });

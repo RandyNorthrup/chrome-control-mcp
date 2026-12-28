@@ -28,6 +28,8 @@
 //   --fake-no-tab           cannot open one
 //   --fake-slow-tab=<n>     takes n ms to open one
 //   --fake-lingers=<n>      still counts a closed tab for n ms
+//   --fake-snapshot=<how>   what becomes of a heap snapshot: "refused", or
+//                           "endless" for one that never ends
 //   --fake-in-use           ends at its first start on a profile, as Chrome
 //                           does while another browser has that
 
@@ -45,6 +47,7 @@
 #include <QStringList>
 #include <QTimer>
 
+#include <algorithm>
 #include <array>
 #include <cstdio>
 #include <cstdlib>
@@ -376,9 +379,82 @@ private:
       answer(message, result, {{QStringLiteral("targetInfos"), targets}});
       return;
     }
+    if (method == QLatin1String("Target.attachToTarget")) {
+      attach(message);
+      return;
+    }
+    if (method == QLatin1String("Target.detachFromTarget")) {
+      attached_to_.clear();
+      answer(message, result, {});
+      return;
+    }
+    if (method == QLatin1String("HeapProfiler.takeHeapSnapshot")) {
+      takeSnapshot(message);
+      return;
+    }
     if (method == QLatin1String("Extensions.loadUnpacked")) {
       load(message);
     }
+  }
+
+  // Only a tab that is open, and one at a time.
+  void attach(const QJsonObject &message) {
+    const QString target = message.value(QStringLiteral("params"))
+                               .toObject()
+                               .value(QStringLiteral("targetId"))
+                               .toString();
+    const bool open = std::any_of(open_.begin(), open_.end(), [&](qint64 tab) {
+      return target == targetOf(tab);
+    });
+    if (!open || !attached_to_.isEmpty()) {
+      answer(message, QStringLiteral("error"),
+             {{QStringLiteral("message"),
+               QStringLiteral("No target with given id found")}});
+      return;
+    }
+    attached_to_ = target;
+    answer(message, QStringLiteral("result"),
+           {{QStringLiteral("sessionId"), sessionOf(target)}});
+  }
+
+  // As Chrome does it: in pieces, each an event of the session, and then the
+  // answer. Another session's are not of it.
+  void takeSnapshot(const QJsonObject &message) {
+    const QString how = valueOf(QStringLiteral("--fake-snapshot="));
+    if (attached_to_.isEmpty() ||
+        message.value(QStringLiteral("sessionId")).toString() !=
+            sessionOf(attached_to_) ||
+        how == QLatin1String("refused")) {
+      answer(message, QStringLiteral("error"),
+             {{QStringLiteral("message"), QStringLiteral("Not now")}});
+      return;
+    }
+    const auto tell = [this](const QString &session, const QString &chunk) {
+      writeAll(
+          pipe_.writes,
+          QJsonDocument(
+              QJsonObject{{QStringLiteral("method"),
+                           QStringLiteral("HeapProfiler.addHeapSnapshotChunk")},
+                          {QStringLiteral("params"),
+                           QJsonObject{{QStringLiteral("chunk"), chunk}}},
+                          {QStringLiteral("sessionId"), session}})
+                  .toJson(QJsonDocument::Compact) +
+              '\0');
+    };
+    tell(sessionOf(attached_to_), QStringLiteral("{\"of\":\""));
+    tell(QStringLiteral("another"), QStringLiteral("not of it"));
+    tell(sessionOf(attached_to_), attached_to_ + QStringLiteral(" \u00e9\"}"));
+    if (how != QLatin1String("endless")) {
+      answer(message, QStringLiteral("result"), {});
+    }
+  }
+
+  [[nodiscard]] static QString targetOf(qint64 tab) {
+    return QStringLiteral("target-%1").arg(tab);
+  }
+
+  [[nodiscard]] static QString sessionOf(const QString &target) {
+    return QStringLiteral("session of ") + target;
   }
 
   void load(const QJsonObject &message) {
@@ -503,6 +579,12 @@ private:
       payload.insert(QStringLiteral("closed"), tab);
     } else if (command == QLatin1String("release")) {
       release(frame, &payload);
+    } else if (command == QLatin1String("performance")) {
+      const qint64 tab = frame.value(QStringLiteral("tab_id")).toInteger();
+      payload.insert(QStringLiteral("heap_mb"), 1.5);
+      if (frame.value(QStringLiteral("save")).toBool()) {
+        payload.insert(QStringLiteral("target_id"), targetOf(tab));
+      }
     } else if (command == QLatin1String("profileState")) {
       payload = {{QStringLiteral("profile_name"), profileName()},
                  {QStringLiteral("profile_email"), profileEmail()},
@@ -594,6 +676,7 @@ private:
   QByteArray frames_;
   std::map<qint64, QString> tabs_; // held, and by which agent
   std::set<qint64> open_;
+  QString attached_to_;
   qint64 next_tab_{0};
   qint64 window_{0};
   int starts_{0};

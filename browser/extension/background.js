@@ -109,6 +109,13 @@ import {
   MAX_AUDIT_ERROR_CHARS,
   MAX_HEARD_ISSUES,
   MAX_KEPT_DOCUMENTS,
+  COUNTING_MS,
+  DETACHED_MS,
+  MAX_COUNTED_FRAMES,
+  MAX_COUNTED_HEAP_BYTES,
+  MAX_COUNTED_KINDS,
+  MEMORY_LIMIT,
+  MEMORY_NAME_CHARS,
 } from "./lib/constants.js";
 import {
   areaPictureFn,
@@ -182,6 +189,17 @@ import {
   scrollDirection,
   scrollEdge,
 } from "./lib/input_keys.js";
+import {
+  COUNTING_TOOLS,
+  areBuiltIn,
+  countKindsFn,
+  detachedTreesFn,
+  listKindsFn,
+  memoryReport,
+  mergedTallies,
+  mergedTrees,
+  readKinds,
+} from "./lib/page_memory.js";
 import {
   base64ToBytes,
   bytesToBase64,
@@ -858,6 +876,8 @@ function makeTabState(tabId, origin) {
     // The trace being taken for browser_performance, { ended, end, frames, seen }: a promise of what Chrome
     // says of it when it stops, what settles that, the hold on the tab's frames, and what else was seen.
     trace: null,
+    // What the last look at the page's memory found, of which document (see lookAtMemory).
+    memoryLook: null,
     // The script that draws the control presence into each new document, as Chrome numbers it.
     presenceScript: "",
 
@@ -19901,6 +19921,14 @@ async function handlePerformance(session, tabId, args) {
   const { command } = session;
   await ensureAttached(session, tabId);
   const action = args.action || "load";
+  if (action === "memory") {
+    return await raceWithCancel(
+      session,
+      session.commandGeneration,
+      lookAtMemory(tab, args),
+      "Looking at the memory was cancelled.",
+    );
+  }
   // Ends what was begun when the command, or what it did next, failed.
   const orEnd = async (next) => {
     try {
@@ -19971,7 +19999,7 @@ async function measured(tab, args) {
   if (lost) {
     report.incomplete = true; // Chrome had no room for all of it
   }
-  if (args.save_trace === true) {
+  if (args.save === true) {
     const kept = eventsOfTab(
       traceEvents,
       seen,
@@ -19995,6 +20023,203 @@ async function packedTrace(traceEvents) {
     new CompressionStream("gzip"),
   );
   return bytesToBase64(new Uint8Array(await packed.arrayBuffer()));
+}
+
+// -- what a page keeps in memory ---------------------------------------------------------------------
+
+// Asks the page for something that it may take long over, and that is let go of when the command ends.
+function askAtLength(tab, method, params) {
+  const all = { ...params, objectGroup: CDP_OBJECT_GROUP };
+  LONG_WORK.add(all);
+  return sendCdp(tab.id, method, all, null);
+}
+
+// The object @p expression gives in a script context of the page, by Chrome's number for it.
+async function objectIn(tab, contextId, expression) {
+  const { result } = await askAtLength(tab, "Runtime.evaluate", {
+    expression,
+    contextId,
+    throwOnSideEffect: true,
+  });
+  if (!result || !result.objectId) {
+    throw new Error("The page has none.");
+  }
+  return result.objectId;
+}
+
+// All objects that come from the one that @p expression gives in a script context of the page: a list of
+// theirs. Chrome collects the garbage first.
+async function objectsOf(tab, contextId, expression) {
+  const { objects } = await askAtLength(tab, "Runtime.queryObjects", {
+    prototypeObjectId: await objectIn(tab, contextId, expression),
+  });
+  return objects;
+}
+
+// What @p fn gives when called on the object @p objectId of the page's. Unless @p given holds all that it
+// calls, it ends at the first thing it would change.
+async function callOnObject(tab, objectId, fn, given, params = {}) {
+  const { result, exceptionDetails } = await askAtLength(
+    tab,
+    "Runtime.callFunctionOn",
+    {
+      objectId,
+      functionDeclaration: fn.toString(),
+      arguments: given,
+      throwOnSideEffect: true,
+      ...params,
+    },
+  );
+  if (exceptionDetails || !result) {
+    throw new Error(IN_THE_WAY);
+  }
+  return result;
+}
+
+const IN_THE_WAY =
+  "The page has replaced some of the browser's own functions that counting needs.";
+
+async function propertiesOf(tab, objectId) {
+  const { result } = await askAtLength(tab, "Runtime.getProperties", {
+    objectId,
+    ownProperties: true,
+  });
+  return result;
+}
+
+// How many objects of which class the document of a script context has.
+async function countObjects(tab, contextId) {
+  const listed = await propertiesOf(
+    tab,
+    await objectIn(tab, contextId, COUNTING_TOOLS),
+  );
+  const tools = listed.map(({ value }) => value);
+  if (!areBuiltIn(tools)) {
+    throw new Error(IN_THE_WAY);
+  }
+  const all = await objectsOf(tab, contextId, "Object.prototype");
+  const given = tools.slice(0, 5).map(({ objectId }) => ({ objectId }));
+  await callOnObject(tab, all.objectId, countKindsFn, given, {
+    throwOnSideEffect: false,
+  });
+  const kinds = await callOnObject(tab, given[4].objectId, listKindsFn, [
+    { value: MAX_COUNTED_KINDS },
+  ]);
+  return {
+    size: Number(/\d+/.exec(all.description)[0]),
+    ...readKinds(await propertiesOf(tab, kinds.objectId)),
+  };
+}
+
+// The elements the scripts of a document hold that are in none, found on @p nodes, a list of all they hold.
+async function findDetached(tab, nodes) {
+  const { value } = await callOnObject(
+    tab,
+    nodes.objectId,
+    detachedTreesFn,
+    [{ value: DETACHED_MS }, { value: MEMORY_NAME_CHARS }],
+    { returnByValue: true },
+  );
+  return JSON.parse(value);
+}
+
+// What Chrome counts in the page's process.
+async function memoryMetrics(tab) {
+  await sendCdp(tab.id, "Performance.enable", {}, null);
+  const { metrics } = await sendCdp(tab.id, "Performance.getMetrics", {}, null);
+  await sendCdp(tab.id, "Performance.disable", {}, null).catch(() => {});
+  return Object.fromEntries(metrics.map(({ name, value }) => [name, value]));
+}
+
+// What Chrome calls the tab, to whoever holds its debugging pipe.
+async function targetIdOf(tabId) {
+  const targets = await chrome.debugger.getTargets();
+  const own = targets.find(
+    (target) => target.tabId === tabId && target.type === "page",
+  );
+  return own ? own.id : "";
+}
+
+// What the page keeps in memory now, and what has come on top since the last time this was asked of the same
+// document. Nothing on the page changes.
+async function lookAtMemory(tab, args) {
+  if (tab.trace) {
+    throw new Error(
+      'This tab is being measured, and that would be in the numbers; end it with action "stop" first.',
+    );
+  }
+  const denied = await frameDenials(tab, commandOriginPolicy(args));
+  const tree = await treeOfPage(tab);
+  const contexts = [...tab.contexts.values()].filter(
+    ({ main, sessionId }) => main && !sessionId,
+  );
+  const own = contexts.find(({ frameId }) => frameId === tree.frame.id);
+  if (!own) {
+    throw new Error("The page is not ready yet; try again in a moment.");
+  }
+  // Chrome holds on to whatever a page logs, for a console that may be opened, and that is not the page's
+  // doing. What was said is in the tab's log.
+  await sendCdp(tab.id, "Runtime.discardConsoleEntries", {}, null);
+  // The search for lost elements comes before the count: it has Chrome make script objects for those around
+  // what a script holds, which would be new at the next look.
+  const first = await objectsOf(tab, own.id, "Node.prototype");
+  const now = {
+    of: tree.frame.loaderId,
+    at: Date.now(),
+    metrics: await memoryMetrics(tab),
+    tally: null,
+    detached: null,
+  };
+  const others = contexts.filter(
+    (context) => context !== own && !denied(context.frameId),
+  );
+  const looked =
+    now.metrics.JSHeapUsedSize > MAX_COUNTED_HEAP_BYTES
+      ? []
+      : [own, ...others].slice(0, MAX_COUNTED_FRAMES);
+  const counts = [];
+  let why = "There are too many to go over.";
+  for (const context of looked) {
+    if (Date.now() - now.at > COUNTING_MS) {
+      break;
+    }
+    try {
+      const nodes =
+        context === own
+          ? first
+          : await objectsOf(tab, context.id, "Node.prototype");
+      const detached = await findDetached(tab, nodes);
+      counts.push({ detached, tally: await countObjects(tab, context.id) });
+    } catch (error) {
+      if (error instanceof PageSilentError) {
+        throw error;
+      }
+      why = String((error && error.message) || error);
+    }
+  }
+  if (counts.length > 0) {
+    now.tally = mergedTallies(counts.map(({ tally }) => tally));
+    now.detached = mergedTrees(counts.map(({ detached }) => detached));
+    // Objects that could not be counted now are not gone, nor new when they can be again.
+    const all = counts.length === 1 + others.length;
+    now.tally.whole &&= all;
+    now.detached.whole &&= all;
+  }
+  const before =
+    tab.memoryLook && tab.memoryLook.of === now.of ? tab.memoryLook : null;
+  tab.memoryLook = now;
+  const left =
+    contexts.length +
+    [...tab.childSessions.values()].filter(({ sessionId }) => sessionId)
+      .length -
+    counts.length;
+  return {
+    ok: true,
+    ...memoryReport(now, before, MEMORY_LIMIT),
+    ...(counts.length === 0 ? { objects_not_counted: why } : {}),
+    ...(left > 0 ? { frames_not_counted: left } : {}),
+    ...(args.save === true ? { target_id: await targetIdOf(tab.id) } : {}),
+  };
 }
 
 // The headers of an answer that an audit looks at, by their names in lower case.

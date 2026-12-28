@@ -218,7 +218,7 @@ async function main() {
 
     // -- a load -----------------------------------------------------------------------------------
     site.asked.length = 0;
-    const load = await measure({ save_trace: true });
+    const load = await measure({ save: true });
     const served = [...site.asked];
     let page = await own();
     const { metrics } = load;

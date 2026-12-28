@@ -344,9 +344,9 @@ releases leave alone. The live suites drive an isolated Chrome for Testing 159:
 
 | Check                                                                                                                         | Result                          |
 | ----------------------------------------------------------------------------------------------------------------------------- | ------------------------------- |
-| ctest suites -- MSVC, GCC and Clang, warnings as errors                                                                       | Windows 42/42, Linux 41/41      |
+| ctest suites -- MSVC, GCC and Clang, warnings as errors                                                                       | Windows 43/43, Linux 42/42      |
 | `clang-tidy`, exhaustive `cppcheck`, Semgrep, ASan + UBSan, TSan                                                              | clean                           |
-| Extension and tooling unit tests                                                                                              | 695/695                         |
+| Extension and tooling unit tests                                                                                              | 714/714                         |
 | Full live browser suite: 53 of the 60 tools; clipboard, release, updates, speed and audits have suites of their own           | 213/213                         |
 | Page truth: what a reply says against what the page received                                                                  | 45/45                           |
 | Frames: content, input, waits, console and network of same-site and cross-site iframes, and what the origin policy keeps back | 140/140                         |
@@ -356,6 +356,7 @@ releases leave alone. The live suites drive an isolated Chrome for Testing 159:
 | Separate browsers: what they send a server, who can use them, and what is left of them                                        | 22/22                           |
 | Speed reports against what the page measured; audits against axe-core run by the page                                         | 22/22, 22/22                    |
 | Requests, errors and dialogs of a tab's first moments, against the server's own log                                           | 13/13                           |
+| A page's memory: objects, lost elements and what grew, against a page that keeps a known number of them                       | 21/21                           |
 | Per-agent clipboard: a sentinel on the user's clipboard survives every agent copy, cut and paste                              | 24/24                           |
 | Extension version: same version; an older one (told, reloads itself once, no loop); the Web Store's key                       | 9/9, 12/12, 9/9                 |
 | (1.8.0) Real-world run in an everyday Chrome profile: real sites, real uploads, popups, Trusted Types pages, cleanup          | 23/23                           |

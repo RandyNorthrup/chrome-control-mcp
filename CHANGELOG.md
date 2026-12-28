@@ -72,6 +72,9 @@ the user cannot see are marked; and the server speaks the newest MCP revision.
   signed in the next time. `browser_release` with `delete_saved` deletes one.
 - `browser_performance`: how fast a page loads, or answers while it is used: Core Web Vitals and what each is
   owed to, down to the element, the request and the function, with the trace for DevTools on request.
+- `browser_performance` with `action: "memory"`: what the page keeps in memory: the heap, its objects by class,
+  elements that are no longer in the page but are still held, and what of all that has come on top since the last
+  look. In a separate browser, `save` writes a heap snapshot for DevTools.
 - `browser_audit`: what is wrong with the page as it is: accessibility by the rules of axe-core, in frames and
   shadow roots too, what search engines and good practice ask of it, and Chrome's own issues, with the elements.
 - `browser_console` has what a page logged and threw before the session attached to its tab, as when

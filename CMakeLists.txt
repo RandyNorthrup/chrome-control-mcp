@@ -546,6 +546,13 @@ if(BUILD_TESTING)
     )
     set_tests_properties(test_browser_extension_earlier PROPERTIES TIMEOUT 120)
 
+    # What browser_performance counts of a page's memory, and what it calls new.
+    add_test(NAME test_browser_extension_memory
+        COMMAND "${NODE_EXECUTABLE}" --test
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_browser_extension_memory.mjs"
+    )
+    set_tests_properties(test_browser_extension_memory PROPERTIES TIMEOUT 120)
+
     # Every version string agrees, and the version being shipped has its changelog entry and
     # release note -- checked on each push, not first discovered by the release workflow.
     add_test(NAME test_release_versions

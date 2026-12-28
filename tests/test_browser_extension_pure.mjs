@@ -5282,11 +5282,25 @@ test("Batch 4: open Shadow DOM piercing in pageReadFn, resolveFileInputFrom, and
 
   // 3. domChangesFn observes both document and existing open shadow roots.
   const observedTargets = [];
-  const existingShadow = { children: [] };
-  const shadowNode = { id: "", shadowRoot: existingShadow, children: [] };
+  // Not through `children`, which would leave the page a collection for each element.
+  const element = (inside = [], shadowRoot = null) => {
+    inside.forEach((each, i) => {
+      each.nextElementSibling = inside[i + 1] || null;
+    });
+    return {
+      id: "",
+      shadowRoot,
+      firstElementChild: inside[0] || null,
+      get children() {
+        throw new Error("a collection was made");
+      },
+    };
+  };
+  const innermostShadow = element();
+  const existingShadow = element([element(), element([], innermostShadow)]);
   const fakeWin = {};
   const fakeChangesDoc = {
-    documentElement: { id: "", children: [shadowNode] },
+    documentElement: element([element(), element([], existingShadow)]),
     activeElement: null,
     getElementsByTagName: () => [],
   };
@@ -5307,6 +5321,7 @@ test("Batch 4: open Shadow DOM piercing in pageReadFn, resolveFileInputFrom, and
   )(fakeWin, fakeChangesDoc, { now: () => 100 }, FakeObserver);
   assert.equal(observedTargets.includes(fakeChangesDoc), true);
   assert.equal(observedTargets.includes(existingShadow), true);
+  assert.equal(observedTargets.includes(innermostShadow), true);
 });
 
 test("a pause in the page ends with the next change in it, and not before it has rested", async () => {
