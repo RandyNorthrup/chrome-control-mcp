@@ -157,6 +157,12 @@ the user cannot see are marked; and the server speaks the newest MCP revision.
   and response bodies, and `browser_dialog` and `changes` what they said in a dialog. The console and
   the network list now count what they withhold as `blocked_by_policy`; of a dialog the kind and the
   answer are left.
+- What a page puts off drawing until it is scrolled to, with `content-visibility: auto`, was in no snapshot
+  or find, so the far part of many long pages could not be found or clicked.
+- `browser_wait_for` took words in a closed `<details>`, in a part folded away with
+  `content-visibility: hidden` or at no opacity for shown, and with `visible: true` an element in one.
+  `browser_read` gave the folded words like any others; it now marks them `[invisible: ...]`.
+- An element folded away was given a place on the page, where something else is.
 - A click that scrolled answered before a busy machine had drawn the page, so the page read next was
   one frame old. On one too busy to draw it in three seconds, whoever looks at the page next waits for it.
 - A screenshot failed with `Unable to capture screenshot` while Chrome's GPU process was starting again, as it

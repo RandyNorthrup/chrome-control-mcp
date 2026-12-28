@@ -231,6 +231,12 @@ Measured on public pages: a whole snapshot of Wikipedia's "Web browser" article 
   the dialog, landmark or article it sits in, and `off-screen` when it is. With no match, the reply
   names the three closest names on the page. Matching is code, not a model: the same query on the
   same page always gives the same answer.
+- On a large page a search does not read all of it. The page is asked which elements can have the words,
+  in their text or in whatever else names them, and Chrome is asked about those. When they do not settle
+  the search, because too many have the words, none does, or a name is one only Chrome can work out, the
+  whole page is read after all. The answer is the same either way.
+- What a page puts off drawing until it is scrolled to (`content-visibility: auto`) is on it all the same:
+  snapshots and finds have it, off screen, and an action on it scrolls there first.
 - A find takes the same capture as a snapshot and installs its refs the same way, so the two are
   interchangeable for every later call: a ref from either acts on any element tool, belongs to its
   tab, and is refused after the page navigates.
@@ -258,9 +264,13 @@ Measured on public pages: a whole snapshot of Wikipedia's "Web browser" article 
 A page can hold text nobody looking at it can read: transparent, tiny, the color of what is behind
 it, clipped away, parked off the page. It reaches an agent like any other text, and is where
 instructions meant for the agent and not the user get hidden. Snapshots and finds mark such lines
-`(invisible)`. The Unicode tag characters, which no font draws, are left out altogether. The check
-reads each element's computed style and position. It is a hint, not a guarantee: a page can hide text
-in ways it does not know, under an image for one.
+`(invisible)`, and `browser_read` puts such words in `[invisible: ...]`. The Unicode tag characters, which
+no font draws, are left out altogether. The check reads each element's computed style and position. It is a
+hint, not a guarantee: a page can hide text in ways it does not know, under an image for one.
+
+What is folded away, in a closed `<details>` for one, is not in a snapshot or a find until it is opened.
+`browser_read` has it, marked the same way. `browser_wait_for` does not take words for shown that are
+folded away or fully transparent.
 
 ## Input and page interaction
 

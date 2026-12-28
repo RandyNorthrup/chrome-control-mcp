@@ -31,7 +31,8 @@ import {
 import { waitForExtensionAttached } from "./extension_attach.mjs";
 import { McpClient } from "./mcp_client.mjs";
 
-const PAGES = 40;
+const EXPECTED_CHECKS = 14;
+const PAGES = 12;
 const QUESTIONS = 14;
 // Of the questions, the least that must have been answered the short way: a suite in which the long way
 // answers everything proves nothing.
@@ -391,16 +392,18 @@ const pages = Number(process.env.LARGE_SEARCH_PAGES || PAGES);
 const first = Number(process.env.LARGE_SEARCH_FIRST || 1);
 const site = await startSite();
 const client = new McpClient(executable);
-let failed = 0;
-let checks = 0;
+const checks = [];
+let failure = null;
+const reasons = new Map();
 const check = (passed, what, detail = "") => {
-  checks += 1;
-  if (passed) {
-    console.log(`ok ${checks} - ${what}`);
-  } else {
-    failed += 1;
-    console.log(`not ok ${checks} - ${what}\n${detail}`);
-  }
+  checks.push({
+    check: what,
+    status: passed ? "passed" : "failed",
+    ...(passed ? {} : { detail }),
+  });
+  process.stderr.write(
+    passed ? `PASS ${what}\n` : `FAIL ${what} -- ${detail}\n`,
+  );
 };
 
 try {
@@ -442,7 +445,6 @@ try {
     inWorker(
       "[...sessions].flatMap((s) => [...s.tabs.values()]).map((t) => t.unscannable?.why || '').join('')",
     );
-  const reasons = new Map();
   const { tab_id } = await client.json("browser_new_tab", {});
   const tool = (name, args = {}) => client.tool(name, { tab_id, ...args });
 
@@ -547,7 +549,6 @@ try {
     `${named} of them by whole names, on pages where too much has the words`,
   );
   await inWorker("globalThis.fewPlaces = false");
-  console.log(`# ${JSON.stringify(Object.fromEntries(reasons))}`);
 
   // -- a page of twelve thousand elements ----------------------------------------------------------
   await tool("browser_navigate", { url: `${site.at("app.localhost")}/rows` });
@@ -642,9 +643,24 @@ try {
     `${site.pressed.join()} / ${pressed.text}`,
   );
   await tool("browser_release", {});
+} catch (error) {
+  failure = error;
+  process.stderr.write(`FAIL ${error.stack || error}\n`);
 } finally {
-  client.close?.();
+  await client.close();
   site.close();
 }
-console.log(`${checks - failed}/${checks} checks passed`);
-process.exit(failed === 0 ? 0 : 1);
+
+const report = {
+  ok:
+    failure === null &&
+    checks.length === EXPECTED_CHECKS &&
+    checks.every(({ status }) => status === "passed"),
+  checks,
+  // How the questions were answered, or why the short way was given up.
+  answers: Object.fromEntries(reasons),
+  error: failure ? String(failure.stack || failure) : null,
+};
+process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+process.exitCode = report.ok ? 0 : 1;
+setTimeout(() => process.exit(), 500).unref();

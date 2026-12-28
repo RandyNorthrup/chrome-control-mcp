@@ -269,6 +269,22 @@ jobs:
             "${chrome_args[@]}" tests/e2e/targets_batch_e2e.mjs \
             | tee live-reports/targets-batch-e2e.json
 
+      # Large pages, made at random: a search answered from the few elements that can have its words
+      # says to the letter what a reading of the whole page says.
+      - name: Large page search E2E
+        if: ${{ !cancelled() && steps.chrome.outcome == 'success' }}
+        shell: bash
+        env:
+          CHROME_PATH: ${{ steps.chrome.outputs.path }}
+          SERVER_EXECUTABLE: ${{ matrix.executable }}
+          CHROME_ARGS: ${{ matrix.chrome-args }}
+        run: |
+          read -r -a chrome_args <<< "$CHROME_ARGS"
+          node tests/e2e/isolated_run.mjs --chrome="$CHROME_PATH" \
+            --executable="$SERVER_EXECUTABLE" \
+            "${chrome_args[@]}" tests/e2e/large_search_e2e.mjs \
+            | tee live-reports/large-search-e2e.json
+
       # Pages that never answer: a server that takes a connection and says nothing, a script that
       # never ends. The command that met one says so in time, and every other tab goes on.
       - name: Silent page E2E
