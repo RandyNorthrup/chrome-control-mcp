@@ -25,6 +25,8 @@
 //   --fake-closed-after=<n> the user closes its window, n ms after the first
 //   tab
 //   --fake-no-tab           cannot open one
+//   --fake-slow-tab=<n>     takes n ms to open one
+//   --fake-lingers=<n>      still counts a closed tab for n ms
 
 #include "chrome_control_mcp/native_messaging.h"
 
@@ -421,8 +423,13 @@ private:
                : QString();
   }
 
-  void run(const QJsonObject &frame) {
+  void run(const QJsonObject &frame, bool ready = false) {
     const QString command = frame.value(QStringLiteral("cmd")).toString();
+    const int slow = valueOf(QStringLiteral("--fake-slow-tab=")).toInt();
+    if (!ready && slow > 0 && command == QLatin1String("newTab")) {
+      QTimer::singleShot(slow, this, [this, frame] { run(frame, true); });
+      return;
+    }
     QJsonObject payload{{QStringLiteral("ok"), true}};
     if (command == QLatin1String("newTab") &&
         !has(QStringLiteral("--fake-no-tab"))) {
@@ -443,7 +450,8 @@ private:
     } else if (command == QLatin1String("closeTab")) {
       const qint64 tab = frame.value(QStringLiteral("tab_id")).toInteger();
       tabs_.erase(tab);
-      open_.erase(tab);
+      QTimer::singleShot(valueOf(QStringLiteral("--fake-lingers=")).toInt(),
+                         this, [this, tab] { open_.erase(tab); });
       payload.insert(QStringLiteral("closed"), tab);
     } else if (command == QLatin1String("release")) {
       release(frame, &payload);

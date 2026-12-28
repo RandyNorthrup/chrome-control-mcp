@@ -66,8 +66,8 @@ the user cannot see are marked; and the server speaks the newest MCP revision.
   changed or gone since the last look, instead of the page.
 - `profile: "clean"` on `browser_new_tab` and `browser_window`: a separate browser on an empty profile, with
   nothing of the user's in it, that the server starts, drives like the user's own and deletes when its last tab
-  is closed. `clean:<name>` keeps up to four apart. It is the browser already installed, with no debugging port,
-  and is there in a second or two.
+  is closed. `clean:<name>` keeps up to four apart. It is the browser already installed, started
+  with no debugging port open.
 - `browser_route`: block a tab's requests by address, or answer them with data in the server's place.
   Documents and scripts can be blocked but never answered.
 - `browser_network` lists what frames of other sites ask for, and `browser_console` what they log and

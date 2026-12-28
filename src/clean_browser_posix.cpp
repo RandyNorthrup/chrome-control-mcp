@@ -220,17 +220,17 @@ std::unique_ptr<BrowserProcess> BrowserProcess::start(const Start &what,
   for (const QString &variable : what.environment) {
     environment.append(variable.toLocal8Bit());
   }
-  pid_t pid = -1;
-  const int failed = posix_spawn(&pid, program.constData(), setup.actions(),
+  pid_t started = -1;
+  const int failed = posix_spawn(&started, program.constData(), setup.actions(),
                                  setup.attributes(), CStrings(arguments).data(),
                                  CStrings(environment).data());
-  if (failed != 0 || pid <= 0) {
+  if (failed != 0 || started <= 0) {
     setError(error, QStringLiteral("Cannot start %1: %2")
                         .arg(what.program, reason(failed)));
     return nullptr;
   }
   std::unique_ptr<BrowserProcess> process(new BrowserProcess);
-  process->pid_ = static_cast<quint64>(pid);
+  process->pid_ = static_cast<quint64>(started);
   process->to_browser_ = to_browser.take();
   process->from_browser_ = from_browser.take();
   return process;

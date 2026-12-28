@@ -27,7 +27,9 @@ const skip = built
   ? false
   : "CHROME_CONTROL_MCP_TEST_EXECUTABLE and CHROME_CONTROL_MCP_FAKE_BROWSER name no built programs";
 
-const root = built ? mkdtempSync(path.join(os.tmpdir(), "ccm-clean-")) : "";
+// Not macOS's own folder for such files: a socket's path has room for 103 characters.
+const temporary = windows ? os.tmpdir() : "/tmp";
+const root = built ? mkdtempSync(path.join(temporary, "ccm-clean-")) : "";
 const data = path.join(root, "data");
 const testKey = `Software\\ChromeControlMCPTests\\${path.basename(root)}`;
 const started = new Set();
@@ -39,7 +41,7 @@ const sleep = (ms) =>
 
 async function until(what, isTrue, timeoutMs = 15000) {
   const deadline = Date.now() + timeoutMs;
-  while (!isTrue()) {
+  while (!(await isTrue())) {
     assert.ok(Date.now() < deadline, `within ${timeoutMs} ms: ${what}`);
     await sleep(25);
   }
@@ -354,10 +356,24 @@ test("it goes with its last tab, whoever closes that", async (t) => {
   const tab = await left.json("browser_new_tab", { profile: "clean" });
   await until("the browser ended", () => !alive(tab.browser_pid));
   await until("its folder is gone", () => folders(pidOf(left)).length === 0);
-  assert.deepEqual(await profilesOf(left), []);
+  await until(
+    "it is no longer listed",
+    async () => (await profilesOf(left)).length === 0,
+  );
   const next = await left.tool("browser_new_tab", { profile: "clean" });
   assert.match(next.result.content[1].text, /its tabs and sign-ins are gone/);
   await left.close();
+
+  // Chrome can go on counting a closed tab for a moment, and take long to open the first.
+  const lingers = await server("--fake-lingers=50 --fake-slow-tab=5000");
+  const slow = await lingers.json("browser_new_tab", { profile: "clean" });
+  assert.match(
+    (await lingers.tool("browser_close_tab", { tab_id: slow.tab_id })).result
+      .content[1].text,
+    /"clean" is closed/,
+  );
+  assert.equal(alive(slow.browser_pid), false);
+  await lingers.close();
 
   // One that no tab opens in is not kept for later.
   const without = await server("--fake-no-tab");
@@ -465,11 +481,10 @@ test("one the user closed is noticed, and the next is new", async (t) => {
   const client = await server();
   const tab = await client.json("browser_new_tab", { profile: "clean" });
   process.kill(tab.browser_pid, "SIGKILL");
-  const deadline = Date.now() + 15000;
-  while ((await profilesOf(client)).length > 0) {
-    assert.ok(Date.now() < deadline, "its end is noticed");
-    await sleep(25);
-  }
+  await until(
+    "its end is noticed",
+    async () => (await profilesOf(client)).length === 0,
+  );
   const next = await client.tool("browser_new_tab", { profile: "clean" });
   assert.equal(next.isError, false, next.text);
   assert.notEqual(JSON.parse(next.text).browser_pid, tab.browser_pid);
@@ -487,12 +502,18 @@ test("it ends with a server that was killed, and the next server cleans up", asy
   const client = await server();
   const tab = await client.json("browser_new_tab", { profile: "clean" });
   const pid = pidOf(client);
+  // One that runs beside it, whose browser is nobody else's to clean up.
+  const beside = await server();
+  const theirs = await beside.json("browser_new_tab", { profile: "clean" });
   client.child.kill("SIGKILL");
   await until("the browser ended", () => !alive(tab.browser_pid));
   assert.equal(folders(pid).length, 1, "nobody was left to delete it");
   const next = await server();
   assert.deepEqual(folders(pid), []);
+  assert.equal(folders(pidOf(beside)).length, 1);
+  assert.ok(alive(theirs.browser_pid));
   await next.close();
+  await beside.close();
 });
 
 test("a tab with the number of another browser's is never acted on", async (t) => {

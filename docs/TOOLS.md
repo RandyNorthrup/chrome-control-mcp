@@ -112,7 +112,8 @@ with its `tab_id` go to it.
 - Naming one that has closed or crashed opens a new one, and the reply says that the tabs and sign-ins
   of the last are gone. Only a call that opens a tab starts one; any other that names one which is not
   open is refused.
-- The first tab in one takes a second or two, for a browser to start. Later ones take what any tab does.
+- The first tab in one takes as long as the browser takes to start: 0.3 seconds on GitHub's Linux machines,
+  1 to 4 on its macOS ones and 2 to 6 on its Windows ones. Later tabs take what any tab does.
 - `browser_tabs` gives `clean` as the `profile` of its tabs, and `browser_extension_status` lists it with
   `separate_browser: true`.
 - A profile of the user's that is itself called `clean` is reached by its account email, or by giving it

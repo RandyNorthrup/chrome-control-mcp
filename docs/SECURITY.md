@@ -154,7 +154,7 @@ place: no session of the user's is there to be misused.
 - The debugging connection is a pair of anonymous pipes held by the server and the browser. No debugging
   port is opened, so no other program and no web page can connect to it.
 - The profile is in a folder only the user can enter and is deleted when the browser closes. One left by a
-  server that was killed is deleted by the next that starts a separate browser; until then what was signed
+  server that was killed is deleted by the next to start; until then what was signed
   in to there is on the disk, as it is for any browser. Its password store is not the user's.
 - It is a separate profile, not a sandbox around the browser: it runs as the user, on their network, and
   what it downloads goes to the user's downloads folder.

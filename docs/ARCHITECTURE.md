@@ -213,7 +213,7 @@ extension, a relay the browser starts, the same checks on both sides. What diffe
   checks that it names this program, and says what to do when it does not.
 - **It ends with the server.** Chrome quits when its debugging pipe closes, which the system does for a
   server that was killed; on Windows it is also in a job object that ends with the server. A folder left
-  behind is removed by the next server that starts a separate browser.
+  behind is removed by the next server to start.
 - **It ends with its last tab.** Started this way Chrome goes on running after its last window closes.
   A thread asks it for its tabs, and one that has none twice in a row is closed.
 
