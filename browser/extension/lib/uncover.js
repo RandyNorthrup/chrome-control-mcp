@@ -45,14 +45,13 @@ export function uncoverFn(on, alwaysDrawn, sizeless) {
           requestAnimationFrame(() => setTimeout(resolve, 0, 0));
         });
   }
-  const always = new RegExp(alwaysDrawn);
   // Whether it holds anything that is not drawn, and is there itself.
   const putsOff = (element) => {
     const { contentVisibility, display } = getComputedStyle(element);
     const { shadowRoot } = element;
     if (
       contentVisibility !== "auto" ||
-      always.test(display) ||
+      alwaysDrawn.includes(display) ||
       !element.checkVisibility()
     ) {
       return false;

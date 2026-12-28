@@ -155,14 +155,13 @@ function foldedNodes(doc, strings) {
       closed.add(node);
     }
   });
-  const always = new RegExp(ALWAYS_DRAWN);
   const empty = new Set(
     nodeIndex.filter(
       (_node, i) =>
         hidden >= 0 &&
         styles[i] &&
         styles[i][STYLE_DRAWN] === hidden &&
-        !always.test(strings[styles[i][STYLE_DISPLAY]]),
+        !ALWAYS_DRAWN.includes(strings[styles[i][STYLE_DISPLAY]]),
     ),
   );
   const folded = new Set();

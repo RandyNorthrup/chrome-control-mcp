@@ -931,7 +931,7 @@ export function pageReadFn(
   maxChars,
   presenceIds,
   readAll = false,
-  alwaysDrawn = "^$",
+  alwaysDrawn = [],
 ) {
   const lifted = [];
   for (const id of presenceIds) {
@@ -971,7 +971,7 @@ export function pageReadFn(
       if (
         cs &&
         cs.contentVisibility === "hidden" &&
-        !new RegExp(alwaysDrawn).test(cs.display)
+        !alwaysDrawn.includes(cs.display)
       ) {
         return () => true;
       }

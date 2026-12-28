@@ -172,6 +172,10 @@ the user cannot see are marked; and the server speaks the newest MCP revision.
   `content-visibility: hidden` or at no opacity for shown, and with `visible: true` an element in one.
   `browser_read` gave the folded words like any others; it now marks them `[invisible: ...]`.
 - An element folded away was given a place on the page, where something else is.
+- A form sent by a click or with Enter, and at times a link, was reported as having changed nothing when the
+  server took its time to answer. The reply waits for the next page now, as it mostly did for a link, up to 15
+  seconds, and then has `loading: true`; a link that leads to a file or to nothing is told as soon as that is known.
+- The `title` an action reported for the page it led to could be the page's address, read before its title.
 - A click that scrolled answered before a busy machine had drawn the page, so the page read next was
   one frame old. On one too busy to draw it in three seconds, whoever looks at the page next waits for it.
 - A screenshot failed with `Unable to capture screenshot` while Chrome's GPU process was starting again, as it

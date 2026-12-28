@@ -48,6 +48,8 @@ import {
   MIN_INLINE_FRAME_PX,
   MODIFIER_BITS,
   MOUSE_BUTTONS,
+  NAV_START_MS,
+  NAV_STOPPED_MS,
   NAV_TIMEOUT_MS,
   NETWORK_PRESETS,
   NEW_WINDOW_FOCUS_SETTLE_MS,
@@ -805,6 +807,10 @@ function makeTabState(tabId, origin) {
     // and by session, the changes counted in frames whose documents are gone.
     contexts: new Map(),
     goneFrameChanges: new Map(),
+    // The frames of the page's own process that are on their way to another document, by id (see
+    // noteGoing), and who is told when that changes.
+    goingFrames: new Map(),
+    whenGoing: null,
     // How many error entries the page has logged since the session attached, whether or not the
     // ring still holds them: an action's reply says how many it caused (see changesSince).
     consoleErrors: 0,
@@ -3237,6 +3243,101 @@ async function changeBaseline(session, tabId, frameTarget = null) {
   };
 }
 
+// Keep what Chrome says of frames on their way to another document: from the page asking for one until
+// Chrome has it, or gives it up because the address answers with a file or with nothing. A frame that
+// asks again before it is there is going on the later asking's account: what then ends is the first.
+const GOING_EVENTS =
+  /^Page\.frame(?:RequestedNavigation|StartedNavigating|StartedLoading|StoppedLoading|Navigated|Detached)$/;
+
+function noteGoing(tab, method, params) {
+  const { goingFrames } = tab;
+  const frameId = String(
+    (params.frame ? params.frame.id : params.frameId) || "",
+  );
+  const known = goingFrames.get(frameId);
+  if (method === "Page.frameRequestedNavigation") {
+    if (!params.disposition || params.disposition === "currentTab") {
+      goingFrames.set(frameId, { since: Date.now(), started: false });
+    }
+  } else if (method === "Page.frameStartedNavigating") {
+    if (!/^(?:same|historySame)Document$/.test(params.navigationType)) {
+      goingFrames.set(frameId, { since: Date.now(), started: true });
+    }
+  } else if (method === "Page.frameStartedLoading") {
+    if (known) {
+      known.started = true;
+    }
+  } else if (
+    method !== "Page.frameStoppedLoading" ||
+    (known && known.started)
+  ) {
+    goingFrames.delete(frameId);
+  }
+  if (tab.whenGoing) {
+    tab.whenGoing();
+  }
+}
+
+// Wait for the page to be replaced when it is on its way to another, which a link, a form or a
+// script it ran has seen to. Chrome mostly keeps back what a page is asked until then, but not what
+// it was asked in the moment before the way began. Resolves to whether it is on its way still, once
+// it has been given as long as any navigation.
+async function pageReplaced(session, tab, epoch) {
+  if (tab.goingFrames.size === 0 || tab.domEpoch !== epoch) {
+    return false;
+  }
+  const main = await outermostFrame(tab, "");
+  const giveUp = Date.now() + NAV_TIMEOUT_MS;
+  let waited = false;
+  while (tab.domEpoch === epoch) {
+    const going = tab.goingFrames.get(main);
+    if (!going) {
+      if (!waited) {
+        return false;
+      }
+      // A page Chrome had kept whole stops loading a moment before it is there.
+      waited = false;
+      await toldOfGoing(session, tab, NAV_STOPPED_MS);
+      continue;
+    }
+    waited = true;
+    const until = going.started ? giveUp : going.since + NAV_START_MS;
+    if (Date.now() >= until) {
+      if (!going.started) {
+        tab.goingFrames.delete(main); // it was told to stay
+      }
+      return going.started;
+    }
+    await toldOfGoing(session, tab, until - Date.now());
+  }
+  return false;
+}
+
+// Until something becomes of a frame on its way, for @p ms at most.
+function toldOfGoing(session, tab, ms) {
+  let timer = null;
+  const told = new Promise((resolve) => {
+    timer = setTimeout(resolve, ms);
+    tab.whenGoing = resolve;
+  });
+  return raceWithCancel(session, session.commandGeneration, told).finally(
+    () => {
+      clearTimeout(timer);
+      tab.whenGoing = null;
+    },
+  );
+}
+
+// Whether a tab goes by its address, without the scheme, for want of a title: until the page's own
+// has been read, or for good when it has none.
+function titledByAddress({ url, title }) {
+  const bare = (address) =>
+    String(address || "")
+      .replace(/^\w+:\/\//, "")
+      .replace(/\/$/, "");
+  return Boolean(title) && bare(title) === bare(url);
+}
+
 async function changesSince(session, tabId, before, frameTarget, policy) {
   const tab = session.tabs.get(tabId);
   if (!tab) {
@@ -3285,12 +3386,18 @@ async function changesSince(session, tabId, before, frameTarget, policy) {
       };
     }
   }
+  const going = await pageReplaced(session, tab, before.epoch);
   // A fast click that triggers a navigation can bump domEpoch just as tabInfo reads the
   // outgoing URL/title, or before the new document's <title> parses. Re-read briefly so
   // changes.url and changes.title are reported reliably alongside dom: "new document".
   if (tab.domEpoch !== before.epoch) {
     page = null;
-    if (!info || info.url === before.url || info.title === before.title) {
+    if (
+      !info ||
+      info.url === before.url ||
+      info.title === before.title ||
+      titledByAddress(info)
+    ) {
       const deadline = Date.now() + 400;
       for (;;) {
         const raw = await chrome.tabs.get(tabId).catch(() => null);
@@ -3305,7 +3412,7 @@ async function changesSince(session, tabId, before, frameTarget, policy) {
           info &&
           info.title &&
           info.title !== before.title &&
-          info.title !== info.url,
+          !titledByAddress(info),
         );
         if (
           (urlChanged && titleReady) ||
@@ -3369,7 +3476,7 @@ async function changesSince(session, tabId, before, frameTarget, policy) {
   if (tab.domEpoch !== before.epoch && tab.loadError) {
     changes.load_error = tab.loadError;
   }
-  if (tab.silentSince > 0 && (await navigationPending(tabId))) {
+  if (going || (tab.silentSince > 0 && (await navigationPending(tabId)))) {
     // On its way somewhere that has not answered: what it shows is the page it is leaving.
     changes.loading = true;
   }
@@ -7798,6 +7905,7 @@ function releaseTabState(session, state, { went = false } = {}) {
   state.consoleEntries = []; // what a page we no longer drive said is not this session's record
   state.contexts.clear();
   state.goneFrameChanges.clear();
+  state.goingFrames.clear();
   state.frameErrors.clear();
   state.consoleDropped = 0;
   state.networkEntries = [];
@@ -8478,6 +8586,9 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
   if (method === "Fetch.requestPaused") {
     answerPausedRequest(source, tab, params);
     return;
+  }
+  if (!source.sessionId && GOING_EVENTS.test(method)) {
+    noteGoing(tab, method, params || {});
   }
   // A script or a link sends a frame of the page's process elsewhere. The new page comes later than
   // the reply to the click that asked for it, which is to say that something is changing.
@@ -13879,7 +13990,7 @@ async function bodyContainsText(tabId, needle, opts = {}) {
       if (
         st &&
         st.contentVisibility === "hidden" &&
-        !new RegExp(alwaysDrawn).test(st.display)
+        !alwaysDrawn.includes(st.display)
       ) {
         return () => true;
       }

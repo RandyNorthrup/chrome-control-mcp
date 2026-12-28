@@ -30,7 +30,7 @@ import { commandIn, devtoolsEndpoint } from "./devtools.mjs";
 import { waitForExtensionAttached } from "./extension_attach.mjs";
 import { McpClient } from "./mcp_client.mjs";
 
-const EXPECTED_CHECKS = 43;
+const EXPECTED_CHECKS = 45;
 // What Chrome paints a tab group of each color, which the frame and badge on its pages share.
 const GROUP_COLORS = {
   grey: "rgb(95, 99, 104)",
@@ -46,6 +46,16 @@ const GROUP_COLORS = {
 // Which page a style sheet lands in is a race that a quick page wins most of the time, not always.
 const DRAWN_PAGES = 8;
 const INVOICES = 6000;
+// How long the server of `/ways` thinks about its answers, and the ways there are to ask it: each
+// begins its navigation at another moment of the click or key that asks for it.
+const LATE_MS = 700;
+const WAYS = {
+  "Plain link": "a new page",
+  "Form button": "a new page",
+  "Script button": "a new page",
+  "Link to nothing": "the same page",
+  "Link to a file": "the same page",
+};
 
 // Every way of hiding words this suite tries, each with a word of its own, and words that look
 // alike to a careless check but are in plain sight.
@@ -234,6 +244,13 @@ async function startSites() {
         "Links",
         '<a href="/drop">Dropped</a> <a href="/links?again">Same page</a>',
       ),
+    "/ways": () =>
+      html(
+        "Ways",
+        `<a href="/late">Plain link</a> <a href="/late?nothing">Link to nothing</a> <a href="/late?file">Link to a file</a>
+        <button onclick="location.href='/late'">Script button</button>
+        <form action="/late"><input name="q" aria-label="Search"><button>Form button</button></form>`,
+      ),
     // Sends itself elsewhere while it is still loading.
     "/moved": () =>
       html(
@@ -255,6 +272,18 @@ async function startSites() {
           "content-disposition": 'attachment; filename="page-truth-e2e.bin"',
         })
         .end("file"),
+    "/late": (response, { search }) => {
+      setTimeout(() => {
+        const other = { "?nothing": "/nothing", "?file": "/file" }[search];
+        if (other) {
+          answers[other](response);
+        } else {
+          response
+            .writeHead(200, { "content-type": "text/html" })
+            .end(html("Late", "<p>Here at last</p>"));
+        }
+      }, LATE_MS);
+    },
     "/broken": (response) =>
       response
         .writeHead(500, { "content-type": "text/html" })
@@ -279,7 +308,7 @@ async function startSites() {
       return;
     }
     if (answers[url.pathname]) {
-      answers[url.pathname](response);
+      answers[url.pathname](response, url);
       return;
     }
     const make = pages[url.pathname];
@@ -872,6 +901,48 @@ async function main() {
       said.length === 0,
       "one that answers with a file or nothing is told as that, at once",
       said.join("; "),
+    );
+
+    // What an action led to, when that comes later than the action is done.
+    said = [];
+    const stays = [];
+    for (let round = 0; round < 3; round += 1) {
+      for (const [name, to] of Object.entries(WAYS)) {
+        await visit("/ways");
+        reply = await timed("browser_click", { tab_id, target: name });
+        const { changes } = JSON.parse(reply.text);
+        if (to === "a new page") {
+          if (changes.dom !== "new document" || changes.title !== "Late") {
+            said.push(`${name} ${reply.ms} ms: ${reply.text}`);
+          }
+        } else if (
+          changes.dom === "new document" ||
+          changes.loading ||
+          reply.ms > LATE_MS + 3000
+        ) {
+          stays.push(`${name} ${reply.ms} ms: ${reply.text}`);
+        }
+      }
+      await visit("/ways");
+      reply = await timed("browser_type", {
+        tab_id,
+        target: "Search",
+        text: "shoes",
+        submit: true,
+      });
+      if (!/"title":"Late"/.test(reply.text)) {
+        said.push(`Enter ${reply.ms} ms: ${reply.text}`);
+      }
+    }
+    check(
+      said.length === 0,
+      "a link, a form, a script and Enter that lead elsewhere say where, late as it is",
+      said.join("; "),
+    );
+    check(
+      stays.length === 0,
+      "a link to a file or to nothing says that the page is the same, once that is known",
+      stays.join("; "),
     );
 
     said = [];

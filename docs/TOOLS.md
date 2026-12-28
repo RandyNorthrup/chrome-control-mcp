@@ -340,7 +340,9 @@ reply went: an object `changes` with
   or `"new document"` when the tab loaded a different page;
 - `url` and `title`, when they changed;
 - `load_error`: Chrome's reason, when it led to an address that could not be loaded;
-- `loading`: `true` when the tab was still waiting for its next address;
+- `loading`: `true` when the tab was still waiting for its next address. A link, a form or a script that the
+  action set off to another page is waited for, up to 15 seconds; one that opens no page, such as a
+  download, only until that is known;
 - `dialog`: `{type, message, accepted}` when the page opened one (answered as usual; see
   `browser_dialog`). One of a frame the origin policy blocks has `blocked_by_policy: true` in place of
   its message;

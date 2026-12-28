@@ -507,7 +507,10 @@ try {
       reasons.set(reason, (reasons.get(reason) || 0) + 1);
       if (process.env.LARGE_SEARCH_VERBOSE) {
         console.error(
-          `page ${seed} ${took.toFixed(0)} ms ${reason} ${name} ${JSON.stringify(args)} -> ${answer.text.slice(0, 100).replace(/\n/g, " / ")}`,
+          `page ${seed} ${took.toFixed(0)} ms ${reason} ${name} ${JSON.stringify(args)} -> ${answer.text.slice(0, 100)}`.replace(
+            /\n|\r/g,
+            " ",
+          ),
         );
       }
     }

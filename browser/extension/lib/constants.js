@@ -98,8 +98,23 @@ export const SNAPSHOT_STYLES = [
 ];
 
 // The kinds of box that `content-visibility` has no say over, as their computed `display` names them.
-export const ALWAYS_DRAWN =
-  "^(?:contents|inline(?: list-item)?|(?:inline-)?table|table-(?:caption|row|(?:row|header|footer)-group)|ruby.*)$";
+export const ALWAYS_DRAWN = [
+  "contents",
+  "inline",
+  "inline list-item",
+  "table",
+  "inline-table",
+  "table-caption",
+  "table-row",
+  "table-row-group",
+  "table-header-group",
+  "table-footer-group",
+  "ruby",
+  "ruby-base",
+  "ruby-text",
+  "ruby-base-container",
+  "ruby-text-container",
+];
 
 // What a part drawn for a reading is given as its `clip-path` when it has no size to be seen in until
 // then: a shape that cuts nothing away, which no page has a reason to ask for.
@@ -112,6 +127,10 @@ export const MAX_READ_CHARS = 200000;
 export const DEFAULT_READ_CHARS = 30000;
 
 export const NAV_TIMEOUT_MS = 15000;
+// How long a navigation the page asked for may take to begin, and how long after a frame has stopped
+// loading a page Chrome had kept whole may take to be there.
+export const NAV_START_MS = 1000;
+export const NAV_STOPPED_MS = 50;
 
 export const DEFAULT_SCROLL_PX = 400;
 

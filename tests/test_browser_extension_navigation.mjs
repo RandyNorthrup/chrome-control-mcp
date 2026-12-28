@@ -14,7 +14,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 
 import { attachedBrowser, command } from "./browser_model.mjs";
-import { settle } from "./extension_harness.mjs";
+import { fastClock, settle } from "./extension_harness.mjs";
 
 const BASE = "https://site.test/";
 const DEAD = BASE + "dead";
@@ -559,6 +559,162 @@ test("an action that leads to an address that cannot be loaded says so", async (
   changes = await press();
   assert.equal(changes.dom, "new document");
   assert.equal(changes.load_error, undefined, "a page that opened has none");
+});
+
+// A page whose Enter key does what @p does says, for the tests of what a key leads to. It answers what
+// it is asked: it was asked before the way elsewhere began, and nothing in it has changed.
+async function keyedPage(does, globals = undefined) {
+  let b = null;
+  let tab = null;
+  const event = (name, params = {}) =>
+    b.fire("debugger.onEvent", { tabId: tab.id }, "Page." + name, {
+      frameId: "MAIN",
+      ...params,
+    });
+  b = await attachedBrowser("100", {
+    exported: ["setCurrentTab"],
+    live: "sessions",
+    ...(globals ? { globals } : {}),
+    cdp: (_tabId, method, params) => {
+      if (method === "Page.getFrameTree") {
+        return { frameTree: { frame: { id: "MAIN", url: BASE } } };
+      }
+      const asked = String((params && params.expression) || "");
+      if (method === "Runtime.evaluate" && /mcp_changes__/.test(asked)) {
+        const value = { count: 0, quietMs: 500, elements: 100, focusId: 1 };
+        return { result: { value } };
+      }
+      if (
+        method === "Runtime.evaluate" &&
+        asked.includes("document.activeElement;")
+      ) {
+        return { result: { value: { tag: "body", id: "", name: "" } } };
+      }
+      if (method === "Input.dispatchKeyEvent" && params.type === "keyUp") {
+        does.now(event);
+      }
+      return undefined;
+    },
+  });
+  tab = b.addTab({ url: BASE, title: "Start", status: "complete" });
+  b.worker.setCurrentTab(b.session, b.copy(tab));
+  await settle();
+  return {
+    event,
+    show: (page) => Object.assign(b.tabs.get(tab.id), page),
+    press: async () => {
+      const reply = await command(b.port, "pressKey", {
+        tab_id: tab.id,
+        keys: "Enter",
+      });
+      assert.equal(reply.type, "result", JSON.stringify(reply));
+      return plain(reply.payload.changes);
+    },
+  };
+}
+
+test("an action that leads to another page is answered when that page is there, or will not come", async () => {
+  const url = BASE + "next";
+  const does = { now: null };
+  const { event, show, press: pressed } = await keyedPage(does);
+  const ask = (more) =>
+    event("frameRequestedNavigation", { disposition: "currentTab", ...more });
+  const start = () => {
+    event("frameStartedNavigating", { navigationType: "differentDocument" });
+    event("frameStartedLoading");
+  };
+  const stop = () => event("frameStoppedLoading");
+  const arrive = () => {
+    // Its address stands for its title until that has been read.
+    show({ url, title: "site.test/next", status: "loading" });
+    setTimeout(() => show({ title: "Next", status: "complete" }), 60);
+    event("frameNavigated", { frame: { id: "MAIN", url } });
+  };
+  const press = async (what) => {
+    show({ url: BASE, title: "Start" });
+    does.now = what;
+    const asked = Date.now();
+    return { ...(await pressed()), took: Date.now() - asked };
+  };
+  const later = (ms, what) => setTimeout(what, ms);
+
+  // Asked for, begun and there, each a while after the last.
+  let said = await press(() => {
+    ask();
+    later(40, start);
+    later(250, arrive);
+  });
+  assert.equal(said.dom, "new document");
+  assert.equal(said.url, url);
+  assert.equal(said.title, "Next");
+  assert.ok(said.took >= 240, `answered after ${said.took} ms`);
+
+  // A page kept whole: it is not asked for, and has stopped loading before it is there.
+  said = await press(() => {
+    event("frameStartedNavigating", {
+      navigationType: "historyDifferentDocument",
+    });
+    later(60, stop);
+    later(70, arrive);
+  });
+  assert.equal(said.dom, "new document");
+
+  // Sent elsewhere on the way: what stops is the first.
+  said = await press(() => {
+    ask();
+    start();
+    later(40, () => {
+      ask();
+      stop();
+    });
+    later(60, start);
+    later(200, arrive);
+  });
+  assert.equal(said.dom, "new document");
+
+  // A file, or nothing: the page stays, and the answer comes as soon as that is known.
+  said = await press(() => {
+    ask();
+    start();
+    later(100, stop);
+  });
+  assert.equal(said.dom, "none");
+  assert.equal(said.loading, undefined);
+  assert.ok(said.took >= 90 && said.took < 700, `${said.took} ms`);
+
+  // Asked for and never begun, as when the page is told to stay.
+  said = await press(() => ask());
+  assert.equal(said.dom, "none");
+  assert.ok(said.took >= 900 && said.took < 3000, `${said.took} ms`);
+
+  // Not a way elsewhere for this page: another tab, a place on the page, another frame.
+  for (const what of [
+    () => ask({ disposition: "newTab" }),
+    () => event("frameStartedNavigating", { navigationType: "sameDocument" }),
+    () => event("frameStartedLoading"),
+    () => ask({ frameId: "ADVERT" }),
+  ]) {
+    said = await press(what);
+    assert.equal(said.dom, "none");
+    assert.ok(said.took < 700, `${what}: ${said.took} ms`);
+  }
+});
+
+test("a server that keeps the next page waiting is said to", async () => {
+  const clock = fastClock(20);
+  const { press } = await keyedPage(
+    {
+      now: (event) => {
+        event("frameRequestedNavigation");
+        event("frameStartedNavigating");
+      },
+    },
+    clock.globals,
+  );
+  const asked = clock.now();
+  assert.equal((await press()).loading, true);
+  const took = clock.now() - asked;
+  assert.ok(took >= 14000 && took < 30000, `answered after ${took} ms`);
 });
 
 test("nothing is left listening once a navigation is over, however it ended", async () => {

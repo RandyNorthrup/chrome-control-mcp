@@ -859,12 +859,11 @@ export function nameScanFn(phrases, limits, within) {
   const HIDDEN = 2;
   const LATER = 3;
   const shows = new Map([[document, DRAWN]]);
-  const always = new RegExp(limits.alwaysDrawn);
   const drawnIn = (element) => {
     const { contentVisibility, display } = getComputedStyle(element);
     if (
       contentVisibility === "visible" ||
-      always.test(display) ||
+      limits.alwaysDrawn.includes(display) ||
       !element.checkVisibility()
     ) {
       return DRAWN;
