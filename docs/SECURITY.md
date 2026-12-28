@@ -138,7 +138,26 @@ the AI service behind them. Naming the profile on the extension's options page k
 of every listing; the server still sees it, and status still reports it. Names and emails come from
 the extension and are cleaned on the server as untrusted text (printable only, bounded, an email
 that is not one dropped). The server admits at most eight relays, and none from a second Chrome
-while one is served.
+while one is served, save for the separate browsers it started itself.
+
+## Separate browsers
+
+An agent can ask for a browser on an empty profile instead of the user's
+([TOOLS.md](TOOLS.md#a-separate-empty-browser)). For work on pages nobody vouches for it is the safer
+place: no session of the user's is there to be misused.
+
+- The origin policy, the tool filters, redaction, upload roots and the audit log hold there as they do in
+  the user's browser. The read-only profile starts none, and `CHROME_CONTROL_MCP_CLEAN_BROWSER=off` turns
+  them off.
+- An agent picks a name of a fixed form and nothing else. The program and its command line come from the
+  server and its environment, never from a call.
+- The debugging connection is a pair of anonymous pipes held by the server and the browser. No debugging
+  port is opened, so no other program and no web page can connect to it.
+- The profile is in a folder only the user can enter and is deleted when the browser closes. One left by a
+  server that was killed is deleted by the next to start; until then what was signed
+  in to there is on the disk, as it is for any browser. Its password store is not the user's.
+- It is a separate profile, not a sandbox around the browser: it runs as the user, on their network, and
+  what it downloads goes to the user's downloads folder.
 
 ## Uploads
 

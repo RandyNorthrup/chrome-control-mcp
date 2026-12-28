@@ -6,6 +6,7 @@
 #include "chrome_control_mcp/browser_bridge.h"
 #include "chrome_control_mcp/browser_bridge_pipe.h"
 #include "chrome_control_mcp/browser_uploads.h"
+#include "chrome_control_mcp/clean_browser.h"
 #include "chrome_control_mcp/mcp_tools.h"
 
 #include <QJsonArray>
@@ -107,6 +108,12 @@ public:
     session_.setOriginPolicy(policy);
   }
 
+  /// What the person running the server decided about separate browsers. They
+  /// are off until this says otherwise.
+  void setCleanBrowserSettings(CleanBrowserSettings settings) {
+    clean_settings_ = std::move(settings);
+  }
+
   /// Override kRelayAttachWait. Production never calls this; a test that
   /// expects a refusal shortens it so the refusal does not cost the full wait,
   /// and a test that attaches a relay mid-wait can bound how long it gives it.
@@ -178,6 +185,9 @@ private:
     /// to let it.
     std::optional<bool> opens_files{};
     bool upload_tip_due{true};
+    /// For a separate browser this server started, its name; empty for a
+    /// profile of the user's.
+    QString clean{};
   };
 
   /// Reconcile with the pipe's connections: new ones are recorded, and a
@@ -204,6 +214,42 @@ private:
   /// The profile whose window the user last focused: one focused now, else
   /// the most recently focused, else the oldest connection.
   [[nodiscard]] quint64 lastFocusedConnection();
+  /// Have the separate browser @p wanted names running and connected, starting
+  /// it when it is not and @p may_start says so, as for a call that opens a
+  /// tab in it. False with @p error set when it cannot be. @p note is
+  /// what to tell the agent when it is not the browser it had before.
+  [[nodiscard]] bool openCleanBrowser(const CleanProfile &wanted,
+                                      bool may_start, QString *note,
+                                      QString *error);
+  /// Start one, up to its extension being connected.
+  [[nodiscard]] std::unique_ptr<CleanBrowser>
+  startCleanBrowser(const QString &name, QString *error);
+  /// The name of the separate browser that is process @p browser_pid, or empty.
+  [[nodiscard]] QString cleanBrowserNamed(quint64 browser_pid) const;
+  /// The connection of the separate browser @p name, or 0.
+  [[nodiscard]] quint64 cleanConnection(const QString &name) const;
+  /// Close a separate browser and delete its profile.
+  void closeCleanBrowser(const QString &name);
+  /// After the release @p arguments asked for: close connection @p id's browser
+  /// when it is a separate one and @p reply says no agent holds a tab of it any
+  /// more. What was closed is added to @p note.
+  void closeReleasedBrowser(quint64 id, const QJsonObject &arguments,
+                            const QJsonObject &reply, QString &note);
+  /// After a tab of connection @p id closed, or did not open: close its browser
+  /// when it is a separate one and has no other. What was closed is added to
+  /// @p note.
+  void closeEmptiedBrowser(quint64 id, QString &note);
+  /// closeCleanBrowser(), said in @p note.
+  void closeSeparateBrowser(const QString &name, QString &note);
+  /// Forget the separate browsers that ended by themselves: one whose window
+  /// the user closed, or that crashed.
+  void forgetEndedBrowsers();
+  /// Note in @p owners, tab_owner_ or window_owner_, that @p number is in
+  /// connection @p id. When another browser has one of that number, neither can
+  /// be told from the other by it, and clashing_browser_ is set. Each browser
+  /// draws its numbers at random, so this all but never happens.
+  void noteOwner(QHash<qint64, quint64> &owners, qint64 number, quint64 id);
+
   /// Ask connection @p id which profile it is (profileState); refreshes its
   /// name. Empty when it cannot say (an extension older than profiles).
   [[nodiscard]] QJsonObject askProfile(quint64 id);
@@ -300,6 +346,15 @@ private:
   /// Distinguishes one call's files from another's in the extension's buffer.
   quint64 upload_counter_{0};
   CallOptions active_call_options_;
+  CleanBrowserSettings clean_settings_;
+  /// The separate browsers this server started, by name.
+  std::map<QString, std::unique_ptr<CleanBrowser>> clean_;
+  /// Names of separate browsers that ended by themselves, until an agent asks
+  /// for one again and is told so.
+  QSet<QString> lost_browsers_;
+  /// The separate browser found to share a tab's or a window's number with
+  /// another, closed once the command that showed it is over.
+  QString clashing_browser_;
   bool started_{false};
   /// When this server last published its rendezvous record (start()), and
   /// when a tool call last found a relay attached. The relay can drop between

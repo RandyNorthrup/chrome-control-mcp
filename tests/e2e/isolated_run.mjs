@@ -43,15 +43,17 @@ const executable = path.resolve(
 );
 const [width, height] = (option("window") || "1280x800").split("x").map(Number);
 
+const chromeArgs = process.argv
+  .filter((arg) => arg.startsWith("--chrome-arg="))
+  .map((arg) => arg.slice("--chrome-arg=".length));
+
 const browser = await prepareIsolatedChrome({
   chrome,
   executable,
   scaleFactor: Number(option("scale") || 1),
   windowSize: [width, height],
   zoomPercent: Number(option("zoom") || 100),
-  extraArgs: process.argv
-    .filter((arg) => arg.startsWith("--chrome-arg="))
-    .map((arg) => arg.slice("--chrome-arg=".length)),
+  extraArgs: chromeArgs,
   extension: option("extension") || null,
   extensionVersion: option("extension-version") || null,
   stripPermissions: (option("extension-strip-permissions") || "")
@@ -70,6 +72,8 @@ try {
       ...browser.env,
       CHROME_PATH: chrome,
       CHROME_USER_DATA_DIR: browser.profile,
+      // A separate browser the server starts needs here what this one does.
+      CHROME_CONTROL_MCP_CLEAN_BROWSER_ARGS: chromeArgs.join(" "),
       // The extension folder this browser loads, for a suite that changes its files on disk.
       CHROME_CONTROL_MCP_E2E_EXTENSION: browser.extension,
       // And the ID Chrome gives it: the unpacked build's, or the store build's under --store-key.

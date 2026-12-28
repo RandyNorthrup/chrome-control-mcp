@@ -4723,6 +4723,19 @@ async function commandTabId(session, args) {
 // outlives the session's tab: after that tab closes, a listing or a new tab still belongs in the
 // window the session was working in.
 async function sessionWindow(session) {
+  const windowId = await sessionWindowIfAny(session);
+  if (windowId === null) {
+    throw new Error(
+      "No active tab: the browser has no window open. browser_new_tab opens one.",
+    );
+  }
+  return windowId;
+}
+
+// The same, or null when the browser has no window at all. Chrome runs on without one on macOS
+// once the last is closed, in the background elsewhere, and as the separate browser the server
+// starts, until its first tab is opened.
+async function sessionWindowIfAny(session) {
   if (session.currentTabId !== null && session.tabs.has(session.currentTabId)) {
     const current = await chrome.tabs
       .get(session.currentTabId)
@@ -4770,10 +4783,9 @@ async function sessionWindow(session) {
     }
   }
   const lastFocused = await chrome.windows.getLastFocused().catch(() => null);
-  if (lastFocused && typeof lastFocused.id === "number") {
-    return lastFocused.id;
-  }
-  throw new Error("No active tab.");
+  return lastFocused && typeof lastFocused.id === "number"
+    ? lastFocused.id
+    : null;
 }
 
 // -- Telling the agent's tabs from the user's ---------------------------------
@@ -16632,7 +16644,8 @@ async function handleScroll(session, tabId, args) {
       ? await frameOfElement(tabId, framed, sessionId).catch(unlessSilent)
       : tab.activeFrameId;
   const around = await aroundFrame(tab, { frameId, sessionId });
-  return await withScrollAround(around, run, await around());
+  const before = await around();
+  return await withScrollAround(around, run, before, roomAround(before, wheel));
 }
 
 // The id of the frame an element of @p sessionId's process is in: Chrome names it with a document's
@@ -16780,24 +16793,46 @@ const AROUND_LOOK_MS = 60;
 
 // The reply of @p turnIt, a wheel turned over a frame, with `page_scrolled` when nothing moved in
 // the frame and something around it did: how far, once it is at rest. @p read says where all of that
-// is scrolled to, and @p before is what it said last.
-async function withScrollAround(read, turnIt, before) {
+// is scrolled to, @p before is what it said last, and @p room how far it could go then. With any, a
+// wheel nothing has moved by yet may be a moment from being taken, as it may in turnWheel.
+async function withScrollAround(read, turnIt, before, room) {
   const reply = await turnIt();
   if (reply.page_scrolled || reply.scrolled.x !== 0 || reply.scrolled.y !== 0) {
     return reply;
   }
-  const end = Date.now() + AROUND_REST_MS;
-  let at = await read();
-  for (let last = before; scrollMovedFn(last, at) && Date.now() < end;) {
+  const lookAgain = async () => {
     await new Promise((resolve) => {
       setTimeout(resolve, AROUND_LOOK_MS);
     });
+    return await read();
+  };
+  let at = await read();
+  const giveUp = Date.now() + (room > 0 ? SCROLL_START_GRACE_MS : 0);
+  while (!scrollMovedFn(before, at) && Date.now() < giveUp) {
+    at = await lookAgain();
+  }
+  const end = Date.now() + AROUND_REST_MS;
+  for (let last = before; scrollMovedFn(last, at) && Date.now() < end;) {
     last = at;
-    at = await read();
+    at = await lookAgain();
   }
   return scrollMovedFn(before, at)
     ? { ...reply, page_scrolled: scrollDistance(before, at) }
     : reply;
+}
+
+// How far everything that a reader of aroundFrame told of can go the way of the wheel.
+function roomAround(entries, { deltaX, deltaY }) {
+  const scrollers = entries.map(
+    ([name, left, top, maxLeft = left, maxTop = top]) => [
+      name,
+      top,
+      maxTop,
+      left,
+      maxLeft,
+    ],
+  );
+  return scrollRoom({ scrollers }, deltaY, deltaX);
 }
 
 const WHEEL_BLOCKED_TEXT =
@@ -16833,6 +16868,7 @@ async function scrollAt(turn, point, local, wheel) {
         () => scrollOffsets(tabId, local.x, local.y).catch(() => before),
         () => scrollFrameAt(turn, point, placed, wheel),
         before,
+        scrollRoom(context, wheel.deltaY, wheel.deltaX),
       );
     }
   }
@@ -18008,10 +18044,14 @@ async function handleListTabs(session, args) {
   const allWindows = Boolean(args && args.all_windows === true);
   const filterAgent =
     args && typeof args.agent === "string" ? args.agent.trim() : "";
-  const windowId = allWindows ? null : await sessionWindow(session);
+  const windowId = allWindows ? null : await sessionWindowIfAny(session);
+  const noWindow = !allWindows && windowId === null;
   const groupTitles = new Map();
-  const [visible, windowGroups] = await Promise.all([
-    allWindows
+  const listed = () => {
+    if (noWindow) {
+      return [];
+    }
+    return allWindows
       ? chrome.tabs
           .query({})
           .then((all) =>
@@ -18019,8 +18059,13 @@ async function handleListTabs(session, args) {
               .filter((t) => !heldByOtherHost(session, t.id))
               .sort((a, b) => a.windowId - b.windowId || a.index - b.index),
           )
-      : visibleTabs(session, windowId),
-    chrome.tabGroups && typeof chrome.tabGroups.query === "function"
+      : visibleTabs(session, windowId);
+  };
+  const [visible, windowGroups] = await Promise.all([
+    listed(),
+    !noWindow &&
+    chrome.tabGroups &&
+    typeof chrome.tabGroups.query === "function"
       ? chrome.tabGroups.query(allWindows ? {} : { windowId }).catch(() => [])
       : Promise.resolve([]),
   ]);
@@ -18387,7 +18432,7 @@ async function handleNewTab(session, args) {
   // With no url it opens on about:blank rather than Chrome's new-tab page: the debugger may not
   // attach to the new-tab page, so a tab opened there could be neither marked as the assistant's
   // nor driven until it had been navigated somewhere else first.
-  const windowId = await sessionWindow(session);
+  const windowId = await sessionWindowIfAny(session);
   const watch = url ? watchNavigations() : null;
   try {
     return await openTab(session, args, { url, windowId, waitUntil, watch });
@@ -18398,12 +18443,22 @@ async function handleNewTab(session, args) {
   }
 }
 
+// A tab at @p url: in the background of window @p windowId, or, in a browser that has no window
+// (null), in one of its own, opened without taking the user's focus.
+async function createTab(windowId, url) {
+  if (windowId !== null) {
+    return await chrome.tabs.create({ windowId, active: false, url });
+  }
+  const opened = await chrome.windows.create({ focused: false, url });
+  const [tab] = (opened && opened.tabs) || [];
+  if (!tab) {
+    throw new Error("Chrome opened no window for the tab.");
+  }
+  return tab;
+}
+
 async function openTab(session, args, { url, windowId, waitUntil, watch }) {
-  const tab = await chrome.tabs.create({
-    windowId,
-    active: false,
-    url: url || "about:blank",
-  });
+  const tab = await createTab(windowId, url || "about:blank");
   // Held as one the session opened -- so it is closed when the session is done with it -- in the
   // group of the agent that asked for it.
   holdTab(session, tab, "opened", agentArg(args));

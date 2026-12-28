@@ -193,6 +193,35 @@ after ten minutes without a command. [MULTI_SESSION.md](MULTI_SESSION.md) descri
 count as the assistant's, how popups are claimed, what each kind of release does, and the design
 record behind all of it.
 
+## Separate browsers
+
+A tab asked for with `profile: "clean"` opens in a browser of the server's own
+([TOOLS.md](TOOLS.md#a-separate-empty-browser)). `CleanBrowser` starts the installed browser on a
+folder made for it and removed after it, and from then on it is one more connection: the same
+extension, a relay the browser starts, the same checks on both sides. What differs:
+
+- **The extension is loaded over the debugging pipe.** Chrome no longer takes `--load-extension`, but
+  `Extensions.loadUnpacked` works on `--remote-debugging-pipe`: two anonymous pipes that only the server
+  and the browser hold. No port is opened. The pipe carries that one command, a count of the tabs every
+  two seconds, and `Browser.close`; pages are driven through the extension like any other.
+- **The browser meets this server alone.** It is started with a rendezvous directory of its own
+  (`CHROME_CONTROL_MCP_RUNTIME_DIR` in its environment, which its relay inherits), where only this server
+  publishes a record. Its relay is admitted because the browser's process is the one the server started,
+  beside the one browser of the user's it serves.
+- **Its native host is this server.** On Linux and macOS Chrome reads the registration from inside the
+  profile's folder, so it is written there. Windows has one registration per user, so the server first
+  checks that it names this program, and says what to do when it does not.
+- **It ends with the server.** Chrome quits when its debugging pipe closes, which the system does for a
+  server that was killed; on Windows it is also in a job object that ends with the server. A folder left
+  behind is removed by the next server to start.
+- **It ends with its last tab.** Started this way Chrome goes on running after its last window closes.
+  A thread asks it for its tabs, and one that has none twice in a row is closed.
+
+The folder is in `CHROME_CONTROL_MCP_DATA_DIR` where that is set, else in `ChromeControlMCP` in the
+user's cache directory, and is named for the server's process: `clean-<pid>-<random>`. The server holds
+a lock beside it, `clean-<pid>-<random>.lock`, for as long as it runs. That is how the next server knows
+a folder left behind from one in use, also by a server of another version.
+
 ## Extension preparation
 
 `browser_extension_install` verifies the staged extension files and executable, then installs only

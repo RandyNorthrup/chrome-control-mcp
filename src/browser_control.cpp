@@ -6,6 +6,7 @@
 #include "chrome_control_mcp/browser_contract.h"
 #include "chrome_control_mcp/browser_extension_installer.h"
 #include "chrome_control_mcp/browser_uploads.h"
+#include "chrome_control_mcp/error_out.h"
 
 #include <QCoreApplication>
 #include <QDir>
@@ -21,6 +22,7 @@
 #include <numeric>
 #include <thread>
 #include <utility>
+#include <vector>
 
 namespace chrome_control_mcp {
 
@@ -52,6 +54,12 @@ constexpr QLatin1StringView kUnknownCommandMarker{"Unknown command: "};
 constexpr std::chrono::milliseconds kTargetWait{3000};
 constexpr std::chrono::milliseconds kTargetPoll{150};
 
+// How long a separate browser's extension gets to connect once it is loaded,
+// and how often that wait looks at whether there is still something to wait
+// for.
+constexpr std::chrono::milliseconds kCleanBrowserAttachWait{30'000};
+constexpr std::chrono::milliseconds kCleanBrowserAttachSlice{100};
+
 ToolResult errorResult(const QString &message) {
   return {
       .text = message, .is_error = true, .image_base64 = {}, .image_mime = {}};
@@ -74,6 +82,15 @@ bool extensionBehind(const BridgePeerVersions &peer) {
   return peer.extension.isEmpty() ||
          QVersionNumber::fromString(peer.extension) <
              QVersionNumber::fromString(serverVersionText());
+}
+
+// Whether a call opens a tab, in a window there is or a new one.
+bool opensTab(const QString &name, const QJsonObject &arguments) {
+  return name == QLatin1String("browser_new_tab") ||
+         (name == QLatin1String("browser_window") &&
+          arguments.value(QStringLiteral("action"))
+                  .toString()
+                  .compare(QStringLiteral("new"), Qt::CaseInsensitive) == 0);
 }
 
 } // namespace
@@ -141,6 +158,9 @@ QString bridgeVersionNotice(const QString &server,
 }
 
 bool BrowserControl::start(QString *error) {
+  if (clean_settings_.window != CleanBrowserSettings::Window::Off) {
+    (void)sweepCleanBrowserFolders(cleanBrowserFolderBase());
+  }
   started_ = pipe_.start(error);
   if (started_) {
     // start() publishes the rendezvous record: an extension that is running
@@ -152,6 +172,7 @@ bool BrowserControl::start(QString *error) {
 }
 
 void BrowserControl::stop() {
+  clean_.clear();
   pipe_.stop();
   started_ = false;
 }
@@ -181,8 +202,13 @@ bool BrowserControl::handles(const QString &name) {
 // thread immediately before each tool call, so the session never acts on a
 // connection it has not accounted for.
 void BrowserControl::syncConnections() {
+  forgetEndedBrowsers();
   const QList<BridgeConnectionInfo> live = pipe_.connections();
-  if (!live.isEmpty()) {
+  // A separate browser says nothing about whether the user's is on its way.
+  if (std::any_of(live.cbegin(), live.cend(),
+                  [this](const BridgeConnectionInfo &info) {
+                    return cleanBrowserNamed(info.browser_pid).isEmpty();
+                  })) {
     last_connected_at_ = Clock::now();
   }
   QSet<quint64> present;
@@ -190,10 +216,14 @@ void BrowserControl::syncConnections() {
   for (const BridgeConnectionInfo &info : live) {
     present.insert(info.id);
     if (!known_.contains(info.id)) {
-      known_.emplace(info.id, Known{.info = info,
-                                    .name = info.profile.name,
-                                    .email = info.profile.email,
-                                    .notice_due = true});
+      const QString clean = cleanBrowserNamed(info.browser_pid);
+      known_.emplace(
+          info.id,
+          Known{.info = info,
+                .name = clean.isEmpty() ? info.profile.name : clean,
+                .email = clean.isEmpty() ? info.profile.email : QString(),
+                .notice_due = true,
+                .clean = clean});
       changed = true;
     }
   }
@@ -231,6 +261,18 @@ void BrowserControl::syncConnections() {
   }
   if (changed || session_.connected() != !live.isEmpty()) {
     session_.onConnectionsChanged(!live.isEmpty());
+  }
+}
+
+void BrowserControl::forgetEndedBrowsers() {
+  for (auto it = clean_.begin(); it != clean_.end();) {
+    if (it->second->running()) {
+      ++it;
+      continue;
+    }
+    pipe_.forgetBrowser(it->second->pid());
+    lost_browsers_.insert(it->first);
+    it = clean_.erase(it);
   }
 }
 
@@ -281,6 +323,18 @@ ToolResult BrowserControl::invoke(const QString &name,
 
   last_route_ = 0;
   ToolResult result = dispatch(name, arguments);
+  if (!clashing_browser_.isEmpty()) {
+    const QString clashing = std::exchange(clashing_browser_, QString());
+    closeCleanBrowser(clashing);
+    session_.forgetTabs(session_.trackedTabs());
+    return errorResult(
+        QStringLiteral(
+            "The separate browser \"%1\" gave a tab or a window the number "
+            "of one in another browser, so no call could tell the two apart. "
+            "It was closed and its profile deleted: open a new one, and take "
+            "new snapshots of your other tabs before using their refs.")
+            .arg(clashing));
+  }
   if (result.is_error && result.text.contains(kProtocolMismatchMarker)) {
     result.text += protocolMismatchGuidance();
   }
@@ -322,8 +376,15 @@ QString BrowserControl::takeVersionNotice() {
 QJsonObject BrowserControl::connectionVersions() const {
   const QList<BridgeConnectionInfo> conns = pipe_.connections();
   const bool connected = !conns.isEmpty();
-  const BridgePeerVersions peer =
-      connected ? conns.last().versions : BridgePeerVersions{};
+  // The user's browser speaks for the versions: a separate one always has the
+  // extension beside this server, whatever the user's still runs.
+  const auto users = std::find_if(
+      conns.crbegin(), conns.crend(), [this](const BridgeConnectionInfo &info) {
+        return cleanBrowserNamed(info.browser_pid).isEmpty();
+      });
+  const BridgePeerVersions peer = users != conns.crend() ? users->versions
+                                  : connected            ? conns.last().versions
+                                                         : BridgePeerVersions{};
   const auto versionOrNull = [](const QString &version) {
     return version.isEmpty() ? QJsonValue(QJsonValue::Null)
                              : QJsonValue(version);
@@ -331,15 +392,19 @@ QJsonObject BrowserControl::connectionVersions() const {
   QJsonArray profiles;
   for (const BridgeConnectionInfo &info : conns) {
     const auto known = known_.find(info.id);
+    const QString clean = cleanBrowserNamed(info.browser_pid);
     const QString name =
-        known != known_.end() && !known->second.name.isEmpty()
+        !clean.isEmpty() ? clean
+        : known != known_.end() && !known->second.name.isEmpty()
             ? known->second.name
             : (info.profile.name.isEmpty() ? QStringLiteral("unnamed")
                                            : info.profile.name);
-    const QString email =
-        known != known_.end() ? known->second.email : info.profile.email;
+    const QString email = !clean.isEmpty()        ? QString()
+                          : known != known_.end() ? known->second.email
+                                                  : info.profile.email;
     profiles.append(
         QJsonObject{{QStringLiteral("name"), name},
+                    {QStringLiteral("separate_browser"), !clean.isEmpty()},
                     {QStringLiteral("email"), versionOrNull(email)},
                     {QStringLiteral("extension_version"),
                      versionOrNull(info.versions.extension)},
@@ -369,6 +434,208 @@ QString BrowserControl::profileName(quint64 id) const {
     return QStringLiteral("unnamed");
   }
   return known->second.name;
+}
+
+QString BrowserControl::cleanBrowserNamed(quint64 browser_pid) const {
+  const auto found =
+      std::find_if(clean_.cbegin(), clean_.cend(), [&](const auto &each) {
+        return browser_pid != 0 && each.second->pid() == browser_pid;
+      });
+  return found != clean_.cend() ? found->first : QString();
+}
+
+quint64 BrowserControl::cleanConnection(const QString &name) const {
+  const auto found =
+      std::find_if(known_.crbegin(), known_.crend(),
+                   [&](const auto &each) { return each.second.clean == name; });
+  return found != known_.crend() ? found->first : 0;
+}
+
+bool BrowserControl::openCleanBrowser(const CleanProfile &wanted,
+                                      bool may_start, QString *note,
+                                      QString *error) {
+  if (!wanted.error.isEmpty()) {
+    setError(error, wanted.error);
+    return false;
+  }
+  if (clean_settings_.window == CleanBrowserSettings::Window::Off) {
+    setError(error, clean_settings_.why_off.isEmpty()
+                        ? QStringLiteral("Separate browsers are off here.")
+                        : clean_settings_.why_off);
+    return false;
+  }
+  if (const auto open = clean_.find(wanted.name); open != clean_.end()) {
+    // Its extension may be a moment from connecting again.
+    if (open->second->running() && !open->second->isEmpty(false) &&
+        pipe_.waitForBrowser(open->second->pid(), relay_attach_wait_)) {
+      return true;
+    }
+    closeCleanBrowser(wanted.name);
+    lost_browsers_.insert(wanted.name);
+  }
+  if (!may_start) {
+    setError(error, QStringLiteral("No separate browser \"%1\" is open. "
+                                   "browser_new_tab with that profile opens "
+                                   "one.")
+                        .arg(wanted.name));
+    return false;
+  }
+  forgetEndedBrowsers(); // they take up no place
+  if (clean_.size() >= static_cast<std::size_t>(kMaxCleanBrowsers)) {
+    QStringList names;
+    for (const auto &[name, browser] : clean_) {
+      names << name;
+    }
+    setError(error, QStringLiteral("%1 separate browsers are open (%2), the "
+                                   "most there can be at once. Release the "
+                                   "tabs of one to close it.")
+                        .arg(clean_.size())
+                        .arg(names.join(QStringLiteral(", "))));
+    return false;
+  }
+  if (active_call_options_.on_progress) {
+    active_call_options_.on_progress(
+        0.0, std::nullopt, QStringLiteral("Starting a separate browser"));
+  }
+  std::unique_ptr<CleanBrowser> browser = startCleanBrowser(wanted.name, error);
+  if (!browser) {
+    return false;
+  }
+  browser->watch();
+  clean_.emplace(wanted.name, std::move(browser));
+  if (lost_browsers_.remove(wanted.name)) {
+    *note = QStringLiteral("The separate browser \"%1\" there was had closed "
+                           "or stopped answering, and its tabs and sign-ins "
+                           "are gone. This is a new, empty one.")
+                .arg(wanted.name);
+  }
+  return true;
+}
+
+std::unique_ptr<CleanBrowser>
+BrowserControl::startCleanBrowser(const QString &name, QString *error) {
+  quint64 users_browser = 0;
+  for (const BridgeConnectionInfo &info : pipe_.connections()) {
+    if (cleanBrowserNamed(info.browser_pid).isEmpty()) {
+      users_browser = info.browser_pid;
+    }
+  }
+  const QString program =
+      cleanBrowserProgram(clean_settings_, users_browser, error);
+  if (program.isEmpty()) {
+    return nullptr;
+  }
+  const ExtensionInstallConfig own = BrowserExtensionInstaller().config();
+  const QString folders = cleanBrowserFolderBase();
+  (void)sweepCleanBrowserFolders(folders);
+  auto browser = std::make_unique<CleanBrowser>(CleanBrowser::Plan{
+      .name = name,
+      .program = program,
+      .arguments = clean_settings_.arguments,
+      .headless =
+          clean_settings_.window == CleanBrowserSettings::Window::Headless,
+      .extension_path = own.extension_path,
+      .extension_id = QString::fromLatin1(kBrowserExtensionId),
+      .host_executable = own.host_exe_path,
+      .folder_base = folders});
+  const auto cancelled = [this] { return isCancelled(); };
+  if (!browser->prepare(error) ||
+      !pipe_.publishIn(browser->runtimeDirectory(), error) ||
+      !browser->launch(cancelled, error)) {
+    return nullptr;
+  }
+  // Admitted from here on, which is before there is an extension to connect.
+  const quint64 pid = browser->pid();
+  pipe_.expectBrowser(pid);
+  if (!browser->loadExtension(cancelled, error)) {
+    pipe_.forgetBrowser(pid);
+    return nullptr;
+  }
+  const auto deadline = Clock::now() + kCleanBrowserAttachWait;
+  while (!pipe_.waitForBrowser(pid, kCleanBrowserAttachSlice)) {
+    QString why;
+    if (isCancelled()) {
+      why = QStringLiteral("Request cancelled.");
+    } else if (!browser->running()) {
+      why = QStringLiteral("The separate browser ended before its extension "
+                           "connected. %1")
+                .arg(browser->lastWords());
+    } else if (Clock::now() >= deadline) {
+      why = QStringLiteral("The separate browser started, but its extension "
+                           "did not connect within %1 s. %2")
+                .arg(std::chrono::duration_cast<std::chrono::seconds>(
+                         kCleanBrowserAttachWait)
+                         .count())
+                .arg(browser->lastWords());
+    }
+    if (!why.isEmpty()) {
+      pipe_.forgetBrowser(pid);
+      setError(error, why.trimmed());
+      return nullptr;
+    }
+  }
+  return browser;
+}
+
+void BrowserControl::closeCleanBrowser(const QString &name) {
+  const auto open = clean_.find(name);
+  if (open == clean_.end()) {
+    return;
+  }
+  pipe_.forgetBrowser(open->second->pid());
+  clean_.erase(open);
+}
+
+void BrowserControl::closeReleasedBrowser(quint64 id,
+                                          const QJsonObject &arguments,
+                                          const QJsonObject &reply,
+                                          QString &note) {
+  const auto known = known_.find(id);
+  if (known == known_.end() || known->second.clean.isEmpty()) {
+    return;
+  }
+  // The extension leaves a tab open that the user is looking at, or that is the
+  // browser's last. Neither spares a browser that is only there for the agent.
+  if (!reply.value(QStringLiteral("ok")).toBool() ||
+      arguments.value(QStringLiteral("keep_open")).toBool() ||
+      reply.value(QStringLiteral("tabs_still_held")).toInteger() > 0 ||
+      reply.value(QStringLiteral("other_agents_tabs_held")).toInteger() > 0) {
+    return;
+  }
+  closeSeparateBrowser(known->second.clean, note);
+}
+
+void BrowserControl::closeEmptiedBrowser(quint64 id, QString &note) {
+  const auto known = known_.find(id);
+  const auto open =
+      known != known_.end() ? clean_.find(known->second.clean) : clean_.end();
+  if (open != clean_.end() && open->second->isEmpty(true)) {
+    closeSeparateBrowser(known->second.clean, note);
+  }
+}
+
+void BrowserControl::closeSeparateBrowser(const QString &name, QString &note) {
+  // Told first: the name may be the browser's own, and goes with it.
+  note += (note.isEmpty() ? QString() : QStringLiteral("\n")) +
+          QStringLiteral("The separate browser \"%1\" is closed and its "
+                         "profile deleted.")
+              .arg(name);
+  closeCleanBrowser(name);
+}
+
+void BrowserControl::noteOwner(QHash<qint64, quint64> &owners, qint64 number,
+                               quint64 id) {
+  const auto owner = owners.constFind(number);
+  const auto asked = known_.find(id);
+  const auto holder =
+      owner != owners.cend() ? known_.find(owner.value()) : known_.end();
+  if (asked == known_.end() || holder == known_.end() ||
+      asked->second.clean == holder->second.clean) {
+    owners.insert(number, id);
+    return;
+  }
+  clashing_browser_ = asked->second.clean.isEmpty() ? holder->second.clean
+                                                    : asked->second.clean;
 }
 
 QJsonObject BrowserControl::askProfile(quint64 id) {
@@ -408,12 +675,25 @@ quint64 BrowserControl::lastFocusedConnection() {
   if (known_.empty()) {
     return 0;
   }
-  if (known_.size() == 1) {
-    return known_.begin()->first;
-  }
-  quint64 best = known_.begin()->first;
-  double best_at = -1.0;
+  // The user is in their own browser: a separate one counts only while it is
+  // all there is.
+  std::vector<quint64> candidates;
   for (const auto &[id, known] : known_) {
+    if (known.clean.isEmpty()) {
+      candidates.push_back(id);
+    }
+  }
+  if (candidates.empty()) {
+    for (const auto &[id, known] : known_) {
+      candidates.push_back(id);
+    }
+  }
+  if (candidates.size() == 1) {
+    return candidates.front();
+  }
+  quint64 best = candidates.front();
+  double best_at = -1.0;
+  for (const quint64 id : candidates) {
     const QJsonObject state = askProfile(id);
     if (state.value(QStringLiteral("focused")).toBool()) {
       return id; // the user is in this profile's window right now
@@ -491,7 +771,17 @@ quint64 BrowserControl::routeOne(const QString &name,
   }
   const QString profile = arguments.value(QStringLiteral("profile")).toString();
   if (browser::toolTakesProfile(name) && !profile.trimmed().isEmpty()) {
-    return connectionForProfile(profile, error);
+    const CleanProfile clean = cleanProfileFrom(profile);
+    if (!clean.asked) {
+      return connectionForProfile(profile, error);
+    }
+    const quint64 separate = cleanConnection(clean.name);
+    if (separate == 0) {
+      setError(error, QStringLiteral("The separate browser \"%1\" closed as "
+                                     "it was being used.")
+                          .arg(clean.name));
+    }
+    return separate;
   }
   if (known_.size() == 1) {
     return known_.begin()->first;
@@ -520,11 +810,7 @@ quint64 BrowserControl::routeOne(const QString &name,
     const quint64 owner = ownerOfWindow(window_id);
     return owner != 0 ? owner : currentConnection();
   }
-  if (name == QLatin1String("browser_new_tab") ||
-      (name == QLatin1String("browser_window") &&
-       arguments.value(QStringLiteral("action"))
-               .toString()
-               .compare(QStringLiteral("new"), Qt::CaseInsensitive) == 0)) {
+  if (opensTab(name, arguments)) {
     return lastFocusedConnection();
   }
   return currentConnection();
@@ -540,17 +826,23 @@ void BrowserControl::learnFromReply(quint64 id, const QJsonObject &reply) {
     known->second.opens_files = opens_files.toBool();
   }
   qint64 parsed = 0;
+  const auto ownTab = [this, id](qint64 tab_id) {
+    noteOwner(tab_owner_, tab_id, id);
+  };
+  const auto ownWindow = [this, id](qint64 window_id) {
+    noteOwner(window_owner_, window_id, id);
+  };
   if (browser::tabIdFromJson(reply.value(QStringLiteral("tabId")), &parsed)) {
-    tab_owner_.insert(parsed, id);
+    ownTab(parsed);
   }
   const QJsonObject payload = reply.value(QStringLiteral("payload")).toObject();
   if (browser::tabIdFromJson(payload.value(QStringLiteral("tab_id")),
                              &parsed)) {
-    tab_owner_.insert(parsed, id);
+    ownTab(parsed);
   }
   if (browser::tabIdFromJson(payload.value(QStringLiteral("window_id")),
                              &parsed)) {
-    window_owner_.insert(parsed, id);
+    ownWindow(parsed);
   }
   for (const QString &list :
        {QStringLiteral("tabs"), QStringLiteral("your_tabs"),
@@ -561,18 +853,18 @@ void BrowserControl::learnFromReply(quint64 id, const QJsonObject &reply) {
                                     ? tab.value(QStringLiteral("tab_id"))
                                     : tab.value(QStringLiteral("id"));
       if (browser::tabIdFromJson(tab_id, &parsed)) {
-        tab_owner_.insert(parsed, id);
+        ownTab(parsed);
       }
       if (browser::tabIdFromJson(tab.value(QStringLiteral("window_id")),
                                  &parsed)) {
-        window_owner_.insert(parsed, id);
+        ownWindow(parsed);
       }
     }
   }
   for (const auto &entry : payload.value(QStringLiteral("windows")).toArray()) {
     if (browser::tabIdFromJson(
             entry.toObject().value(QStringLiteral("window_id")), &parsed)) {
-      window_owner_.insert(parsed, id);
+      ownWindow(parsed);
     }
   }
   // Evict tabs the reply reports as gone or closed so stale routing entries do
@@ -591,8 +883,8 @@ void BrowserControl::learnFromReply(quint64 id, const QJsonObject &reply) {
   // The profile's name as the extension says it now: renamed on the options
   // page since it attached, or first known now.
   const auto known = known_.find(id);
-  if (known == known_.end()) {
-    return;
+  if (known == known_.end() || !known->second.clean.isEmpty()) {
+    return; // a separate browser has the name it was asked for by
   }
   const QJsonValue name = payload.contains(QStringLiteral("profile_name"))
                               ? payload.value(QStringLiteral("profile_name"))
@@ -625,6 +917,7 @@ ToolResult BrowserControl::fanOut(const QString &name,
   qint64 still_held = 0;
   qint64 other_agents_held = 0;
   bool capped = false;
+  QString note;
   // Annotate each tab/window entry with the profile name that owns it so the
   // caller can route follow-up actions unambiguously.
   const auto withProfile = [](const QJsonValue &entry, const QString &profile) {
@@ -671,6 +964,9 @@ ToolResult BrowserControl::fanOut(const QString &name,
     other_agents_held +=
         payload.value(QStringLiteral("other_agents_tabs_held")).toInteger();
     capped = capped || payload.value(QStringLiteral("capped")).toBool();
+    if (name == QLatin1String("browser_release")) {
+      closeReleasedBrowser(id, arguments, payload, note);
+    }
   }
   // If every profile failed, surface the error directly instead of returning an
   // empty success envelope.
@@ -735,7 +1031,8 @@ ToolResult BrowserControl::fanOut(const QString &name,
   return {.text = merged_text,
           .is_error = false,
           .image_base64 = {},
-          .image_mime = {}};
+          .image_mime = {},
+          .note = note};
 }
 
 ToolResult BrowserControl::resolveTargets(quint64 id, const QString &name,
@@ -809,6 +1106,20 @@ ToolResult BrowserControl::dispatch(const QString &name,
               .image_mime = {}};
     }
   }
+  // A separate browser is started by the call that names it, once the call is
+  // known to make sense, and such a call has no need of the user's browser.
+  const CleanProfile clean =
+      browser::toolTakesProfile(name)
+          ? cleanProfileFrom(given.value(QStringLiteral("profile")).toString())
+          : CleanProfile{};
+  QString note;
+  if (clean.asked) {
+    QString why = session_.argumentsError(name, given);
+    if (!why.isEmpty() ||
+        !openCleanBrowser(clean, opensTab(name, given), &note, &why)) {
+      return errorResult(why);
+    }
+  }
   // No relay yet: make sure the extension can still find this server. The
   // rendezvous record can be lost to a concurrent short-lived instance that
   // wrote it last and removed it on exit; re-publishing it here means the
@@ -854,7 +1165,6 @@ ToolResult BrowserControl::dispatch(const QString &name,
   if (target != 0) {
     current_connection_ = target;
   }
-  QString note;
   ToolResult unresolved = resolveTargets(target, name, arguments, note);
   if (unresolved.is_error) {
     return unresolved;
@@ -883,14 +1193,30 @@ ToolResult BrowserControl::dispatch(const QString &name,
     const QString registration =
         nativeHostRegistrationNote(installer.registeredHostExecutable(),
                                    QCoreApplication::applicationFilePath());
+    QString text = outgoing.error;
     if (!registration.isEmpty()) {
-      return {.text = outgoing.error + QStringLiteral(" ") + registration,
-              .is_error = true,
-              .image_base64 = {},
-              .image_mime = {}};
+      text += QStringLiteral(" ") + registration;
     }
+    if (clean_settings_.window != CleanBrowserSettings::Window::Off) {
+      text += QStringLiteral(" A page that needs none of the user's sign-ins "
+                             "can be opened without it, in a separate empty "
+                             "browser: browser_new_tab with profile "
+                             "\"clean\".");
+    }
+    return errorResult(text);
   }
-  ToolResult result = exchange(target, outgoing);
+  QJsonObject payload;
+  ToolResult result = exchange(target, outgoing, &payload);
+  if (name == QLatin1String("browser_release") && !result.is_error) {
+    closeReleasedBrowser(target, arguments, payload, note);
+  } else if (const auto opened = clean_.find(clean.name);
+             opened != clean_.end() && opensTab(name, arguments) &&
+             !result.is_error) {
+    opened->second->hadTab();
+  } else if (name == QLatin1String("browser_close_tab") ||
+             name == QLatin1String("browser_window") || clean.asked) {
+    closeEmptiedBrowser(target, note);
+  }
   result.note = std::move(note);
   if (name == QLatin1String("browser_record_start") && !result.is_error &&
       target != 0) {
@@ -962,8 +1288,21 @@ ToolResult BrowserControl::exchangeOnce(
             .image_base64 = {},
             .image_mime = {}};
   }
+  // A separate browser's extension knows only the name it made up for its
+  // profile. Agents are told the one the browser was asked for by.
+  QJsonObject reply = answered.reply;
+  if (const auto known = known_.find(id);
+      known != known_.end() && !known->second.clean.isEmpty()) {
+    QJsonObject payload = reply.value(QStringLiteral("payload")).toObject();
+    if (payload.contains(QStringLiteral("profile")) ||
+        outgoing.frame.value(QStringLiteral("cmd")).toString() ==
+            QLatin1String("newTab")) {
+      payload.insert(QStringLiteral("profile"), known->second.clean);
+      reply.insert(QStringLiteral("payload"), payload);
+    }
+  }
   const browser::BrowserBridgeSession::Incoming incoming =
-      session_.onReply(answered.reply);
+      session_.onReply(reply);
   if (!incoming.matched) {
     // Retire the still-outstanding op so a mismatched reply cannot permanently
     // wedge the session in "already in progress".
@@ -975,10 +1314,10 @@ ToolResult BrowserControl::exchangeOnce(
             .image_mime = {}};
   }
   if (id != 0) {
-    learnFromReply(id, answered.reply);
+    learnFromReply(id, reply);
   }
   if (reply_payload != nullptr) {
-    *reply_payload = answered.reply.value(QStringLiteral("payload")).toObject();
+    *reply_payload = reply.value(QStringLiteral("payload")).toObject();
   }
   if (incoming.is_error) {
     return {.text = incoming.error,

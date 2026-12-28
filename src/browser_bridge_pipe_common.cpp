@@ -212,6 +212,48 @@ QList<BridgeConnectionInfo> BrowserBridgePipeServer::connections() const {
   return live;
 }
 
+bool BrowserBridgePipeServer::publishIn(const QString &directory,
+                                        QString *error) const {
+  return writeRendezvousRecord(
+      QDir(directory).filePath(QFileInfo(rendezvous_path_).fileName()),
+      {.pipe_name = pipe_name_,
+       .token = token_,
+       .protocol = options_.protocol,
+       .app_pid = currentProcessId()},
+      error);
+}
+
+void BrowserBridgePipeServer::expectBrowser(quint64 browser_pid) {
+  const std::lock_guard<std::mutex> lock(mutex_);
+  own_browsers_.insert(browser_pid);
+}
+
+void BrowserBridgePipeServer::forgetBrowser(quint64 browser_pid) {
+  const std::lock_guard<std::mutex> lock(mutex_);
+  own_browsers_.remove(browser_pid);
+  for (const ConnectionPtr &connection : connections_) {
+    if (connection->browser_pid == browser_pid) {
+      connection->live = false;
+    }
+  }
+  cv_.notify_all();
+}
+
+bool BrowserBridgePipeServer::waitForBrowser(
+    quint64 browser_pid, std::chrono::milliseconds timeout) const {
+  std::unique_lock<std::mutex> lock(mutex_);
+  const auto here = [this, browser_pid] {
+    return std::any_of(connections_.cbegin(), connections_.cend(),
+                       [browser_pid](const ConnectionPtr &connection) {
+                         return connection->live &&
+                                connection->browser_pid == browser_pid;
+                       });
+  };
+  (void)cv_.wait_for(lock, timeout,
+                     [this, &here] { return here() || !running_; });
+  return running_ && here();
+}
+
 BrowserBridgePipeServer::ConnectionPtr
 BrowserBridgePipeServer::newestLive() const {
   const auto newest = std::find_if(
@@ -235,7 +277,7 @@ QString BrowserBridgePipeServer::admit(const ConnectionPtr &connection) {
         .arg(kMaxBridgeConnections);
   }
   QString other = otherBrowserRefusal(connection->browser_pid, serving,
-                                      &browserProcessAlive);
+                                      own_browsers_, &browserProcessAlive);
   if (!other.isEmpty()) {
     return other;
   }
@@ -400,13 +442,14 @@ BridgePeerProfile peerProfileFromJson(const QJsonValue &name,
 }
 
 QString otherBrowserRefusal(quint64 incoming, const QList<quint64> &serving,
+                            const QSet<quint64> &own,
                             const std::function<bool(quint64)> &alive) {
-  if (incoming == 0) {
+  if (incoming == 0 || own.contains(incoming)) {
     return {};
   }
   const auto other =
       std::find_if(serving.cbegin(), serving.cend(), [&](quint64 pid) {
-        return pid != 0 && pid != incoming && alive(pid);
+        return pid != 0 && pid != incoming && !own.contains(pid) && alive(pid);
       });
   if (other == serving.cend()) {
     return {};

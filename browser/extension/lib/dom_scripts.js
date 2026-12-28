@@ -2604,12 +2604,14 @@ export function scrollOffsetsFn(x, y) {
   );
 }
 
-// The same for what is around an <iframe>, which is `this`.
+// The same for what is around an <iframe>, which is `this`, and after each how far it goes that way.
 export function scrollOffsetsAroundFn() {
   return scrollersFromFn(this).map(([name, e]) => [
     name === "page" && window === window.top ? "top" : name,
     e.scrollLeft,
     e.scrollTop,
+    e.scrollWidth - e.clientWidth,
+    e.scrollHeight - e.clientHeight,
   ]);
 }
 

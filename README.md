@@ -108,6 +108,13 @@ its account email, or a name you give it on the extension's options page (chrome
 Chrome Control MCP → Details → Extension options). A profile without the extension stays out of
 reach.
 
+**An empty browser of its own.** With `profile: "clean"` an agent's tab opens in a separate browser on an
+empty profile: none of your sign-ins, cookies or tabs, and nothing it does reaches yours. The server
+starts the browser you already have, drives it with the same tools, and deletes the profile when the last
+tab is closed. `clean:<name>` keeps several apart, for two accounts of one site at once.
+`CHROME_CONTROL_MCP_CLEAN_BROWSER` makes it `headless` or turns it `off`
+([docs/TOOLS.md](docs/TOOLS.md#a-separate-empty-browser)).
+
 **Stopping or inspecting agents from the toolbar:** click the extension's toolbar button to open its
 live status popup showing connected clients, held tabs, active policies, a pause toggle, and
 one-click release controls. Pausing leaves opened tabs open for you, hands borrowed tabs back, and
@@ -335,15 +342,16 @@ releases leave alone. The live suites drive an isolated Chrome for Testing 159:
 
 | Check                                                                                                                         | Result                          |
 | ----------------------------------------------------------------------------------------------------------------------------- | ------------------------------- |
-| ctest suites -- MSVC, GCC and Clang, warnings as errors                                                                       | Windows 38/38, Linux 37/37      |
+| ctest suites -- MSVC, GCC and Clang, warnings as errors                                                                       | Windows 39/39, Linux 38/38      |
 | `clang-tidy`, exhaustive `cppcheck`, Semgrep, ASan + UBSan, TSan                                                              | clean                           |
-| Extension and tooling unit tests                                                                                              | 642/642                         |
+| Extension and tooling unit tests                                                                                              | 644/644                         |
 | Full live browser suite: 53 of the 58 tools; clipboard, release and updates have suites of their own                          | 213/213                         |
 | Page truth: what a reply says against what the page received                                                                  | 45/45                           |
 | Frames: content, input, waits, console and network of same-site and cross-site iframes, and what the origin policy keeps back | 140/140                         |
 | Pages and servers that never answer                                                                                           | 16/16                           |
 | Request rules; elements named in words and batches                                                                            | 24/24, 13/13                    |
 | Multi-agent: two servers, two agents behind one of them                                                                       | 25/25                           |
+| Separate browsers: what they send a server, who can use them, and what is left of them                                        | 17/17                           |
 | Per-agent clipboard: a sentinel on the user's clipboard survives every agent copy, cut and paste                              | 24/24                           |
 | Extension version: same version; an older one (told, reloads itself once, no loop); the Web Store's key                       | 9/9, 12/12, 9/9                 |
 | (1.8.0) Real-world run in an everyday Chrome profile: real sites, real uploads, popups, Trusted Types pages, cleanup          | 23/23                           |

@@ -96,6 +96,7 @@ set(CCMCP_CORE_SOURCES
     src/browser_extension_installer.cpp
     src/browser_policy.cpp
     src/browser_uploads.cpp
+    src/clean_browser.cpp
     src/install_layout.cpp
     src/native_messaging.cpp
     src/updater.cpp
@@ -111,10 +112,12 @@ if(WIN32)
     set(CCMCP_BRIDGE_PIPE_SOURCE src/browser_bridge_pipe.cpp)
     set(CCMCP_BRIDGE_RELAY_SOURCE src/browser_bridge_relay.cpp)
     set(CCMCP_PROCESS_IDENTITY_SOURCE src/windows_process_identity.cpp)
+    set(CCMCP_CLEAN_BROWSER_SOURCE src/clean_browser_win.cpp)
 else()
     set(CCMCP_BRIDGE_PIPE_SOURCE src/browser_bridge_pipe_posix.cpp)
     set(CCMCP_BRIDGE_RELAY_SOURCE src/browser_bridge_relay_posix.cpp)
     set(CCMCP_PROCESS_IDENTITY_SOURCE src/posix_process_identity.cpp)
+    set(CCMCP_CLEAN_BROWSER_SOURCE src/clean_browser_posix.cpp)
 endif()
 # The relay's stdio, frame decode, handshake and pump are identical on every
 # platform; only connecting and watching the endpoint are not. The common half
@@ -133,6 +136,7 @@ list(APPEND CCMCP_CORE_SOURCES
     ${CCMCP_BRIDGE_PIPE_SOURCES}
     ${CCMCP_BRIDGE_RELAY_SOURCES}
     ${CCMCP_PROCESS_IDENTITY_SOURCE}
+    ${CCMCP_CLEAN_BROWSER_SOURCE}
 )
 
 add_library(chrome_control_mcp_core STATIC ${CCMCP_CORE_SOURCES})
@@ -555,5 +559,33 @@ if(BUILD_TESTING)
     set_tests_properties(test_extension_install_cycle PROPERTIES
         TIMEOUT 180
         ENVIRONMENT "CHROME_CONTROL_MCP_TEST_EXECUTABLE=$<TARGET_FILE:chrome_control_mcp>"
+    )
+
+    # Separate browsers, from the call that asks for one to the deletion of its
+    # profile, through the built server, its relay and a stand-in for Chrome. The
+    # stand-in is called what Chrome is, since the server checks what started a
+    # relay, and is in a folder of its own, for its neighbors' sake.
+    add_executable(fake_browser tests/fake_browser.cpp)
+    target_link_libraries(fake_browser PRIVATE chrome_control_mcp_core Qt6::Core Threads::Threads)
+    target_include_directories(fake_browser PRIVATE ${CCMCP_INCLUDE_DIR})
+    set_target_properties(fake_browser PROPERTIES
+        OUTPUT_NAME chrome
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/fake_browser/$<CONFIG>"
+    )
+    if(WIN32)
+        target_compile_definitions(fake_browser PRIVATE UNICODE _UNICODE)
+        add_custom_command(TARGET fake_browser POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "$<TARGET_FILE:Qt6::Core>" "$<TARGET_FILE_DIR:fake_browser>"
+        )
+    endif()
+    enable_project_quality(fake_browser)
+    add_test(NAME test_clean_browser
+        COMMAND "${NODE_EXECUTABLE}" --test
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_clean_browser.mjs"
+    )
+    set_tests_properties(test_clean_browser PROPERTIES
+        TIMEOUT 300
+        ENVIRONMENT "CHROME_CONTROL_MCP_TEST_EXECUTABLE=$<TARGET_FILE:chrome_control_mcp>;CHROME_CONTROL_MCP_FAKE_BROWSER=$<TARGET_FILE:fake_browser>"
     )
 endif()

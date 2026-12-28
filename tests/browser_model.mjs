@@ -23,7 +23,8 @@ export const PROTOCOL = 2;
 // @p console is the worker's console, and @p globals the names it sees otherwise (see loadWorker).
 //
 // Windows are the windowIds the tabs carry; windows.getAll and windows.get with populate list
-// their tabs in strip order, and windows.remove closes them (recorded in calls.windowsRemoved).
+// their tabs in strip order, windows.create opens one with one tab (recorded in
+// calls.windowsCreated), and windows.remove closes them (recorded in calls.windowsRemoved).
 // Cookies (cookies.getAll, cookies.remove) and site settings (contentSettings.<type>.set) are
 // recorded in calls.cookieReads and calls.settings. @p cookies is the profile's cookie jar
 // ({ name, domain, value }, a domain with a leading dot sent to every host below it as well), empty
@@ -56,6 +57,7 @@ export function fakeBrowser({
     connects: 0,
     cdp: [],
     windowsRemoved: [],
+    windowsCreated: [],
     cookieReads: [],
     cookieRemovals: [],
     cookieSets: [],
@@ -248,6 +250,20 @@ export function fakeBrowser({
           .sort((a, b) => a - b)
           .map((id) => windowOf(id, Boolean(opts && opts.populate))),
       ),
+    "windows.create": (props) => {
+      calls.windowsCreated.push({ ...props });
+      const windowId = Math.max(
+        0,
+        ...[...tabs.values()].map((t) => t.windowId),
+      );
+      const tab = addTab({
+        windowId: windowId + 1,
+        url: props.url,
+        active: true,
+      });
+      fire("tabs.onCreated", copy(tab));
+      return Promise.resolve(windowOf(tab.windowId, true));
+    },
     "windows.remove": (id) => {
       calls.windowsRemoved.push(id);
       for (const tab of [...tabs.values()]) {
