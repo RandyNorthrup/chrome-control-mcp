@@ -1,8 +1,8 @@
 # Tool catalog
 
-The full profile advertises 59 tools: 52 browser tools, which reach Chrome through the extension,
+The full profile advertises 60 tools: 53 browser tools, which reach Chrome through the extension,
 and 7 the server answers itself -- 3 to set up the extension's native-messaging host, 3 to update the
-server, and `browser_batch`. The [read-only profile](#read-only-profile) advertises 16.
+server, and `browser_batch`. The [read-only profile](#read-only-profile) advertises 17.
 
 Every tool advertises strict JSON Schema with `additionalProperties: false`. Exact descriptions,
 argument types, enums, bounds, and defaults come from live `tools/list`; this page explains how the
@@ -640,7 +640,7 @@ in a frame within frames too. Over a frame the origin policy blocks, a `note` sa
 - `browser_read`, `browser_wait_for`, hidden file input discovery, and DOM mutation tracking pierce
   open Shadow DOM roots automatically.
 
-All 59 tools publish MCP `annotations` (`title`, `readOnlyHint`, `destructiveHint`,
+All 60 tools publish MCP `annotations` (`title`, `readOnlyHint`, `destructiveHint`,
 `idempotentHint`, `openWorldHint`), emit `notifications/progress` when the client provides
 `_meta.progressToken`, and honor `notifications/cancelled`. The server speaks MCP `2026-07-28`, the
 revision without a handshake, and `2025-11-25`, `2025-06-18`, `2025-03-26` and `2024-11-05` with one.
@@ -650,7 +650,8 @@ revision without a handshake, and `2025-11-25`, `2025-06-18`, `2025-03-26` and `
 `browser_console` reports the page's own console messages, its uncaught exceptions and unhandled
 rejections, and what the browser said about the page -- a blocked mixed-content load, a CSP
 violation, a subresource that failed. That last group never reaches the page's console API, so
-without it a page that simply does not work gives no reason why. It covers the page and the frames that
+without it a page that simply does not work gives no reason why. What Chrome still has of the time before
+the session attached to the tab is in it too: the errors a page threw as it was opened, say. It covers the page and the frames that
 share its process; for a frame of another site the failed requests are in `browser_network`.
 
 A message of a frame from another site carries its `frame_id`. Its errors do not add to the
@@ -738,6 +739,35 @@ load and an interaction agree within 10 milliseconds, and the layout shift withi
 One measurement is one visit. Times differ from load to load, so compare several before calling a change an
 improvement.
 
+### What is wrong with a page
+
+`browser_audit` looks at the page as it is now, menus and dialogs that are open included, and says what is
+wrong with it. It reloads nothing and changes nothing.
+
+| `only`          | What is checked                                                                                                                                                                                                                   |
+| --------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `accessibility` | The rules of [axe-core](https://github.com/dequelabs/axe-core), the ones Lighthouse uses, in the page, its shadow roots and its frames: WCAG 2.0 to 2.2, A and AA, and axe's best practices. `level: "AAA"` adds those of AAA     |
+| `search`        | Title, description, status, whether the page may be indexed (robots meta tag, `X-Robots-Tag`, robots.txt), robots.txt itself, links a crawler cannot follow or whose words say nothing, canonical address, translations, JSON-LD  |
+| `practices`     | HTTPS and mixed content, doctype, charset, viewport, pictures that did not load, are out of shape, too coarse or far too large, errors in the console, and the headers against injected scripts, framing, sniffing and downgrades |
+| `issues`        | What Chrome's own Issues panel has: deprecated calls, blocked cookies and requests, policy violations, broken forms, quirks mode                                                                                                  |
+
+Without `only` it is all four. Of each thing wrong the reply has the rule, what it asks, how many elements
+break it and the first three, by selector and in words; `rule: "image-alt"` lists up to 50 of one rule.
+`check_by_hand` is what axe could not settle, such as text on a picture. How many rules hold is a number.
+
+- **No score.** Lighthouse makes one from weights of its own; here the list is what counts. The live suite has
+  the page run axe itself and holds the two outcomes against each other, rule by rule and number by number.
+- **A frame whose origin is blocked is not looked into**, and counted in `frames_blocked_by_policy`;
+  `frames_not_checked` counts those that gave no answer. Selectors of an element in a frame go with `in_frame`.
+- **The extension asks the site for robots.txt**, without cookies. Nothing else is asked of anyone, and nothing of
+  the page leaves the computer.
+- The security headers come with the page, so `not_checked` says when it was loaded before the session
+  attached to the tab. `browser_reload` first, then.
+- Speed is `browser_performance`'s. What a page looks like on a phone is audited after `browser_emulate`.
+
+An audit finds what a program can: 57% of WCAG issues on average, by the word of axe-core's makers. It can tell
+that a label is there, not that it makes sense.
+
 ### Blocking requests, or answering them
 
 `browser_route` puts a rule on one tab: `action: "block"` fails the requests it matches, as an ad
@@ -796,6 +826,7 @@ is the copy of it that some pages keep in the field's `value` attribute.
 - `browser_emulate`
 - `browser_print`
 - `browser_performance`
+- `browser_audit`
 - `browser_permission`
 - `browser_storage`
 - `browser_cookies`
@@ -964,8 +995,9 @@ shipped elsewhere. Windows 10 1803 and later include one.
 
 ## Read-only profile
 
-`CHROME_CONTROL_MCP_SECURITY_PROFILE=read_only` advertises 16 tools, 13 browser and 3 native:
+`CHROME_CONTROL_MCP_SECURITY_PROFILE=read_only` advertises 17 tools, 14 browser and 3 native:
 
+- `browser_audit`
 - `browser_box`
 - `browser_console`
 - `browser_extension_status`

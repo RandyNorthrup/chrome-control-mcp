@@ -253,6 +253,7 @@ jobs:
         run: |
           set +e
           semgrep scan --config auto --error --metrics=on \
+            --exclude browser/extension/vendor \
             --sarif-output=semgrep.sarif \
             src include browser/extension scripts tests vscode/src vscode/scripts tools .github/workflows
           status=$?

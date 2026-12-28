@@ -122,6 +122,7 @@ private slots:
   void buildCommand_routeTakesOnlyWhatItsActionUses();
   void buildCommand_windowToolsBuild();
   void buildCommand_performanceTakesOnlyWhatItsActionHas();
+  void buildCommand_auditTakesASectionOrARule();
   void catalog_advertisesBatch3Tools();
   void renderSnapshot_keepsFileInputsThePageHides();
   void renderSnapshot_keepsOnlyMarkedFileInputsWithNoBox();
@@ -530,7 +531,7 @@ void BrowserContractTests::catalog_advertisesDomFirstToolsWithStrictSchemas() {
   // advanced-input/observability/release/clipboard/find), 48 tools in all.
   // `>= 15` could not catch a tool silently dropped from or duplicated into the
   // catalog.
-  QCOMPARE(tools.size(), 52);
+  QCOMPARE(tools.size(), 53);
 
   QStringList names;
   for (const QJsonValue &value : tools) {
@@ -1643,6 +1644,41 @@ void BrowserContractTests::buildCommand_performanceTakesOnlyWhatItsActionHas() {
               .error.contains(QStringLiteral("save_trace is only")));
 }
 
+void BrowserContractTests::buildCommand_auditTakesASectionOrARule() {
+  const auto build = [](const QJsonObject &arguments) {
+    return buildExtensionCommand(QStringLiteral("browser_audit"), arguments,
+                                 {});
+  };
+  const QString only = QStringLiteral("only");
+  const QString rule = QStringLiteral("rule");
+  const QString level = QStringLiteral("level");
+  const ExtensionCommand all = build({{QStringLiteral("tab_id"), 7}});
+  QVERIFY2(all.ok, qPrintable(all.error));
+  QCOMPARE(all.command.value(QStringLiteral("cmd")).toString(),
+           QStringLiteral("audit"));
+  const ExtensionCommand strict =
+      build({{only, QStringLiteral("accessibility")},
+             {level, QStringLiteral("AAA")}});
+  QVERIFY2(strict.ok, qPrintable(strict.error));
+  QCOMPARE(strict.command.value(level).toString(), QStringLiteral("AAA"));
+  const ExtensionCommand one = build({{rule, QStringLiteral("image-alt")}});
+  QVERIFY2(one.ok, qPrintable(one.error));
+  QCOMPARE(one.command.value(rule).toString(), QStringLiteral("image-alt"));
+
+  QVERIFY(build({{only, QStringLiteral("speed")}})
+              .error.contains(QStringLiteral("must be one of")));
+  QVERIFY(build({{level, QStringLiteral("A")}})
+              .error.contains(QStringLiteral("must be \"AA\"")));
+  for (const char *name : {"", "Image-Alt", "image alt", "image-alt\n", "-x"}) {
+    QVERIFY2(build({{rule, QString::fromLatin1(name)}})
+                 .error.contains(QStringLiteral("the name of a rule")),
+             name);
+  }
+  QVERIFY(build({{rule, QStringLiteral("image-alt")},
+                 {only, QStringLiteral("search")}})
+              .error.contains(QStringLiteral("already says")));
+}
+
 void BrowserContractTests::catalog_advertisesBatch3Tools() {
   const QJsonArray tools = browserToolCatalog();
   QStringList names;
@@ -1658,8 +1694,8 @@ void BrowserContractTests::catalog_advertisesBatch3Tools() {
         QStringLiteral("browser_print"), QStringLiteral("browser_permission"),
         QStringLiteral("browser_storage"), QStringLiteral("browser_cookies"),
         QStringLiteral("browser_download"), QStringLiteral("browser_http_auth"),
-        QStringLiteral("browser_route"),
-        QStringLiteral("browser_performance")}) {
+        QStringLiteral("browser_route"), QStringLiteral("browser_performance"),
+        QStringLiteral("browser_audit")}) {
     QVERIFY2(names.contains(expected), qPrintable(expected));
   }
 }
@@ -1991,6 +2027,7 @@ void BrowserContractTests::catalog_tabIdOnExactlyTheTabScopedTools() {
       QStringLiteral("browser_emulate"),
       QStringLiteral("browser_print"),
       QStringLiteral("browser_performance"),
+      QStringLiteral("browser_audit"),
       QStringLiteral("browser_storage"),
       QStringLiteral("browser_download"),
       QStringLiteral("browser_record_start"),

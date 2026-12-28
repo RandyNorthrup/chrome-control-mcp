@@ -15,5 +15,7 @@
 *.cmd text eol=crlf
 # Evidence logs are bound by SHA-256 in docs/plans/*.md; a checkout must not rewrite their bytes.
 docs/plans/evidence/** text eol=lf
+# Other people's files, as they publish them.
+browser/extension/vendor/** -text
 *.crx binary
 *.png binary

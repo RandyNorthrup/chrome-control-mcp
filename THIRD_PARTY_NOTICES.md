@@ -25,6 +25,17 @@ Qt can contain third-party components under their own terms, ICU among them. The
 document is the authoritative inventory for the exact Qt package used to build each archive. Nothing in the
 MIT License for Chrome Control MCP changes those third-party terms.
 
+## Accessibility rules (axe-core)
+
+`browser/extension/vendor/axe.min.js` is axe-core 4.14.1, unmodified, as Deque Systems publishes it on
+[npm](https://www.npmjs.com/package/axe-core/v/4.14.1). `browser_audit` runs it. It is copyright Deque Systems,
+Inc. and licensed under the Mozilla Public License, Version 2.0, whose text is beside it in
+`axe-LICENSE.txt`; its source is at
+[github.com/dequelabs/axe-core](https://github.com/dequelabs/axe-core/tree/v4.14.1). The parts of others it
+contains, all under the MIT License, are named in `axe-LICENSE-3RD-PARTY.txt`.
+
+The MIT License of Chrome Control MCP does not extend to that file.
+
 ## macOS editing-command table (Playwright)
 
 `browser/extension/background.js` contains `MAC_EDITING_COMMANDS`, the editing command each key

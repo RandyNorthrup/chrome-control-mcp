@@ -1,4 +1,6 @@
 fail_fast: false
+# Other people's files, as they publish them.
+exclude: ^browser/extension/vendor/
 default_install_hook_types: [pre-commit]
 
 repos:

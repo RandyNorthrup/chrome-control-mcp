@@ -181,6 +181,58 @@ export const MEASURED_CAP_MS = 10000;
 export const MEASURED_DRAWN_MS = 5000;
 export const MEASURED_TAIL_MS = 250;
 export const TRACE_END_MS = 15000;
+// How much browser_audit tells: of each thing wrong the first few elements, and all it can of one that was
+// asked for.
+export const AUDIT_LIMITS = {
+  examples: 3,
+  detailed: 50,
+  why: 300,
+  selector: 200,
+  url: 200,
+  robotsLine: 40,
+};
+export const MAX_AUDITED_FRAMES = 32;
+// The script world of ours that a page is audited in.
+export const AUDIT_WORLD = "chrome_control_mcp_audit";
+// Rules of axe-core's that are off unless asked for: this one is of WCAG 2.2 AA, the others of AAA.
+export const AUDIT_RULES_AA = ["target-size"];
+export const AUDIT_RULES_AAA = [
+  "color-contrast-enhanced",
+  "identical-links-same-purpose",
+  "meta-refresh-no-exceptions",
+];
+// What the page is asked for its own checks, and how much of each it gives.
+export const AUDIT_FACTS = {
+  examples: AUDIT_LIMITS.examples,
+  chars: 300,
+  urlChars: 2000,
+  languages: 200,
+  // The words of a link that say nothing of where it goes.
+  vague: (
+    "click here|click this|continue|details|go|here|info|learn more|link|more|more info|" +
+    "more information|read more|right here|see more|start|this|this page|view|" +
+    "aquí|haga clic aquí|leer más|más|más información|ver más|" +
+    "hier|hier klicken|klicken sie hier|mehr|mehr erfahren|weiter|weiterlesen|" +
+    "cliquez ici|en savoir plus|ici|lire la suite|plus|voir plus|" +
+    "aqui|clique aqui|leia mais|mais|saiba mais|clicca qui|leggi tutto|qui|scopri di più|" +
+    "klik hier|lees meer|meer|här|klicka här|läs mer|こちら|詳細"
+  ).split("|"),
+};
+// The headers of the page itself that a check looks at, whole: a policy is longer than what is kept of others.
+export const AUDITED_HEADERS = [
+  "content-security-policy",
+  "strict-transport-security",
+  "x-content-type-options",
+  "x-frame-options",
+  "x-robots-tag",
+];
+export const MAX_AUDITED_HEADER_CHARS = 16 * 1024;
+// As much of robots.txt as search engines read.
+export const MAX_ROBOTS_TXT_CHARS = 500 * 1024;
+export const ROBOTS_TXT_MS = 5000;
+export const MAX_KEPT_DOCUMENTS = 20;
+export const MAX_HEARD_ISSUES = 2000;
+export const MAX_AUDIT_ERROR_CHARS = 300;
 // How much of a trace is taken, as Chrome sends it, packed: some eight times that once it is read.
 export const MAX_TRACE_BYTES = 24 * 1024 * 1024;
 // And how much of it is handed over to be saved.

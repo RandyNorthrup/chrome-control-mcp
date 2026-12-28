@@ -532,6 +532,13 @@ if(BUILD_TESTING)
     )
     set_tests_properties(test_browser_extension_performance PROPERTIES TIMEOUT 120)
 
+    # What browser_audit makes of a page's faults, one at a time.
+    add_test(NAME test_browser_extension_audit
+        COMMAND "${NODE_EXECUTABLE}" --test
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_browser_extension_audit.mjs"
+    )
+    set_tests_properties(test_browser_extension_audit PROPERTIES TIMEOUT 120)
+
     # Every version string agrees, and the version being shipped has its changelog entry and
     # release note -- checked on each push, not first discovered by the release workflow.
     add_test(NAME test_release_versions

@@ -858,6 +858,9 @@ bool mcpToolIsReadOnly(const QString &tool_name) {
   // (move focus, dispatch hover, scroll into view), so they are not passive
   // inspectors.
   static const QSet<QString> kReadOnly{
+      // Runs rules over the page in a script world of its own, and asks the
+      // site for robots.txt as any crawler does.
+      QStringLiteral("browser_audit"),
       QStringLiteral("browser_box"),
       // Reporting what the page already said and already fetched. Neither can
       // change what the page does or what the user sees; `clear` discards this
@@ -956,6 +959,7 @@ QJsonObject mcpToolAnnotations(const QString &tool_name) {
        {"Print Page to PDF", false, false, true}},
       {QStringLiteral("browser_performance"),
        {"Measure Page Speed", false, false, true}},
+      {QStringLiteral("browser_audit"), {"Audit Page", false, true, true}},
       {QStringLiteral("browser_record_start"),
        {"Start Tab Recording", false, false, false}},
       {QStringLiteral("browser_record_stop"),

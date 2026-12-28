@@ -270,7 +270,7 @@ void BrowserMcpServerTests::allToolsCarryConsistentMcp2025Annotations() {
                                .toObject()
                                .value(QStringLiteral("tools"))
                                .toArray();
-  QCOMPARE(tools.size(), 59);
+  QCOMPARE(tools.size(), 60);
   for (const QJsonValue entry : tools) {
     const QJsonObject tool = entry.toObject();
     const QString name = tool.value(QStringLiteral("name")).toString();
@@ -484,7 +484,7 @@ void BrowserMcpServerTests::fullCatalogContainsEveryBrowserAndInstallerTool() {
       handleRequest(request(QStringLiteral("tools/list"), 2), &browser);
   QVERIFY(response.has_value());
   const QSet<QString> names = catalogNames(*response);
-  QCOMPARE(names.size(), 59);
+  QCOMPARE(names.size(), 60);
   for (const QString &expected : {
            QStringLiteral("browser_navigate"),
            QStringLiteral("browser_snapshot"),
@@ -581,7 +581,7 @@ void BrowserMcpServerTests::readOnlyCatalogFiltersMutatingTools() {
       handleRequest(request(QStringLiteral("tools/list"), 2), &browser, policy);
   QVERIFY(response.has_value());
   const QSet<QString> names = catalogNames(*response);
-  QCOMPARE(names.size(), 16);
+  QCOMPARE(names.size(), 17);
   QVERIFY(names.contains(QStringLiteral("browser_snapshot")));
   QVERIFY(names.contains(QStringLiteral("browser_find")));
   QVERIFY(names.contains(QStringLiteral("browser_frames")));
@@ -593,6 +593,7 @@ void BrowserMcpServerTests::readOnlyCatalogFiltersMutatingTools() {
   // cannot.
   QVERIFY(names.contains(QStringLiteral("browser_console")));
   QVERIFY(names.contains(QStringLiteral("browser_network")));
+  QVERIFY(names.contains(QStringLiteral("browser_audit")));
   QVERIFY(!names.contains(QStringLiteral("browser_click")));
   QVERIFY(!names.contains(QStringLiteral("browser_extension_install")));
   // Installing a release is a mutating, process-replacing action, so the

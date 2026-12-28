@@ -47,6 +47,7 @@ const strictRules = {
 export default [
   {
     ignores: [
+      "browser/extension/vendor/**",
       "build*/**",
       // The browser the live suites download on demand. CI never sees it -- the
       // lint job installs no Chrome -- so only a local run trips over its

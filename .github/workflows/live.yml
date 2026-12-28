@@ -497,6 +497,22 @@ jobs:
             "${chrome_args[@]}" tests/e2e/performance_e2e.mjs \
             | tee live-reports/performance.json
 
+      # What browser_audit says of a page whose faults are known, held against axe-core run by the page
+      # itself, and of one that has none.
+      - name: Page audit E2E
+        if: ${{ !cancelled() && steps.chrome.outcome == 'success' }}
+        shell: bash
+        env:
+          CHROME_PATH: ${{ steps.chrome.outputs.path }}
+          SERVER_EXECUTABLE: ${{ matrix.executable }}
+          CHROME_ARGS: ${{ matrix.chrome-args }}
+        run: |
+          read -r -a chrome_args <<< "$CHROME_ARGS"
+          node tests/e2e/isolated_run.mjs --chrome="$CHROME_PATH" \
+            --executable="$SERVER_EXECUTABLE" \
+            "${chrome_args[@]}" tests/e2e/audit_e2e.mjs \
+            | tee live-reports/audit.json
+
       # Files far past the old 16 MiB bound, staged in the page a piece at a time: a 300 MiB file by
       # ref and 40 MiB ones through a caught picker, a drop zone and showOpenFilePicker, each hashed
       # by the page; a page reloading mid-delivery; and the operator's bound on a second server.

@@ -355,6 +355,16 @@ hundred times the size of what there is to say of it. Two things it does that a 
 - **What another tab does in the same process is left out**, as is what a frame does whose origin is blocked,
   by the frame each event names.
 
+## Audits
+
+`browser_audit` runs axe-core (`vendor/axe.min.js`, read only when it is asked for) in a script world of its own in
+each frame, where neither the page nor our other scripts see it, and removes it after. A frame cannot be
+reached from the one around it when they are of different sites, so it is run in parts: `axe.runPartial` in every
+frame, over the frame's own debugger session, and `axe.finishRun` in the page with what they found, in the order
+of the document and with `null` for a frame that was not looked at. `lib/page_audit.js` has the functions that run
+in the page, and what is made of their answers. The issues are Chrome's: it keeps those of a page and tells them
+all when `Audits` is enabled, so that is done for a moment only.
+
 ## Repository layout
 
 ```text
