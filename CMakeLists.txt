@@ -560,4 +560,32 @@ if(BUILD_TESTING)
         TIMEOUT 180
         ENVIRONMENT "CHROME_CONTROL_MCP_TEST_EXECUTABLE=$<TARGET_FILE:chrome_control_mcp>"
     )
+
+    # Separate browsers, from the call that asks for one to the deletion of its
+    # profile, through the built server, its relay and a stand-in for Chrome. The
+    # stand-in is called what Chrome is, since the server checks what started a
+    # relay, and is in a folder of its own, for its neighbors' sake.
+    add_executable(fake_browser tests/fake_browser.cpp)
+    target_link_libraries(fake_browser PRIVATE chrome_control_mcp_core Qt6::Core Threads::Threads)
+    target_include_directories(fake_browser PRIVATE ${CCMCP_INCLUDE_DIR})
+    set_target_properties(fake_browser PROPERTIES
+        OUTPUT_NAME chrome
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/fake_browser/$<CONFIG>"
+    )
+    if(WIN32)
+        target_compile_definitions(fake_browser PRIVATE UNICODE _UNICODE)
+        add_custom_command(TARGET fake_browser POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "$<TARGET_FILE:Qt6::Core>" "$<TARGET_FILE_DIR:fake_browser>"
+        )
+    endif()
+    enable_project_quality(fake_browser)
+    add_test(NAME test_clean_browser
+        COMMAND "${NODE_EXECUTABLE}" --test
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_clean_browser.mjs"
+    )
+    set_tests_properties(test_clean_browser PROPERTIES
+        TIMEOUT 300
+        ENVIRONMENT "CHROME_CONTROL_MCP_TEST_EXECUTABLE=$<TARGET_FILE:chrome_control_mcp>;CHROME_CONTROL_MCP_FAKE_BROWSER=$<TARGET_FILE:fake_browser>"
+    )
 endif()

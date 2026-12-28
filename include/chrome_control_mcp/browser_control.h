@@ -215,8 +215,9 @@ private:
   /// the most recently focused, else the oldest connection.
   [[nodiscard]] quint64 lastFocusedConnection();
   /// Have the separate browser @p wanted names running and connected, starting
-  /// it when it is not. False with @p error set when it cannot be.
-  [[nodiscard]] bool openCleanBrowser(const CleanProfile &wanted,
+  /// it when it is not. False with @p error set when it cannot be. @p note is
+  /// what to tell the agent when it is not the browser it had before.
+  [[nodiscard]] bool openCleanBrowser(const CleanProfile &wanted, QString *note,
                                       QString *error);
   /// Start one, up to its extension being connected.
   [[nodiscard]] std::unique_ptr<CleanBrowser>
@@ -337,6 +338,9 @@ private:
   CleanBrowserSettings clean_settings_;
   /// The separate browsers this server started, by name.
   std::map<QString, std::unique_ptr<CleanBrowser>> clean_;
+  /// Names of separate browsers that ended by themselves, until an agent asks
+  /// for one again and is told so.
+  QSet<QString> lost_browsers_;
   /// The separate browser found to share a tab number with another, closed
   /// once the command that showed it is over.
   QString clashing_browser_;

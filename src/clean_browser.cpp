@@ -196,18 +196,19 @@ qint64 folderOwner(const QString &name) {
 QString windowsRegistrationProblem(const QString &program,
                                    const QString &host_executable) {
   const QString image = QFileInfo(program).fileName().toLower();
-  const BrowserChannel channel =
-      image == QLatin1String("msedge.exe")  ? BrowserChannel::Edge
-      : image == QLatin1String("brave.exe") ? BrowserChannel::Brave
-                                            : BrowserChannel::Chrome;
   QString registered;
-  for (const BrowserChannel each : {channel, BrowserChannel::Chrome}) {
+  // Edge and Brave look in a place of their own first, and then in Chrome's.
+  if (image == QLatin1String("msedge.exe") ||
+      image == QLatin1String("brave.exe")) {
     registered = BrowserExtensionInstaller(
-                     configForBrowserChannel(each, false, host_executable))
+                     configForBrowserChannel(image == QLatin1String("brave.exe")
+                                                 ? BrowserChannel::Brave
+                                                 : BrowserChannel::Edge,
+                                             false, host_executable))
                      .registeredHostExecutable();
-    if (!registered.isEmpty()) {
-      break;
-    }
+  }
+  if (registered.isEmpty()) {
+    registered = BrowserExtensionInstaller().registeredHostExecutable();
   }
   if (registered.isEmpty()) {
     return QStringLiteral("This server is not registered with the browser yet: "
@@ -310,6 +311,12 @@ QString cleanBrowserProgram(const CleanBrowserSettings &settings,
 }
 
 QString cleanBrowserFolderBase() {
+  // Where a server is told to keep its files, its browsers' are kept too.
+  const QString configured =
+      qEnvironmentVariable("CHROME_CONTROL_MCP_DATA_DIR");
+  if (!configured.isEmpty()) {
+    return QDir::cleanPath(QFileInfo(configured).absoluteFilePath());
+  }
   const QString cache =
       QStandardPaths::writableLocation(QStandardPaths::GenericCacheLocation);
   return cache.isEmpty() ? QString()

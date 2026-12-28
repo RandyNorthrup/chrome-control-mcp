@@ -81,7 +81,8 @@ struct CleanBrowserSettings {
                                           quint64 user_browser_pid,
                                           QString *error);
 
-/// Where the folders of separate browsers are kept: in the user's cache
+/// Where the folders of separate browsers are kept: in
+/// CHROME_CONTROL_MCP_DATA_DIR when that is set, else in the user's cache
 /// directory. Empty when the user has none.
 [[nodiscard]] QString cleanBrowserFolderBase();
 

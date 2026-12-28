@@ -3596,9 +3596,7 @@ void appendTabTools(QJsonArray &tools) {
                  {})));
   tools.append(toolEntry(
       QStringLiteral("browser_new_tab"),
-      QStringLiteral(
-          "Open a background tab and return its tab_id, to pass on later "
-          "calls."),
+      QStringLiteral("Open a background tab; later calls take its tab_id."),
       toolSchema(
           QJsonObject{
               {QStringLiteral("url"), bareProperty(QStringLiteral("string"))},

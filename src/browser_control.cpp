@@ -200,6 +200,7 @@ void BrowserControl::syncConnections() {
       continue;
     }
     pipe_.forgetBrowser(it->second->pid());
+    lost_browsers_.insert(it->first);
     it = clean_.erase(it);
   }
   const QList<BridgeConnectionInfo> live = pipe_.connections();
@@ -363,8 +364,15 @@ QString BrowserControl::takeVersionNotice() {
 QJsonObject BrowserControl::connectionVersions() const {
   const QList<BridgeConnectionInfo> conns = pipe_.connections();
   const bool connected = !conns.isEmpty();
-  const BridgePeerVersions peer =
-      connected ? conns.last().versions : BridgePeerVersions{};
+  // The user's browser speaks for the versions: a separate one always has the
+  // extension beside this server, whatever the user's still runs.
+  const auto users = std::find_if(
+      conns.crbegin(), conns.crend(), [this](const BridgeConnectionInfo &info) {
+        return cleanBrowserNamed(info.browser_pid).isEmpty();
+      });
+  const BridgePeerVersions peer = users != conns.crend() ? users->versions
+                                  : connected            ? conns.last().versions
+                                                         : BridgePeerVersions{};
   const auto versionOrNull = [](const QString &version) {
     return version.isEmpty() ? QJsonValue(QJsonValue::Null)
                              : QJsonValue(version);
@@ -431,7 +439,7 @@ quint64 BrowserControl::cleanConnection(const QString &name) const {
   return found != known_.crend() ? found->first : 0;
 }
 
-bool BrowserControl::openCleanBrowser(const CleanProfile &wanted,
+bool BrowserControl::openCleanBrowser(const CleanProfile &wanted, QString *note,
                                       QString *error) {
   if (!wanted.error.isEmpty()) {
     setError(error, wanted.error);
@@ -450,11 +458,7 @@ bool BrowserControl::openCleanBrowser(const CleanProfile &wanted,
       return true;
     }
     closeCleanBrowser(wanted.name);
-    setError(error, QStringLiteral("The separate browser \"%1\" had stopped "
-                                   "answering or was closed, and its profile "
-                                   "is deleted. Call again for a new one.")
-                        .arg(wanted.name));
-    return false;
+    lost_browsers_.insert(wanted.name);
   }
   if (clean_.size() >= static_cast<std::size_t>(kMaxCleanBrowsers)) {
     QStringList names;
@@ -477,6 +481,12 @@ bool BrowserControl::openCleanBrowser(const CleanProfile &wanted,
     return false;
   }
   clean_.emplace(wanted.name, std::move(browser));
+  if (lost_browsers_.remove(wanted.name)) {
+    *note = QStringLiteral("The separate browser \"%1\" there was had closed "
+                           "or stopped answering, and its tabs and sign-ins "
+                           "are gone. This is a new, empty one.")
+                .arg(wanted.name);
+  }
   return true;
 }
 
@@ -1070,9 +1080,10 @@ ToolResult BrowserControl::dispatch(const QString &name,
       browser::toolTakesProfile(name)
           ? cleanProfileFrom(given.value(QStringLiteral("profile")).toString())
           : CleanProfile{};
+  QString note;
   if (clean.asked) {
     QString why = session_.argumentsError(name, given);
-    if (!why.isEmpty() || !openCleanBrowser(clean, &why)) {
+    if (!why.isEmpty() || !openCleanBrowser(clean, &note, &why)) {
       return errorResult(why);
     }
   }
@@ -1121,7 +1132,6 @@ ToolResult BrowserControl::dispatch(const QString &name,
   if (target != 0) {
     current_connection_ = target;
   }
-  QString note;
   ToolResult unresolved = resolveTargets(target, name, arguments, note);
   if (unresolved.is_error) {
     return unresolved;
