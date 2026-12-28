@@ -104,6 +104,10 @@ the user cannot see are marked; and the server speaks the newest MCP revision.
   words and read those, not the whole page. On GitHub's Linux machines a search of 485 elements went from 51 to
   75 milliseconds down to 15 to 20, one of 1,205 from 126 to 172 down to 23 to 31, and one of 3,005 from 313 to
   402 down to 37 to 45. One the page cannot settle that way reads all of it as before, 3 to 11 milliseconds later.
+- `browser_wait_for`, and an action on a `target` that is not there yet, are told by the page when it changes and
+  look then, not 5 to 10 times a second. In a test page, text that appeared was noticed 8 to 9 milliseconds later
+  and not 86 to 127, in a frame 12 to 13 and not 88 to 140, and a button was clicked 41 to 44 milliseconds after
+  it came and not 116 to 130 (medians). A page that changes all the time is looked at no more often than before.
 - Chrome builds no accessibility tree while a page loads, only when something is read from it. A page of
   12,000 elements loaded in 459 milliseconds and not 943.
 - Built with Qt 6.12.1, and the Linux archives carry only the ICU libraries Qt loads.

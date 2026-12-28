@@ -595,6 +595,7 @@ private slots:
   void control_unknownCommandFromAnOlderExtensionSaysWhy();
   void target_isFoundThenActedOnInOneCall();
   void target_isWaitedForWhileThePageDrawsIt();
+  void target_isSearchedForAgainWhenThePageChanges();
   void target_thatIsAmbiguousTouchesNothing();
   void batch_runsItsStepsInOrderOnItsTab();
   void batch_stopsAtTheFirstStepThatFails();
@@ -1431,6 +1432,43 @@ void BrowserBridgeRelayTests::target_isWaitedForWhileThePageDrawsIt() {
   QCOMPARE(sentCommands(extension).count(QStringLiteral("click")), 1);
   QVERIFY2(waited >= 2500 && waited < 10000,
            qPrintable(QString::number(waited)));
+}
+
+void BrowserBridgeRelayTests::target_isSearchedForAgainWhenThePageChanges() {
+  // The extension sees to the pauses, and this server adds none of its own.
+  const auto paused = [](QJsonObject page) {
+    page.insert(QStringLiteral("paused"), true);
+    return page;
+  };
+  const QJsonObject before = pageOfButtons({QStringLiteral("Open")});
+  const QJsonObject click{{QStringLiteral("target"), QStringLiteral("Confirm")},
+                          {QStringLiteral("tab_id"), 1}};
+  FakeExtension extension;
+  QString found;
+  qint64 quickest = std::numeric_limits<qint64>::max();
+  QVERIFY(withAttachedControl({}, extension, [&](BrowserControl &control) {
+    for (int i = 0; i < 5; ++i) {
+      extension.reply_payload = QJsonObject{{QStringLiteral("ok"), true}};
+      extension.pages = {before, paused(before), paused(before), paused(before),
+                         paused(pageOfButtons({QStringLiteral("Open"),
+                                               QStringLiteral("Confirm")}))};
+      QElapsedTimer timer;
+      timer.start();
+      found = control.invoke(QStringLiteral("browser_click"), click).text;
+      quickest = std::min(quickest, timer.elapsed());
+    }
+  }));
+  QVERIFY2(found.contains(QStringLiteral("\"ok\"")), qPrintable(found));
+  // One pause of the server's own is 150 ms, and it would have made three.
+  QVERIFY2(quickest < 150, qPrintable(QString::number(quickest)));
+  QCOMPARE(extension.commands.size(), 5 * 6);
+  const auto askedPause = [&extension](int i) {
+    return extension.commands.at(i).value(QStringLiteral("pause_ms")).toInt();
+  };
+  QCOMPARE(askedPause(0), 0);
+  QCOMPARE(askedPause(1), 150);
+  QCOMPARE(askedPause(4), 150);
+  QCOMPARE(askedPause(6), 0);
 }
 
 void BrowserBridgeRelayTests::target_thatIsAmbiguousTouchesNothing() {

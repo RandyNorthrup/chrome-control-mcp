@@ -601,7 +601,9 @@ in a frame within frames too. Over a frame the origin policy blocks, a `note` sa
 - `browser_wait_for` supports `any` (first-matching condition array), `visible` (wait until a ref
   or selector is laid out and visible), `url_regex` (ReDoS-guarded), and `response_url` /
   `response_status` network response waits. A condition that is known without asking the page, such as a
-  response, is told of though the page is too busy to answer the others in `any`.
+  response, is told of though the page is too busy to answer the others in `any`. It looks again as soon as
+  the page changes, in its frames as well, and about five times a second besides, for what no script changes,
+  such as an animation.
 - `browser_scroll` supports horizontal `left` / `right` scrolling and `to: "top" | "bottom"`.
 - `ControlOrMeta` in `keys` and `modifiers` is Command where the browser runs on macOS and Control
   anywhere else, as in Playwright: `ControlOrMeta+A` selects all on every system, while `Control+A`

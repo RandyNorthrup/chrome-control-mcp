@@ -68,6 +68,9 @@ constexpr QLatin1StringView kWordsKey{"words"};
 // And the names a search for targets sends beside them (targetNames).
 constexpr QLatin1StringView kNamesKey{"names"};
 
+// How long the page may take to change before a search that is made again.
+constexpr QLatin1StringView kPauseKey{"pause_ms"};
+
 void setLists(QJsonObject &frame, QLatin1StringView key,
               const QVector<QStringList> &lists) {
   QJsonArray all;
@@ -817,7 +820,8 @@ BrowserBridgeSession::beginCommand(const QString &tool,
 
 BrowserBridgeSession::Outgoing
 BrowserBridgeSession::beginLocate(const QStringList &phrases,
-                                  const QJsonObject &arguments) {
+                                  const QJsonObject &arguments,
+                                  std::chrono::milliseconds pause) {
   // The search browser_find makes, answered another way.
   QJsonObject search{{QStringLiteral("query"), phrases.value(0)}};
   for (const QString &key :
@@ -840,6 +844,9 @@ BrowserBridgeSession::beginLocate(const QStringList &phrases,
     setLists(out.frame, kWordsKey, words);
     setLists(out.frame, kNamesKey,
              words.isEmpty() ? words : targetNames(phrases));
+    if (pause.count() > 0) {
+      out.frame.insert(kPauseKey, static_cast<qint64>(pause.count()));
+    }
   }
   return out;
 }

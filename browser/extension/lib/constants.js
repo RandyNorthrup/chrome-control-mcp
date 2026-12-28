@@ -647,6 +647,15 @@ export const SCROLLBAR_POLL_MS = 100;
 // terminated: a page under load runs its own timers late.
 export const PAGE_DELAY_GRACE_MS = 5000;
 
+// How soon after a look at a page that is waited on a change in it may bring the next (see
+// PausesUntilChange). It doubles with each pause that a change ended, up to the length of one that none
+// did, so a page that never stops changing is not looked at more often than one that never does.
+export const WAIT_REST_MS = 10;
+
+// How many frames of a page tell of their changes while words are waited for in all of them. In more
+// than that a change is found by the next look.
+export const MAX_WATCHED_FRAMES = 16;
+
 // How many polls in a row may go untimed (the page could not run a timer) before a wait gives up
 // rather than spinning through its deadline.
 export const MAX_UNTIMED_POLLS = 5;
