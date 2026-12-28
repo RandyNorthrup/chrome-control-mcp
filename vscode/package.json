@@ -78,7 +78,7 @@
             "core"
           ],
           "default": "full",
-          "description": "Expose all 59 browser tools (full) or the compact 23-tool core subset (core)."
+          "description": "Expose all 60 browser tools (full) or the compact 23-tool core subset (core)."
         },
         "chromeControlMcp.redactSensitiveOutput": {
           "type": "boolean",

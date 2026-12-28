@@ -10,3 +10,4 @@ package-lock.json
 .clang-tidy
 release/
 .chrome-for-testing/
+browser/extension/vendor/

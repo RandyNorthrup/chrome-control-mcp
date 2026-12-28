@@ -33,6 +33,8 @@ import {
   MAX_COPIED_UPLOAD_BYTES,
   MAX_REPORT_URL_CHARS,
   MAX_SAVED_TRACE_BASE64,
+  MAX_ROBOTS_TXT_CHARS,
+  ROBOTS_TXT_MS,
   MAX_STAGE_PIECES_UNDERWAY,
   MAX_STAGED_UPLOAD_BYTES,
   MAX_STAGE_PIECE_BASE64,
@@ -94,6 +96,17 @@ import {
   VIEW_MAX_EDGE_PX,
   WAIT_REST_MS,
   WARM_FRAMES_LEASE_MS,
+  AUDITED_HEADERS,
+  AUDIT_FACTS,
+  AUDIT_LIMITS,
+  AUDIT_RULES_AA,
+  AUDIT_RULES_AAA,
+  AUDIT_WORLD,
+  MAX_AUDITED_FRAMES,
+  MAX_AUDITED_HEADER_CHARS,
+  MAX_AUDIT_ERROR_CHARS,
+  MAX_HEARD_ISSUES,
+  MAX_KEPT_DOCUMENTS,
 } from "./lib/constants.js";
 import {
   areaPictureFn,
@@ -177,6 +190,18 @@ import {
   noteSeen,
   traceReport,
 } from "./lib/trace_report.js";
+import {
+  accessibilityReport,
+  finishAxeFn,
+  forgetAxeFn,
+  frameElementExpression,
+  groupOfCheck,
+  issuesReport,
+  nameElementsFn,
+  pageChecks,
+  pageFactsFn,
+  runAxeFn,
+} from "./lib/page_audit.js";
 import { uncoverSource } from "./lib/uncover.js";
 import {
   NAME_SCAN_LIMITS,
@@ -845,6 +870,8 @@ function makeTabState(tabId, origin) {
     consoleErrors: 0,
     // The same for each frame of another site, by its id.
     frameErrors: new Map(),
+    // What Chrome tells of the time before, while the attachment is being made (see noteKeptEvents).
+    keptEvents: [],
 
     // Why the tab's address could not be loaded, while it shows Chrome's own page saying so.
     loadError: "",
@@ -878,6 +905,10 @@ function makeTabState(tabId, origin) {
     networkEntries: [],
     networkDetails: new Map(),
     networkDropped: 0,
+    // Of the last documents that came for the page's process, by the id of their load, the headers an
+    // audit looks at; and what Chrome tells of the page's issues while it is asked for them.
+    documentHeaders: new Map(),
+    issuesHeard: null,
 
     // Timestamp when the last action command started on this tab, letting
     // browser_wait_for(response_url) match responses triggered by the preceding action
@@ -1018,6 +1049,11 @@ function attachedHolderOf(tabId) {
 // other sites and the script contexts a page already has during it and never again; and a request
 // held for a rule then would be held for good if nobody answered it.
 const ATTACHING_EVENTS = /^(?:Target\.|Fetch\.|Runtime\.executionContext)/;
+
+// What Chrome has kept of what a page said before: it tells that during the attachment, once more.
+const KEPT_EVENTS =
+  /^(?:Runtime\.(?:consoleAPICalled|exceptionThrown)|Log\.entryAdded)$/;
+const MAX_KEPT_EVENTS = 2000;
 
 // The same, counting an attachment still being made (see ATTACHING_EVENTS).
 function attachingHolderOf(tabId) {
@@ -3863,6 +3899,7 @@ const COMMAND_TABLE = new Map([
   ["window", { fn: handleWindow, tab: false, args: true }],
   ["emulate", { fn: handleEmulate, tab: true, args: true }],
   ["performance", { fn: handlePerformance, tab: true, args: true }],
+  ["audit", { fn: handleAudit, tab: true, args: true }],
   ["print", { fn: handlePrint, tab: true, args: true }],
   ["permission", { fn: handlePermission, tab: false, args: true }],
   ["storage", { fn: handleStorage, tab: true, args: true }],
@@ -6807,6 +6844,8 @@ const LONG_COMMANDS = new Set([
   "Page.captureScreenshot",
   "Page.printToPDF",
 ]);
+// The parameters of a command that has the page do work as long as those.
+const LONG_WORK = new WeakSet();
 // The commands the page itself answers, which show whether it does. Chrome answers some of the
 // others for it.
 const PAGE_COMMANDS = /^(?:Runtime|DOM|DOMSnapshot|Accessibility)\./;
@@ -6846,7 +6885,8 @@ function answeredInTime({ tabId, sessionId }, method, params, answer, aside) {
     !sessionId && PAGE_COMMANDS.test(method) && params.awaitPromise !== true;
   // A page known to be silent is not given longer because of what it is asked.
   const long =
-    LONG_COMMANDS.has(method) && (Boolean(sessionId) || tab.silentSince === 0);
+    (LONG_COMMANDS.has(method) || LONG_WORK.has(params)) &&
+    (Boolean(sessionId) || tab.silentSince === 0);
   const call = {};
   if (long && !sessionId) {
     tab.longCommands.add(call);
@@ -7070,11 +7110,11 @@ async function frameWorld(tab, frame) {
 }
 
 // The same, of @p frame itself: Chrome gives the world there is, if there is one.
-async function makeWorld(tab, { frameId, sessionId }) {
+async function makeWorld(tab, { frameId, sessionId }, worldName = READ_WORLD) {
   const world = await sendCdp(
     tab.id,
     "Page.createIsolatedWorld",
-    { frameId, worldName: READ_WORLD },
+    { frameId, worldName },
     sessionId,
   ).catch(unlessSilent);
   if (!world || typeof world.executionContextId !== "number") {
@@ -7873,6 +7913,7 @@ async function attachTab(session, state) {
     state.childSessions.clear();
     state.sessionToFrame.clear();
     state.contexts.clear();
+    state.keptEvents = [];
     throw new Error(
       "Cannot prepare the tab for control: " +
         String(error && error.message ? error.message : error),
@@ -7885,7 +7926,29 @@ async function attachTab(session, state) {
     throw new Error("Tab " + tabId + " is no longer held.");
   }
   state.attached = true;
+  noteKeptEvents(state);
   void learnFrames(state);
+}
+
+// Records what the page said before this attachment was made. No action of ours brought it about, so it is
+// not among the errors one is told to have caused.
+function noteKeptEvents(tab) {
+  const { consoleErrors } = tab;
+  const frameErrors = new Map(tab.frameErrors);
+  for (const [source, method, params] of tab.keptEvents.splice(0)) {
+    const { exceptionDetails = {}, executionContextId = undefined } =
+      params || {};
+    const contextId = executionContextId ?? exceptionDetails.executionContextId;
+    // One of a document that is gone by now is not this page's.
+    if (
+      contextId === undefined ||
+      tab.contexts.has(contextKey(source.sessionId, contextId))
+    ) {
+      noteDebuggerEvent(source, method, params);
+    }
+  }
+  tab.consoleErrors = consoleErrors;
+  tab.frameErrors = frameErrors;
 }
 
 // Whether this extension already holds a debugger attachment to the tab that no live record knows
@@ -8309,6 +8372,15 @@ function noteNetwork(tab, method, params, frame) {
         : null;
     if (pending && params.response) {
       tab.networkPending.delete(params.requestId);
+      if (!frame && params.requestId === params.loaderId) {
+        // The answer that a document came with, which is the page's or that of a frame in its process.
+        setBounded(
+          tab.documentHeaders,
+          params.loaderId,
+          auditedHeaders(params.response.headers),
+          MAX_KEPT_DOCUMENTS,
+        );
+      }
       const mime = boundedText(params.response.mimeType, 64);
       const entry = {
         request_id: pending.requestId || boundedText(params.requestId, 64),
@@ -8403,6 +8475,12 @@ const CONSOLE_EVENTS = new Set([
   "Runtime.exceptionThrown",
 ]);
 
+// When something was said, by Chrome's account of it where that has one.
+const loggedAt = (timestamp) =>
+  Number.isFinite(timestamp) && timestamp > 0
+    ? Math.round(timestamp)
+    : Date.now();
+
 // What a script logged or threw: one of the page's process, or of that of @p frame, a frame of
 // another site ({ sessionId, frameId }).
 function noteConsole(tab, method, params, frame) {
@@ -8416,7 +8494,7 @@ function noteConsole(tab, method, params, frame) {
         args.map(consoleArgText).filter(Boolean).join(" "),
         MAX_ENTRY_TEXT_CHARS,
       ),
-      timestamp_ms: Date.now(),
+      timestamp_ms: loggedAt(params && params.timestamp),
     };
     if (at) {
       entry.at = at;
@@ -8511,6 +8589,17 @@ function dropContexts(tab, isGone) {
 const MAX_DIALOG_MESSAGE_CHARS = 200;
 
 chrome.debugger.onEvent.addListener((source, method, params) => {
+  const early = source && KEPT_EVENTS.test(method) && holderOf(source.tabId);
+  if (early && early.tab.attaching && !early.tab.attached) {
+    if (early.tab.keptEvents.length < MAX_KEPT_EVENTS) {
+      early.tab.keptEvents.push([source, method, params]);
+    }
+    return;
+  }
+  noteDebuggerEvent(source, method, params);
+});
+
+function noteDebuggerEvent(source, method, params) {
   if (!source) {
     return;
   }
@@ -8624,6 +8713,15 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
       child.url = targetInfo.url;
       child.origin = originOf(targetInfo.url);
       framesChanged(tab, child.sessionId, params);
+    }
+    return;
+  }
+  if (method === "Audits.issueAdded") {
+    if (tab.issuesHeard && tab.issuesHeard.length < MAX_HEARD_ISSUES) {
+      tab.issuesHeard.push({
+        issue: params.issue,
+        session: source.sessionId || null,
+      });
     }
     return;
   }
@@ -8833,7 +8931,7 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
       level: boundedText(raw.level, 16) || "info",
       text: boundedText(raw.text, MAX_ENTRY_TEXT_CHARS),
       source: boundedText(raw.source, 32) || "browser",
-      timestamp_ms: Date.now(),
+      timestamp_ms: loggedAt(raw.timestamp),
     };
     if (at) {
       entry.at = at;
@@ -9042,7 +9140,7 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
         ),
       }),
   );
-});
+}
 
 // The session's record of a tab a command is acting on. Every tab-scoped command reaches its
 // handler through commandTabId, which only ever yields a held tab, so a miss here is a tab let go
@@ -19510,11 +19608,38 @@ const nameElementFn = function () {
   const said =
     element.getAttribute("aria-label") ||
     element.getAttribute("alt") ||
-    (element.childElementCount < 3 && element.textContent) ||
+    (element.childElementCount < 3 &&
+      !element.contains(document.body) &&
+      element.innerText) ||
     "";
   const text = said.replace(/\s+/g, " ").trim().slice(0, MAX_CHARS);
-  return text ? name + ' "' + text + '"' : name;
+  if (text) {
+    return name + ' "' + text + '"';
+  }
+  const address = element.currentSrc || element.getAttribute("href") || "";
+  return address ? `${name} (${address.slice(0, 2 * MAX_CHARS)})` : name;
 };
+
+// The same for the element Chrome has as @p node in the process of @p sessionId; "" for one that is gone.
+async function nameNode(tab, node, sessionId) {
+  const resolved = await sendCdp(
+    tab.id,
+    "DOM.resolveNode",
+    { backendNodeId: node, objectGroup: CDP_OBJECT_GROUP },
+    sessionId,
+  ).catch(() => null);
+  const objectId = resolved && resolved.object && resolved.object.objectId;
+  if (!objectId) {
+    return "";
+  }
+  const call = await sendCdp(
+    tab.id,
+    "Runtime.callFunctionOn",
+    nodeCall(objectId, nameElementFn),
+    sessionId,
+  ).catch(() => null);
+  return (call && call.result && call.result.value) || "";
+}
 
 // Measure how fast a page is: as it loads, or from "start" to "stop" while it is used.
 async function handlePerformance(session, tabId, args) {
@@ -19583,16 +19708,7 @@ async function measured(tab, args) {
   );
   await Promise.all(
     nodes.map(async ({ node, put }) => {
-      const resolved = await sendCdp(
-        tab.id,
-        "DOM.resolveNode",
-        { backendNodeId: node, objectGroup: CDP_OBJECT_GROUP },
-        null,
-      ).catch(() => null);
-      const objectId = resolved && resolved.object && resolved.object.objectId;
-      const name = objectId
-        ? await callOnNode(tab.id, objectId, nameElementFn).catch(() => "")
-        : "";
+      const name = await nameNode(tab, node, null);
       if (name) {
         put(name);
       }
@@ -19625,6 +19741,324 @@ async function packedTrace(traceEvents) {
     new CompressionStream("gzip"),
   );
   return bytesToBase64(new Uint8Array(await packed.arrayBuffer()));
+}
+
+// The headers of an answer that an audit looks at, by their names in lower case.
+function auditedHeaders(headers) {
+  return Object.fromEntries(
+    Object.entries(headers || {})
+      .map(([name, value]) => [
+        name.toLowerCase(),
+        String(value).slice(0, MAX_AUDITED_HEADER_CHARS),
+      ])
+      .filter(([name]) => AUDITED_HEADERS.includes(name)),
+  );
+}
+
+// What @p fn gives when called with @p args, values or other functions, in the script world @p world of a
+// frame. It may take long over it.
+async function callInWorld(tab, world, fn, args) {
+  const given = args.map((each) =>
+    typeof each === "function" ? each.toString() : JSON.stringify(each),
+  );
+  const params = {
+    expression: `(${fn.toString()})(${given.join(",")})`,
+    contextId: world.contextId,
+    returnByValue: true,
+    awaitPromise: true,
+  };
+  LONG_WORK.add(params);
+  const res = await sendCdp(
+    tab.id,
+    "Runtime.evaluate",
+    params,
+    world.sessionId || null,
+  );
+  if (!res || res.exceptionDetails) {
+    const { exception, text } = (res && res.exceptionDetails) || {};
+    throw new Error(
+      "The page could not be audited: " +
+        boundedText(
+          // Its first line: the rest says where in the script it was.
+          ((exception && exception.description) || text || "no answer").split(
+            "\n",
+          )[0],
+          MAX_AUDIT_ERROR_CHARS,
+        ),
+    );
+  }
+  return res.result ? res.result.value : undefined;
+}
+
+async function auditWorld(tab, { frameId, sessionId }) {
+  const contextId = await makeWorld(tab, { frameId, sessionId }, AUDIT_WORLD);
+  return { sessionId, contextId };
+}
+
+// Runs axe on a frame and on those in it: what it found in each, as JSON, in the order axe wants that in, with
+// null for a frame that was not looked at. @p run is what is common to all of them.
+async function auditFrames(tab, world, path, context, run) {
+  run.worlds.set(JSON.stringify(path), world);
+  await callInWorld(tab, world, run.load, []);
+  const outermost = path.length === 0;
+  const found = JSON.parse(
+    await callInWorld(tab, world, runAxeFn, [context, run.options, outermost]),
+  );
+  const inside = await Promise.all(
+    found.frames.map((each) =>
+      auditFrameIn(tab, world, path, each, run).catch(() => {
+        run.missed += 1;
+        return [null];
+      }),
+    ),
+  );
+  // The page keeps its own.
+  return [
+    ...(outermost ? [] : [JSON.stringify(found.partial)]),
+    ...inside.flat(),
+  ];
+}
+
+// The same for a frame in the document of @p around, whose element is the one of @p selector.
+async function auditFrameIn(tab, around, path, frame, run) {
+  const { selector, steps, context } = frame;
+  const found = await frameFoundBy(
+    tab.id,
+    {
+      expression: frameElementExpression(selector),
+      contextId: around.contextId,
+    },
+    around.sessionId,
+  );
+  if (!found) {
+    throw new Error("The frame is gone.");
+  }
+  const { frameId } = found;
+  if (run.denied(frameId)) {
+    run.blocked += 1;
+    return [null];
+  }
+  run.frames += 1;
+  if (run.frames > MAX_AUDITED_FRAMES) {
+    throw new Error("The page has too many frames.");
+  }
+  const child = tab.childSessions.get(frameId);
+  const sessionId = child ? child.sessionId : around.sessionId;
+  if (child && !sessionId) {
+    throw new Error("The frame has yet to be heard of.");
+  }
+  const { value: world } = await askFrame(child, () =>
+    auditWorld(tab, { frameId, sessionId }),
+  );
+  if (!world) {
+    throw new Error("The frame does not answer.");
+  }
+  return await auditFrames(tab, world, [...path, ...steps], context, run);
+}
+
+// What axe-core finds in the page and its frames; with @p rule only of that one, and all of it.
+async function auditAccessibility(tab, world, denied, { rule, level }) {
+  const source = await fetch(chrome.runtime.getURL("vendor/axe.min.js"));
+  const code = await source.text();
+  const enabled = [
+    ...AUDIT_RULES_AA,
+    ...(level === "AAA" ? AUDIT_RULES_AAA : []),
+  ];
+  const run = {
+    load: `function(){${code}}`,
+    options: {
+      // What a rule would load for itself, such as the style sheets of other sites, stays where it is.
+      preload: false,
+      resultTypes: ["violations", "incomplete"],
+      reporter: "v2",
+      ...(rule
+        ? { runOnly: { type: "rule", values: [rule] } }
+        : {
+            rules: Object.fromEntries(
+              enabled.map((each) => [each, { enabled: true }]),
+            ),
+          }),
+    },
+    worlds: new Map(),
+    denied,
+    frames: 0,
+    blocked: 0,
+    missed: 0,
+  };
+  const context = { exclude: PRESENCE_IDS.map((id) => ["#" + id]) };
+  try {
+    const others = await auditFrames(tab, world, [], context, run);
+    const found = JSON.parse(
+      await callInWorld(tab, world, finishAxeFn, [
+        others,
+        run.options,
+        rule ? AUDIT_LIMITS.detailed : AUDIT_LIMITS.examples,
+      ]),
+    );
+    const { report, elements } = accessibilityReport(found, Boolean(rule));
+    await nameAudited(tab, run.worlds, elements);
+    if (run.blocked > 0) {
+      report.frames_blocked_by_policy = run.blocked;
+    }
+    if (run.missed > 0) {
+      report.frames_not_checked = run.missed;
+    }
+    return report;
+  } finally {
+    await Promise.all(
+      [...run.worlds.values()].map((each) =>
+        callInWorld(tab, each, forgetAxeFn, []).catch(() => {}),
+      ),
+    );
+  }
+}
+
+// Gives each of @p elements the few words a person would know it by.
+async function nameAudited(tab, worlds, elements) {
+  const byFrame = Map.groupBy(elements, ({ target }) =>
+    JSON.stringify(target.slice(0, -1)),
+  );
+  await Promise.all(
+    [...byFrame].map(async ([path, inFrame]) => {
+      const world = worlds.get(path);
+      const names = world
+        ? await callInWorld(tab, world, nameElementsFn, [
+            inFrame.map(({ target }) => target.at(-1)),
+            nameElementFn,
+          ]).catch(() => [])
+        : [];
+      inFrame.forEach(({ example }, i) => {
+        if (names[i]) {
+          example.element = names[i];
+        }
+      });
+    }),
+  );
+}
+
+// What Chrome's Issues panel would show for the page and its frames. Chrome keeps the issues of a page, and
+// tells them all to whoever asks for them.
+async function auditIssues(tab, policy, denied) {
+  const processes = [
+    null,
+    ...[...tab.childSessions.values()]
+      .filter(({ frameId, sessionId }) => sessionId && !denied(frameId))
+      .map(({ sessionId }) => sessionId),
+  ];
+  tab.issuesHeard = [];
+  try {
+    await Promise.all(
+      processes.map(async (sessionId) => {
+        const ask = async () => {
+          await sendCdp(tab.id, "Audits.enable", {}, sessionId);
+          await sendCdp(tab.id, "Audits.checkFormsIssues", {}, sessionId);
+          await sendCdp(tab.id, "Audits.disable", {}, sessionId);
+        };
+        await (sessionId
+          ? askFrame(childOfSession(tab, sessionId), ask)
+          : ask());
+      }),
+    );
+    const { issues, hidden, nodes } = issuesReport(tab.issuesHeard, {
+      address: (url) => Boolean(pageDenial(url, policy)),
+      frame: (frameId) => Boolean(denied(frameId)),
+    });
+    await Promise.all(
+      nodes.map(async ({ node, session, put }) => {
+        const name = await nameNode(tab, node, session);
+        if (name) {
+          put(name);
+        }
+      }),
+    );
+    return { issues, ...(hidden > 0 ? { blocked_by_policy: hidden } : {}) };
+  } finally {
+    tab.issuesHeard = null;
+  }
+}
+
+// What is wrong with the page as it is now: for people who cannot see or point, for search engines, for the
+// browser, and what Chrome says of it. Nothing on the page changes.
+async function handleAudit(session, tabId, args) {
+  const tab = tabStateOf(session, tabId);
+  await ensureAttached(session, tabId);
+  return await raceWithCancel(
+    session,
+    session.commandGeneration,
+    auditPage(session, tab, args),
+    "Audit cancelled.",
+  );
+}
+
+// The robots.txt of the site a page is of, or null when it is not to be had. The extension asks for it: a page
+// may have a policy against asking, and would report the attempt.
+async function fetchRobotsTxt(url) {
+  if (!/^https?:/.test(url)) {
+    return null;
+  }
+  try {
+    const answer = await fetch(new URL("/robots.txt", url), {
+      credentials: "omit",
+      redirect: "error",
+      signal: AbortSignal.timeout(ROBOTS_TXT_MS),
+    });
+    return {
+      status: answer.status,
+      type: answer.headers.get("content-type") || "",
+      text: answer.ok
+        ? (await answer.text()).slice(0, MAX_ROBOTS_TXT_CHARS)
+        : "",
+    };
+  } catch (_e) {
+    return null;
+  }
+}
+
+async function auditPage(session, tab, args) {
+  const policy = commandOriginPolicy(args);
+  const { rule } = args;
+  const group = rule ? groupOfCheck(rule) || "accessibility" : args.only;
+  const wants = (each) => group === undefined || group === each;
+  const denied = await frameDenials(tab, policy);
+  const world = await auditWorld(tab, {
+    frameId: await outermostFrame(tab, ""),
+    sessionId: null,
+  });
+  const report = { ok: true };
+  if (wants("accessibility")) {
+    report.accessibility = await auditAccessibility(tab, world, denied, args);
+  }
+  if (wants("search") || wants("practices")) {
+    const limits = {
+      ...AUDIT_FACTS,
+      ...(rule ? { examples: AUDIT_LIMITS.detailed } : {}),
+    };
+    const facts = JSON.parse(
+      await callInWorld(tab, world, pageFactsFn, [
+        PRESENCE_IDS,
+        nameElementFn,
+        limits,
+      ]),
+    );
+    const robots = wants("search") ? await fetchRobotsTxt(facts.url) : null;
+    const tree = await treeOfPage(tab);
+    const logged = await handleConsole(session, tab.id, {
+      level: "error",
+      limit: 1,
+      origin_policy: args.origin_policy,
+    });
+    const seen = {
+      headers: (tree && tab.documentHeaders.get(tree.frame.loaderId)) || null,
+      errors: logged.total,
+      robots,
+    };
+    for (const each of ["search", "practices"].filter(wants)) {
+      report[each] = pageChecks(each, facts, seen, rule);
+    }
+  }
+  return wants("issues")
+    ? { ...report, ...(await auditIssues(tab, policy, denied)) }
+    : report;
 }
 
 async function handlePrint(session, tabId, args) {

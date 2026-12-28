@@ -54,17 +54,17 @@ OpenAI's Atlas browser and ChatGPT agent mode are gone; the extension, the deskt
 | Several agents without collisions     | Y    | Y                                 | P        | P                            | Y                                                 | Y                              |
 | Any MCP client, no account            | Y    | Y                                 | Y        | Y                            | -                                                 | -                              |
 | Run JavaScript in the page            | -    | Y                                 | Y        | Y                            | Y                                                 | P, read-only                   |
-| Performance traces, audits            | P    | P                                 | Y        | Y                            | -                                                 | P, through CDP                 |
+| Performance traces, audits            | Y    | P                                 | Y        | Y                            | -                                                 | P, through CDP                 |
 | Heap snapshots                        | -    | -                                 | Y        | -                            | -                                                 | ?                              |
 | Clean contexts, saved sign-ins        | Y    | Y                                 | Y        | Y                            | -                                                 | ?                              |
 | Tests or flows written from a session | -    | Y                                 | -        | Y                            | P, shortcuts                                      | ?                              |
 
-No server has everything, and this one is not ahead on every row. It does 19 of the 23 in full, more than agent-browser (18), Playwright (16), DevTools MCP (13) and, from their documents, OpenAI's extension (9) and Claude in Chrome (6). One more it does in part, the speed of a page without an audit of the rest, and for three it has nothing, where agent-browser lacks one row and Playwright two. DevTools MCP is ahead for finding out what is wrong with a page and Playwright for writing tests. Rows are not of equal weight, and a `Y` does not say how well: that is what BENCHMARK.md measures.
+No server has everything, and this one is not ahead on every row. It does 20 of the 23 in full, more than agent-browser (18), Playwright (16), DevTools MCP (13) and, from their documents, OpenAI's extension (9) and Claude in Chrome (6). For the other three it has nothing, where agent-browser lacks one row and Playwright two. DevTools MCP is ahead for finding out where a page's memory goes and Playwright for writing tests. Rows are not of equal weight, and a `Y` does not say how well: that is what BENCHMARK.md measures.
 
 ### What others do that this does not
 
 - **Run JavaScript.** Refused on purpose; [TOOLS.md](../TOOLS.md) says why. It is also the tool that [Zenity][zenity] used to turn an agent into a cross-site script.
-- **Lighthouse, axe, heap snapshots.** DevTools MCP does these well, and can run beside this server.
+- **Heap snapshots, and Lighthouse's scores.** DevTools MCP has both, and can run beside this server.
 - **Whole response bodies to a file, HAR.** Text bodies here are cut at 32,768 characters and binary ones are left out.
 - **WebMCP**, tools a page offers to agents. Still an origin trial in Chrome, now extended to version 162, and no independent measurement of it was found. Worth another look when it ships.
 - **Extra request headers, scripts at page start, matched CSS rules, virtual security keys.**

@@ -742,6 +742,12 @@ QHash<QString, CmdSpec> renderingCommandSpecs() {
         {{QStringLiteral("action"), QStringLiteral("string"), false},
          {QStringLiteral("keep_cache"), QStringLiteral("bool"), false},
          {QStringLiteral("save_trace"), QStringLiteral("bool"), false}}}},
+      {QStringLiteral("browser_audit"),
+       {QStringLiteral("audit"),
+        QStringLiteral("none"),
+        {{QStringLiteral("only"), QStringLiteral("string"), false},
+         {QStringLiteral("rule"), QStringLiteral("string"), false},
+         {QStringLiteral("level"), QStringLiteral("string"), false}}}},
   };
 }
 
@@ -894,7 +900,7 @@ const QSet<QString> &tabScopedCommands() {
       QStringLiteral("route"),       QStringLiteral("upload"),
       QStringLiteral("closeTab"),    QStringLiteral("selectTab"),
       QStringLiteral("clipboard"),   QStringLiteral("listFrames"),
-      QStringLiteral("performance"),
+      QStringLiteral("performance"), QStringLiteral("audit"),
   };
   return kCommands;
 }
@@ -2562,6 +2568,48 @@ QString applyPerformanceExtra(const QJsonObject &arguments) {
   return QString();
 }
 
+// What browser_audit can look at. The extension knows the rules by name.
+const QStringList &auditSections() {
+  static const QStringList kSections{
+      QStringLiteral("accessibility"), QStringLiteral("search"),
+      QStringLiteral("practices"), QStringLiteral("issues")};
+  return kSections;
+}
+
+const QStringList &auditLevels() {
+  static const QStringList kLevels{QStringLiteral("AA"), QStringLiteral("AAA")};
+  return kLevels;
+}
+
+// Validate browser_audit's choices.
+QString applyAuditExtra(const QJsonObject &arguments) {
+  static const QRegularExpression kRuleName(
+      QStringLiteral("\\A[a-z][a-z0-9-]{1,63}\\z"));
+  const QString only_key = QStringLiteral("only");
+  const QString rule_key = QStringLiteral("rule");
+  const QString level_key = QStringLiteral("level");
+  if (arguments.contains(only_key) &&
+      !auditSections().contains(arguments.value(only_key).toString())) {
+    return QStringLiteral("browser_audit only must be one of: ") +
+           auditSections().join(QStringLiteral(", "));
+  }
+  if (arguments.contains(level_key) &&
+      !auditLevels().contains(arguments.value(level_key).toString())) {
+    return QStringLiteral("browser_audit level must be \"AA\" or \"AAA\"");
+  }
+  if (arguments.contains(rule_key)) {
+    if (!kRuleName.match(arguments.value(rule_key).toString()).hasMatch()) {
+      return QStringLiteral(
+          "browser_audit rule must be the name of a rule, as a report has it");
+    }
+    if (arguments.contains(only_key) || arguments.contains(level_key)) {
+      return QStringLiteral("rule already says what to look at; leave out "
+                            "only and level");
+    }
+  }
+  return QString();
+}
+
 // Validate browser_group_tabs / browser_ungroup_tabs optional `tab_ids` array.
 QString applyGroupTabIds(const QJsonObject &arguments, QJsonObject &command) {
   if (!arguments.contains(QStringLiteral("tab_ids"))) {
@@ -2714,6 +2762,9 @@ QString applyToolExtras(const QString &tool, const QJsonObject &arguments,
   }
   if (tool == QLatin1String("browser_performance")) {
     return applyPerformanceExtra(arguments);
+  }
+  if (tool == QLatin1String("browser_audit")) {
+    return applyAuditExtra(arguments);
   }
   if (tool == QLatin1String("browser_group_tabs") ||
       tool == QLatin1String("browser_ungroup_tabs")) {
@@ -3956,6 +4007,22 @@ void appendPerformanceTool(QJsonArray &tools) {
                                   QStringLiteral("boolean"),
                                   QStringLiteral("To a file for DevTools."))}},
                  {})));
+}
+
+void appendAuditTool(QJsonArray &tools) {
+  tools.append(toolEntry(
+      QStringLiteral("browser_audit"),
+      QStringLiteral("Find what is wrong with the page as it is: accessibility "
+                     "(axe-core, WCAG), search engines, good practice, and "
+                     "Chrome's own issues. Changes nothing."),
+      toolSchema(
+          QJsonObject{
+              {QStringLiteral("only"), bareChoiceProperty(auditSections())},
+              {QStringLiteral("rule"),
+               typedProperty(QStringLiteral("string"),
+                             QStringLiteral("Every element of one rule."))},
+              {QStringLiteral("level"), bareChoiceProperty(auditLevels())}},
+          {})));
 }
 
 void appendPermissionTool(QJsonArray &tools) {
@@ -6784,6 +6851,7 @@ QJsonArray browserToolCatalog() {
     appendInfraTools(tools);
     appendPrintTool(tools);
     appendPerformanceTool(tools);
+    appendAuditTool(tools);
     appendPermissionTool(tools);
     appendStorageTool(tools);
     appendCookiesTool(tools);

@@ -95,6 +95,7 @@ const EXPECTED_TOOLS = [
 const NOT_EXERCISED_HERE = new Map([
   ["browser_update_check", "reaches the network; covered by test_updater"],
   ["browser_performance", "covered by performance_e2e"],
+  ["browser_audit", "covered by audit_e2e"],
   ["browser_update_status", "reads the install layout, not the browser"],
   ["browser_update_apply", "replaces the program on disk; never in a test run"],
   [
