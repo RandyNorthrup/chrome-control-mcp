@@ -344,7 +344,13 @@ export async function open(root, options = {}) {
             throw new Error("Execution context was destroyed.");
           }
           const wait = /setTimeout\(done, (\d+)\)/.exec(params.expression);
-          return wait ? later(Number(wait[1]), { result: {} }) : undefined;
+          if (wait) {
+            return later(Number(wait[1]), { result: {} });
+          }
+          const pause = /\)\((\d+),(\d+),(\d+|null)\)$/.exec(params.expression);
+          return pause
+            ? pauseIn(doc, ...pause.slice(1).map((arg) => JSON.parse(arg)))
+            : undefined;
         }
         if (/scrollX, window\.scrollY/.test(params.expression)) {
           return { result: { value: [0, 0, 0, 0] } }; // where it is scrolled to: it stays there
@@ -462,6 +468,20 @@ export const later = (ms, value) =>
       timer.unref();
     }
   });
+// A pause in @p doc: @p ms long, or until the count of its changes is not @p seen any more, if that is
+// sooner, but @p rest at the least (awaitChangeFn). One in a document with `lasting` set takes that long, whatever it was to.
+async function pauseIn(doc, ms, rest, seen) {
+  const stands = () => (doc.uncounted ? null : doc.changes);
+  const from = seen ?? stands();
+  const began = Date.now();
+  const passed = () => Date.now() - began;
+  const most = doc.lasting || ms;
+  while (passed() < most && (passed() < rest || stands() === from)) {
+    await later(1);
+  }
+  const total = stands();
+  return { result: { value: { total, changed: total !== from } } };
+}
 export const byId = (docs, id) => docs.find((doc) => doc.id === id);
 // The frame @p id of a page goes to @p url, in the process it is in, and Chrome says so. What it held
 // goes with every script context of it.

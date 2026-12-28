@@ -11,6 +11,7 @@
 #include <QSet>
 #include <QString>
 #include <QVector>
+#include <chrono>
 #include <cstdint>
 
 /// @file browser_bridge.h
@@ -40,6 +41,10 @@
 /// navigated, closed, or was re-snapshotted without that node -- answers
 /// "Unknown element ref" instead of naming whatever took its number.
 namespace chrome_control_mcp::browser {
+
+/// In a search's reply: the page was given the pause that beginLocate asked
+/// for.
+inline constexpr QLatin1StringView kPausedKey{"paused"};
 
 class BrowserBridgeSession {
 public:
@@ -156,9 +161,12 @@ public:
   /// the tab and frame @p arguments name. The reply's text is their refs, one a
   /// line in that order, or its error says which phrase named none, or several.
   /// A search first asks a large page only for the elements that can have its
-  /// words; askForAll() repeats the last one for the whole page.
-  [[nodiscard]] Outgoing beginLocate(const QStringList &phrases,
-                                     const QJsonObject &arguments);
+  /// words; askForAll() repeats the last one for the whole page. With @p pause
+  /// the extension first gives the page that long to change, and says in the
+  /// reply (kPausedKey) that it has; one older than 1.19.0 does neither.
+  [[nodiscard]] Outgoing
+  beginLocate(const QStringList &phrases, const QJsonObject &arguments,
+              std::chrono::milliseconds pause = std::chrono::milliseconds{0});
 
   /// The element @p ref names, for a person: `button "Save"`.
   [[nodiscard]] QString describeRef(const QString &ref) const;

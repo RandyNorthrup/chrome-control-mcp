@@ -45,6 +45,7 @@ import {
   MAX_UPLOADS_IN_FLIGHT,
   MAX_UPLOAD_BASE64,
   MAX_UPLOAD_CHUNKS,
+  MAX_WATCHED_FRAMES,
   MIN_INLINE_FRAME_PX,
   MODIFIER_BITS,
   MOUSE_BUTTONS,
@@ -82,6 +83,7 @@ import {
   UPLOAD_TTL_MS,
   VERSION_PATTERN,
   VIEW_MAX_EDGE_PX,
+  WAIT_REST_MS,
   WARM_FRAMES_LEASE_MS,
 } from "./lib/constants.js";
 import {
@@ -92,6 +94,7 @@ import {
   SCROLLER_PATH_SOURCE,
   agentCopyFn,
   agentPasteFn,
+  awaitChangeFn,
   clipboardCaptureFn,
   clipboardChord,
   clipboardRestoreFn,
@@ -734,6 +737,8 @@ function makeTabState(tabId, origin) {
     // search of it by words alone is not worth trying again, as { epoch, until }: see captureByWords.
     pageSize: null,
     unscannable: null,
+    // The pauses between the searches of a call that waits for an element (see pauseBefore).
+    pauses: null,
     // The frames that put off drawing parts of theirs, by the session they are read in: `under` there
     // is "" for the page's own. See readAllDrawn.
     putOff: new Map(),
@@ -10714,11 +10719,50 @@ async function namedReply(session, tab, args, got, page) {
   };
 }
 
+// Before a search that is made again, for an element the last did not find: give the page args.pause_ms
+// to change. Resolves to whether it was given that; if not, the server waits by itself.
+async function pauseBefore(session, tab, args) {
+  const ms = args && Number(args.pause_ms);
+  if (!(ms > 0)) {
+    tab.pauses = null; // what follows is another search
+    return false;
+  }
+  tab.pauses ||= new PausesUntilChange(tab);
+  const frameId = requestedFrameOf(args);
+  const frames = [...tab.contexts.values()].filter(
+    (context) => context.main && context.frameId !== tab.mainFrameId,
+  );
+  const places = frameId
+    ? [await resolveFrameTarget(session, tab.id, frameId)]
+    : [{}, ...(frames.length > MAX_WATCHED_FRAMES ? [] : frames)];
+  const paused = await raceWithCancel(
+    session,
+    session.commandGeneration,
+    raceDeadline(
+      tab.pauses.next(Math.min(ms, MAX_PAUSE_MS), places).then(
+        () => true,
+        () => false, // the page is between two documents, say
+      ),
+      ms + WAIT_ANSWER_GRACE_MS,
+    ),
+  );
+  return paused.value === true;
+}
+
+const requestedFrameOf = (args) =>
+  args && typeof args.frame_id === "string" ? args.frame_id.trim() : "";
+
 async function captureSnapshot(session, tabId, args) {
   const tab = tabStateOf(session, tabId);
   await ensureAttached(session, tabId);
-  const requestedFrame =
-    args && typeof args.frame_id === "string" ? args.frame_id.trim() : "";
+  const paused = await pauseBefore(session, tab, args);
+  const captured = await capturePage(session, tab, args);
+  return paused ? { ...captured, paused } : captured;
+}
+
+async function capturePage(session, tab, args) {
+  const tabId = tab.id;
+  const requestedFrame = requestedFrameOf(args);
   if (requestedFrame) {
     const frameTarget = await resolveFrameTarget(
       session,
@@ -13979,6 +14023,68 @@ async function pageDelay(tabId, ms, sessionId = undefined, aside = false) {
   await sendCdp(tabId, "Runtime.evaluate", params, sessionId, aside);
 }
 
+// The pauses between looks at a page for something that is still to come. One is over as soon as the
+// page changes, as its own counter tells (see domChangesFn), so what a script puts there is seen at
+// once; what only a style sheet or the clock brings about is seen by the look at the end of the pause.
+class PausesUntilChange {
+  constructor(tab) {
+    this.tab = tab;
+    // Where the counter of each document stood when it last ended a pause. A change that comes while
+    // the page is looked at ends the next pause.
+    this.seen = new Map();
+    this.rest = WAIT_REST_MS;
+  }
+
+  // Pause for @p ms, or until one of the documents @p places has changed. The first of them keeps the
+  // time, and what goes wrong with it goes wrong with the pause; another only has no say then.
+  async next(ms, places, aside = false) {
+    const wait = Math.max(0, Math.round(ms));
+    const [first, ...others] = places;
+    const { key, total, changed } = await Promise.race([
+      this.ask(first, wait, aside),
+      ...others.map(
+        (place) =>
+          new Promise((resolve) => {
+            this.ask(place, wait, true).then(
+              (told) => (told.changed ? resolve(told) : undefined),
+              () => {},
+            );
+          }),
+      ),
+    ]);
+    // Of the others it is not noted what they say later: they have not been looked at since.
+    if (Number.isFinite(total)) {
+      this.seen.set(key, total);
+    }
+    this.rest = changed ? Math.min(2 * this.rest, wait) : WAIT_REST_MS;
+  }
+
+  async ask({ sessionId = "", frameId = "" }, wait, aside) {
+    const session = sessionId || "";
+    const context = [...this.tab.contexts.values()].find(
+      (each) =>
+        each.main && each.frameId === frameId && each.sessionId === session,
+    );
+    const key = session + " " + (context ? context.id : "");
+    const args = [wait, Math.min(this.rest, wait), this.seen.get(key) ?? null];
+    const res = await sendCdp(
+      this.tab.id,
+      "Runtime.evaluate",
+      {
+        expression: `(${awaitChangeFn.toString()})(${JSON.stringify(args).slice(1, -1)})`,
+        awaitPromise: true,
+        returnByValue: true,
+        timeout: wait + PAGE_DELAY_GRACE_MS, // as pageDelay has it
+        ...(context ? { contextId: context.id } : {}),
+      },
+      session || null,
+      aside,
+    );
+    const said = (res && res.result && res.result.value) || {};
+    return { key, total: said.total, changed: said.changed === true };
+  }
+}
+
 // The same by this worker's own clock, for when no page's can be relied on.
 function delay(ms) {
   return new Promise((resolve) => {
@@ -14454,6 +14560,7 @@ async function framesContainText(tab, tabId, cond, policy) {
   const { frames, mute } = await framesInPage(tab, policy);
   const silent = [...mute];
   cond.silent = silent;
+  cond.answered = [];
   for (let at = 0; at < frames.length; at += MAX_ASKED_FRAMES) {
     const some = frames.slice(at, at + MAX_ASKED_FRAMES);
     const looks = await Promise.all(
@@ -14463,7 +14570,9 @@ async function framesContainText(tab, tabId, cond, policy) {
       cond.silent = [];
       return true;
     }
-    silent.push(...some.filter((_frame, i) => looks[i].value === undefined));
+    const said = (_frame, i) => looks[i].value !== undefined;
+    cond.answered.push(...some.filter(said));
+    silent.push(...some.filter((frame, i) => !said(frame, i)));
   }
   if (cond.absent && (await shownFrames(tab, silent, policy)).length > 0) {
     throw transientReadError("A frame in the page did not say what it holds.");
@@ -14796,6 +14905,8 @@ async function evaluateWaitCondition(
 // same round-trip.
 // How long past its own end a wait still gives the page to answer the question it was just asked.
 const WAIT_ANSWER_GRACE_MS = 1000;
+// The longest of the pauses a server may ask for between two searches.
+const MAX_PAUSE_MS = 1000;
 const FRAME_BUSY_TEXT =
   "The frame does not answer: a script of its own may be keeping it busy.";
 
@@ -14924,6 +15035,7 @@ async function handleWaitFor(session, tabId, args) {
   };
   let untimed = 0;
   let pollAttempt = 0;
+  const pauses = new PausesUntilChange(tab);
   for (;;) {
     if (command.over) {
       throw new Error(
@@ -15005,24 +15117,27 @@ async function handleWaitFor(session, tabId, args) {
     if (inFrame) {
       // By the frame's clock, as the page's is below, or by ours when the frame is busy. The page around
       // it may be busy while the frame is not.
-      const { sessionId, child } = frameTarget;
+      const { child } = frameTarget;
       let ended = false;
       const ours = delay(pause).then(() => {
         ended = true;
       });
-      const by = (process) => pageDelay(tabId, pause, process, true);
       await (child && child.unanswered
         ? ours
         : Promise.race([
-            by(sessionId || null)
-              .catch(() => (ended ? ours : by(null)))
+            pauses
+              .next(pause, [frameTarget], true)
+              .catch(() => (ended ? ours : pageDelay(tabId, pause, null, true)))
               .catch(() => ours),
             ours,
           ]));
       continue;
     }
     try {
-      await heard(pageDelay(tabId, pause).then(() => true));
+      // The page, and the frames that were looked into. One that did not answer is left alone.
+      const frames = conditions.flatMap((cond) => cond.answered || []);
+      const watched = frames.length > MAX_WATCHED_FRAMES ? [] : frames;
+      await heard(pauses.next(pause, [{}, ...watched]));
       untimed = 0;
     } catch (error) {
       untimed += 1;

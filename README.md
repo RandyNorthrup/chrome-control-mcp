@@ -344,7 +344,7 @@ releases leave alone. The live suites drive an isolated Chrome for Testing 159:
 | ----------------------------------------------------------------------------------------------------------------------------- | ------------------------------- |
 | ctest suites -- MSVC, GCC and Clang, warnings as errors                                                                       | Windows 39/39, Linux 38/38      |
 | `clang-tidy`, exhaustive `cppcheck`, Semgrep, ASan + UBSan, TSan                                                              | clean                           |
-| Extension and tooling unit tests                                                                                              | 644/644                         |
+| Extension and tooling unit tests                                                                                              | 648/648                         |
 | Full live browser suite: 53 of the 58 tools; clipboard, release and updates have suites of their own                          | 213/213                         |
 | Page truth: what a reply says against what the page received                                                                  | 45/45                           |
 | Frames: content, input, waits, console and network of same-site and cross-site iframes, and what the origin policy keeps back | 140/140                         |

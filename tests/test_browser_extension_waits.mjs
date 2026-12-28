@@ -614,6 +614,110 @@ test("a wait for words looks in every frame the policy allows, and no further", 
   );
 });
 
+// Chrome lets a worker's timers in a tab nobody looks at run late, by seconds, and not those of the page.
+const lateTimers = (late) => ({
+  setTimeout: (run, ms, ...rest) =>
+    setTimeout(run, late() && ms > 0 ? Math.max(ms, 3000) : ms, ...rest),
+});
+
+test("a wait looks again as soon as a document it looks in has changed", async () => {
+  // By either clock a pause takes three seconds or more here: what ends it sooner is the change.
+  const wait = async (id, args) => {
+    let late = false;
+    const { tool, docs } = await open(shop(), {
+      globals: lateTimers(() => late),
+    });
+    for (const doc of docs) {
+      doc.lasting = 3000;
+    }
+    late = true;
+    setTimeout(() => {
+      byId(docs, id).says = "Signed in";
+      byId(docs, id).changes += 1;
+    }, 100);
+    const began = Date.now();
+    const got = await tool("waitFor", {
+      text: "Signed in",
+      timeout_ms: 20000,
+      ...args,
+    });
+    assert.equal(got.satisfied, true, id);
+    const took = Date.now() - began;
+    assert.ok(took < 2500, `${id} ${JSON.stringify(args)}: ${took} ms`);
+  };
+  await sideBySide(
+    [
+      ["MAIN", {}],
+      ["NEAR", {}],
+      ["OTHER", {}],
+      ["NEAR", { frame_id: "NEAR" }],
+      ["OTHER", { frame_id: "OTHER" }],
+    ],
+    ([id, args]) => wait(id, args),
+  );
+});
+
+test("a search made again first gives the page time to change", async () => {
+  const search = { query: "Done", include_frames: true };
+  const { tool, docs, calls } = await open(shop());
+  const pausesIn = () =>
+    calls.cdp.filter(({ params }) => params && params.awaitPromise).length;
+  // The first one does not wait for anything.
+  calls.cdp.length = 0;
+  assert.equal((await tool("snapshot", search)).paused, undefined);
+  assert.equal(pausesIn(), 0);
+  const again = async (args = {}) => {
+    const began = Date.now();
+    const got = await tool("snapshot", { ...search, pause_ms: 400, ...args });
+    return { ...got, took: Date.now() - began };
+  };
+  // Nothing changes: the whole of the time it was given.
+  let got = await again();
+  assert.equal(got.paused, true);
+  assert.ok(got.took >= 395, `${got.took} ms`);
+  // Something does, on the page or in a frame that is searched along with it.
+  for (const [id, args] of [
+    ["MAIN", {}],
+    ["NEAR", {}],
+    ["OTHER", {}],
+    ["OTHER", { frame_id: "OTHER" }],
+  ]) {
+    setTimeout(() => {
+      byId(docs, id).changes += 1;
+    }, 60);
+    got = await again(args);
+    assert.equal(got.paused, true, id);
+    assert.ok(got.took >= 55 && got.took < 350, `${id}: ${got.took} ms`);
+  }
+  // What changed while the page was being searched is not waited for once more.
+  byId(docs, "MAIN").changes += 1;
+  got = await again();
+  assert.ok(got.took < 350, `${got.took} ms`);
+  // A page that cannot say is searched at once, and the server told to do the waiting.
+  byId(docs, "MAIN").restless = true;
+  got = await again();
+  assert.equal(got.paused, undefined);
+  assert.ok(got.nodes.length > 0 && got.took < 350, `${got.took} ms`);
+});
+
+test("a page that never stops changing is not looked at more often for it", async () => {
+  const looksAt = async (changing) => {
+    const { tool, docs, asked } = await open(shop());
+    const main = byId(docs, "MAIN");
+    const timer = setInterval(() => {
+      main.changes += changing ? 1 : 0;
+    }, 4);
+    asked.length = 0;
+    await tool("waitFor", { text: "Nowhere", timeout_ms: 2000 });
+    clearInterval(timer);
+    return asked.filter(([at, what]) => at === "MAIN" && /matched/.test(what))
+      .length;
+  };
+  const [still, changing] = await Promise.all([looksAt(false), looksAt(true)]);
+  assert.ok(still >= 8, `${still} looks`);
+  assert.ok(changing <= still + 5, `${changing} looks, and ${still} at rest`);
+});
+
 test("text is not gone while a frame that may show it does not say", async () => {
   await sideBySide(["hung", "fails"], async (how) => {
     const root = shop();
@@ -1312,12 +1416,6 @@ test("a wait in a frame of another site goes on while the page around it is busy
     assert.equal(got.satisfied, true);
     assert.ok(Date.now() - began < 1500);
   });
-});
-
-// Chrome lets a worker's timers run late there, by seconds, and not those of the page.
-const lateTimers = (late) => ({
-  setTimeout: (run, ms, ...rest) =>
-    setTimeout(run, late() && ms > 0 ? Math.max(ms, 3000) : ms, ...rest),
 });
 
 test("a wait in a frame keeps time in a tab nobody looks at", async () => {

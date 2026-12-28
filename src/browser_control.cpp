@@ -48,9 +48,10 @@ QString protocolMismatchGuidance() {
 // newer than it is, from a newer server.
 constexpr QLatin1StringView kUnknownCommandMarker{"Unknown command: "};
 
-// How long a target the page does not show is waited for, and how often the
-// page is looked at again meanwhile. An agent names a target from what it
-// expects the last action to bring up, which can take a moment to be drawn.
+// How long a target the page does not show is waited for, and how long the page
+// is left alone between looks at it, unless it changes. An agent names a target
+// from what it expects the last action to bring up, which can take a moment to
+// be drawn.
 constexpr std::chrono::milliseconds kTargetWait{3000};
 constexpr std::chrono::milliseconds kTargetPoll{150};
 
@@ -1048,11 +1049,14 @@ ToolResult BrowserControl::resolveTargets(quint64 id, const QString &name,
   }
   const auto deadline = Clock::now() + kTargetWait;
   ToolResult located;
+  std::chrono::milliseconds pause{0};
   for (;;) {
     Lacks lacks = Lacks::kNone;
-    ToolResult answer =
-        exchangeOnce(id, session_.beginLocate(targets.phrases, arguments),
-                     nullptr, true, lacks);
+    QJsonObject reply;
+    ToolResult answer = exchangeOnce(
+        id, session_.beginLocate(targets.phrases, arguments, pause), &reply,
+        true, lacks);
+    const bool paused = reply.value(browser::kPausedKey).toBool();
     // That a large page still has nothing of the name is learned from the few
     // elements it could be. The whole page is read once to say what comes
     // near, and at the end once more.
@@ -1070,7 +1074,12 @@ ToolResult BrowserControl::resolveTargets(quint64 id, const QString &name,
         Clock::now() >= deadline) {
       break;
     }
-    std::this_thread::sleep_for(kTargetPoll);
+    // The extension sees to the next pause, which ends once the page changes.
+    // One that has shown it cannot is older, and the pause is made here.
+    if (pause.count() > 0 && !paused) {
+      std::this_thread::sleep_for(kTargetPoll);
+    }
+    pause = kTargetPoll;
   }
   if (located.is_error) {
     return located;

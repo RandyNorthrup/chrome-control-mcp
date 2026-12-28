@@ -196,6 +196,7 @@ const EXPORTED = [
   "handleWindow",
   "handleClipboard",
   "handleDownload",
+  "awaitChangeFn",
   "domChangesFn",
   "KEY_DEFS",
   "scrollRoom",
@@ -5306,6 +5307,119 @@ test("Batch 4: open Shadow DOM piercing in pageReadFn, resolveFileInputFrom, and
   )(fakeWin, fakeChangesDoc, { now: () => 100 }, FakeObserver);
   assert.equal(observedTargets.includes(fakeChangesDoc), true);
   assert.equal(observedTargets.includes(existingShadow), true);
+});
+
+test("a pause in the page ends with the next change in it, and not before it has rested", async () => {
+  let now = 0;
+  let timers = [];
+  const pass = async (ms) => {
+    const until = now + ms;
+    for (;;) {
+      timers.sort((a, b) => a.at - b.at);
+      if (!timers.length || timers[0].at > until) {
+        now = until;
+        break;
+      }
+      const { at, run } = timers.shift();
+      now = at;
+      run();
+    }
+    await Promise.resolve();
+  };
+  const page = () => {
+    let changed = null;
+    const window = {};
+    const element = (style) => ({
+      id: "",
+      parentNode: null,
+      host: null,
+      style,
+    });
+    new Function(
+      "window",
+      "document",
+      "performance",
+      "MutationObserver",
+      `(${w.domChangesFn.toString()})();`,
+    )(window, { documentElement: null }, { now: () => now }, function (heard) {
+      changed = heard;
+      this.observe = () => {};
+    });
+    const text = { type: "characterData", target: element(null) };
+    return {
+      window,
+      write: () => changed([text]),
+      // An element shown by its style, which does not count as a change of the page.
+      show: () => {
+        const target = element({ display: "block" });
+        changed([{ type: "attributes", attributeName: "style", target }]);
+      },
+      // What the pause ended with, and after how long, once @p ms have passed.
+      pause: (...args) => {
+        const began = now;
+        const got = {};
+        new Function(
+          "window",
+          "setTimeout",
+          `return (${w.awaitChangeFn.toString()})(${JSON.stringify(args).slice(1, -1)});`,
+        )(window, (run, ms) => timers.push({ at: now + ms, run })).then(
+          (said) => Object.assign(got, said, { after: now - began }),
+        );
+        return got;
+      },
+    };
+  };
+  const p = page();
+  // Nothing changes: the whole of it.
+  let got = p.pause(200, 10, null);
+  await pass(199);
+  assert.deepEqual(got, {});
+  await pass(1);
+  assert.deepEqual(got, { total: 0, changed: false, after: 200 });
+  for (const change of [p.write, p.show]) {
+    // A change ends it, and one that came before it ends it once it has rested.
+    const { total } = got;
+    got = p.pause(200, 10, total);
+    await pass(60);
+    change();
+    await pass(0);
+    assert.deepEqual(got, { total: total + 1, changed: true, after: 60 });
+    got = p.pause(200, 40, total);
+    await pass(39);
+    assert.deepEqual(got, {});
+    await pass(1);
+    assert.deepEqual(got, { total: total + 1, changed: true, after: 40 });
+  }
+  // What the last pause was to be told of is not told to the next, nor kept.
+  timers = [];
+  const first = p.pause(1000, 0, 2);
+  const second = p.pause(1000, 0, 2);
+  await pass(0);
+  p.write();
+  await pass(0);
+  assert.deepEqual([first.changed, second.changed], [undefined, true]);
+  // A page that has no counter, or one of its own making, is given the whole of the time.
+  for (const own of [
+    undefined,
+    {},
+    { total: () => "?", changedSince: (_seen, tell) => tell() },
+  ]) {
+    timers = [];
+    const odd = page();
+    Object.defineProperty(odd, "window", { value: {} });
+    const got2 = {};
+    new Function(
+      "window",
+      "setTimeout",
+      `return (${w.awaitChangeFn.toString()})(50, 10, null);`,
+    )({ __chrome_control_mcp_changes__: own }, (run, ms) =>
+      timers.push({ at: now + ms, run }),
+    ).then((said) => Object.assign(got2, said));
+    await pass(49);
+    assert.deepEqual(got2, {});
+    await pass(1);
+    assert.deepEqual(got2, { total: null, changed: false });
+  }
 });
 
 test("browser_network says why a body is gone, and which request replaced it", async () => {

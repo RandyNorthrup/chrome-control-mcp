@@ -42,6 +42,7 @@ export function domChangesFn() {
     return false;
   };
   const state = { count: 0, styleCount: 0, last: performance.now() };
+  let told = null; // who is to hear of the next change (see awaitChangeFn)
   const lastStyleVis = new WeakMap();
   const observedRoots = new WeakSet();
   const obsOpts = {
@@ -122,6 +123,11 @@ export function domChangesFn() {
         state.count += counted;
         state.last = performance.now();
       }
+    }
+    if (told && told.seen !== state.count + state.styleCount) {
+      const { tell } = told;
+      told = null;
+      tell();
     }
   });
   observedRoots.add(document);
@@ -213,6 +219,16 @@ export function domChangesFn() {
   };
   Object.defineProperty(window, KEY, {
     value: Object.freeze({
+      total: () => state.count + state.styleCount,
+      // Call @p tell once there has been a change since the total was @p seen, which there may have
+      // been already. Only the last to ask is told.
+      changedSince(seen, tell) {
+        if (state.count + state.styleCount !== seen) {
+          tell();
+        } else {
+          told = { seen, tell };
+        }
+      },
       read(describe) {
         const el = focused();
         let focusId = 0;
@@ -236,6 +252,29 @@ export function domChangesFn() {
       },
     }),
     enumerable: false,
+  });
+}
+
+// In the page: wait @p ms, or until the page has changed since its counter stood at @p seen (null: since
+// now) if that is sooner, but @p rest at the least. The times are kept here and not by the counter,
+// which a page can put one of its own in the place of. Resolves to where the counter stands then, null for
+// want of one, and to whether that is somewhere else.
+export function awaitChangeFn(ms, rest, seen) {
+  const counter = window.__chrome_control_mcp_changes__;
+  const stands = () => {
+    const total = counter && counter.total ? Number(counter.total()) : NaN;
+    return Number.isFinite(total) ? total : null;
+  };
+  const from = seen === null ? stands() : seen;
+  return new Promise((resolve) => {
+    const end = () => {
+      const total = stands();
+      resolve({ total, changed: total !== from });
+    };
+    setTimeout(end, ms);
+    if (from !== null && counter && counter.changedSince) {
+      setTimeout(() => counter.changedSince(from, end), rest);
+    }
   });
 }
 
