@@ -509,7 +509,7 @@ try {
         console.error(
           `page ${seed} ${took.toFixed(0)} ms ${reason} ${name} ${JSON.stringify(args)} -> ${answer.text.slice(0, 100)}`.replace(
             /\n|\r/g,
-            " ",
+            "",
           ),
         );
       }
