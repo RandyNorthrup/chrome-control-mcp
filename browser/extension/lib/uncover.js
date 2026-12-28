@@ -8,35 +8,64 @@
 // they are, each held to the size it has, so that nothing else on the page moves. The page's own
 // elements and style sheets are not touched for it: an animation says it, and is taken back.
 
+import { ALWAYS_DRAWN } from "./constants.js";
+
 // Runs in the page, in a world of ours. With @p on, uncovers every part of the document that is put
-// off, and returns how many. Without it, puts them all back as they were.
-export function uncoverFn(on) {
+// off, and returns how many. Without it, puts them all back as they were, and answers once they are.
+// @p alwaysDrawn says which kinds of box are never put off.
+export function uncoverFn(on, alwaysDrawn) {
   const HELD = "__chrome_control_mcp_uncovered__";
   const HOLD_MS = 30000;
+  const FRAME_MS = 100;
   const putBack = () => {
-    for (const animation of globalThis[HELD] || []) {
+    const animations = globalThis[HELD] || [];
+    for (const animation of animations) {
       animation.cancel();
     }
     delete globalThis[HELD];
+    return animations.map(({ effect }) => effect.target);
   };
-  putBack();
+  const onScreen = (element) => {
+    const box = element.getBoundingClientRect();
+    return (
+      box.bottom > 0 &&
+      box.right > 0 &&
+      box.top < innerHeight &&
+      box.left < innerWidth
+    );
+  };
+  const uncovered = putBack();
   if (!on) {
-    return 0;
+    // One on the screen is empty until Chrome has drawn the next frame.
+    return document.hidden || !uncovered.some(onScreen)
+      ? 0
+      : new Promise((resolve) => {
+          setTimeout(resolve, FRAME_MS, 0);
+          requestAnimationFrame(() => setTimeout(resolve, 0, 0));
+        });
   }
+  const always = new RegExp(alwaysDrawn);
   // Whether it holds anything that is not drawn, and is there itself.
   const putsOff = (element) => {
     const { contentVisibility, display } = getComputedStyle(element);
+    const { shadowRoot } = element;
     if (
       contentVisibility !== "auto" ||
-      display === "inline" ||
+      always.test(display) ||
       !element.checkVisibility()
     ) {
       return false;
     }
-    const inner = [...(element.shadowRoot || element).children].find((child) =>
-      child.checkVisibility(),
-    );
-    return !inner || !inner.checkVisibility({ contentVisibilityAuto: true });
+    // Any element in it tells, but for one that has no box of its own. Of text alone nothing does.
+    const held = shadowRoot
+      ? shadowRoot.querySelectorAll("*")
+      : element.getElementsByTagName("*");
+    for (const inner of held) {
+      if (inner.checkVisibility()) {
+        return !inner.checkVisibility({ contentVisibilityAuto: true });
+      }
+    }
+    return true;
   };
   const parts = [];
   const look = (root) => {
@@ -86,4 +115,7 @@ export function uncoverFn(on) {
   return animations.length;
 }
 
-export const UNCOVER_SOURCE = uncoverFn.toString();
+// The same as text, to be run with @p on.
+export function uncoverSource(on) {
+  return `(${uncoverFn})(${on}, ${JSON.stringify(ALWAYS_DRAWN)})`;
+}

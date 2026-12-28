@@ -65,15 +65,19 @@ constexpr QLatin1StringView kLocateKey{"locate"};
 // whole page.
 constexpr QLatin1StringView kWordsKey{"words"};
 
-void setWords(QJsonObject &frame, const QVector<QStringList> &searches) {
-  QJsonArray words;
-  for (const QStringList &each : searches) {
-    words.append(QJsonArray::fromStringList(each));
+// And the names a search for targets sends beside them (targetNames).
+constexpr QLatin1StringView kNamesKey{"names"};
+
+void setLists(QJsonObject &frame, QLatin1StringView key,
+              const QVector<QStringList> &lists) {
+  QJsonArray all;
+  for (const QStringList &each : lists) {
+    all.append(QJsonArray::fromStringList(each));
   }
-  if (words.isEmpty()) {
-    frame.remove(kWordsKey);
+  if (all.isEmpty()) {
+    frame.remove(key);
   } else {
-    frame.insert(kWordsKey, words);
+    frame.insert(key, all);
   }
 }
 
@@ -87,8 +91,10 @@ BrowserBridgeSession::Incoming::Lacks lacking(const SnapshotView &view,
     return settles(view, query) ? Lacks::kNone : Lacks::kNotEnough;
   }
   Lacks lacks = Lacks::kNone;
-  for (const QJsonValue phrase : sent_args.value(kLocateKey).toArray()) {
-    switch (targetAnswer(view, phrase.toString())) {
+  const QJsonArray phrases = sent_args.value(kLocateKey).toArray();
+  for (qsizetype i = 0; i < phrases.size(); ++i) {
+    switch (
+        targetAnswer(view, phrases.at(i).toString(), view.exact.contains(i))) {
     case TargetAnswer::kFound:
       break;
     case TargetAnswer::kNone:
@@ -772,7 +778,7 @@ BrowserBridgeSession::beginCommand(const QString &tool,
     out.frame.insert(QStringLiteral("max_nodes"), kMaxSearchNodes);
     FindQuery query;
     (void)findQueryFrom(arguments, &query); // checked with the command
-    setWords(out.frame, searchWords(query));
+    setLists(out.frame, kWordsKey, searchWords(query));
     search_sent_ = arguments;
     search_args_ = arguments;
   }
@@ -830,7 +836,10 @@ BrowserBridgeSession::beginLocate(const QStringList &phrases,
     outstanding_args_ =
         QJsonObject{{kLocateKey, QJsonArray::fromStringList(phrases)}};
     search_args_ = outstanding_args_;
-    setWords(out.frame, targetWords(phrases));
+    const QVector<QStringList> words = targetWords(phrases);
+    setLists(out.frame, kWordsKey, words);
+    setLists(out.frame, kNamesKey,
+             words.isEmpty() ? words : targetNames(phrases));
   }
   return out;
 }

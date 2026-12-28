@@ -36,6 +36,10 @@ const QUESTIONS = 14;
 // Of the questions, the least that must have been answered the short way: a suite in which the long way
 // answers everything proves nothing.
 const LEAST_SHORT = 0.2;
+// On every third page the extension is told to look at this many places at most, so that it has to go
+// by whole names there: elsewhere that takes more elements of one name than such a page has.
+const FEW_PLACES = 3;
+const goesByNames = (seed) => seed % 3 === 0;
 // Enough for the extension to call the page large, and nothing to look at.
 const FILLER = 1600;
 const ROWS = 4000;
@@ -229,7 +233,11 @@ function pageOf(seed, apart, said = []) {
       () =>
         `<x-named data-name="${plain()}" ${more}>${rng.chance(0.5) ? text() : ""}</x-named>`,
       () => `<div hidden="until-found" ${more}>${inside(depth, 2)}</div>`,
-      () => `<div aria-owns="i${1 + rng.below(40)}" ${more}>${text()}</div>`,
+      // Not of something put off: Chrome itself takes a while to say whose that is.
+      () => {
+        const owns = `aria-owns="i${1 + rng.below(40)}"`;
+        return `<div ${puts ? "" : owns} ${more}>${text()}</div>`;
+      },
       () =>
         `<iframe srcdoc="<p>${escaped(rng.chance(0.5) ? plain() : "other")}</p>" width="${rng.of(["80", "1"])}" height="40" title="${plain()}"></iframe>`,
       () =>
@@ -271,12 +279,20 @@ function pageOf(seed, apart, said = []) {
   </script></body></html>`;
 }
 
-// What is asked of the page: half of it for what the page says somewhere.
+// What is asked of the page: half of it for what the page says somewhere, and where whole names are to
+// be gone by, all of it for one element of such a name.
 function questionsOf(seed) {
   const said = [];
   pageOf(seed, "", said);
   const rng = random(seed ^ 0x5bd1e995);
   const roles = ["button", "link", "field", "image", "heading", "option"];
+  if (goesByNames(seed)) {
+    return Array.from({ length: QUESTIONS }, () => {
+      const name = rng.of(said);
+      const target = rng.of([name, name, `the ${name}`, `"${name}"`]);
+      return ["browser_box", { target }];
+    });
+  }
   return Array.from({ length: QUESTIONS }, () => {
     const words = rng.chance(0.5)
       ? rng.of(said)
@@ -401,14 +417,26 @@ try {
   await inWorker(`(() => {
     globalThis.wholeReadings = 0;
     globalThis.scans = 0;
+    globalThis.byWholeName = 0;
+    globalThis.fewPlaces = false;
     const send = chrome.debugger.sendCommand.bind(chrome.debugger);
     chrome.debugger.sendCommand = (target, method, params) => {
       if (method === "DOMSnapshot.captureSnapshot" && !target.sessionId) globalThis.wholeReadings += 1;
       if (method === "DOM.performSearch") globalThis.scans += 1;
+      if (method === "Runtime.evaluate" && /"places":[0-9]+/.test(params.expression)) {
+        const expression = globalThis.fewPlaces
+          ? params.expression.replace(/"places":[0-9]+/, '"places":${FEW_PLACES}')
+          : params.expression;
+        return send(target, method, { ...params, expression }).then((reply) => {
+          if (/exactly[^0-9a-z]+[0-9]/.test(JSON.stringify(reply))) globalThis.byWholeName += 1;
+          return reply;
+        });
+      }
       return send(target, method, params);
     };
   })()`);
   const wholeReadings = () => inWorker("globalThis.wholeReadings");
+  const byWholeName = () => inWorker("globalThis.byWholeName");
   // Why the last search by words was given up, for whoever has to find out.
   const why = () =>
     inWorker(
@@ -427,6 +455,7 @@ try {
 
   let asked = 0;
   let short = 0;
+  let named = 0;
   const differing = [];
   for (let seed = first; seed < first + pages; seed += 1) {
     const url = `${site.at("app.localhost")}/page?${seed}`;
@@ -447,7 +476,7 @@ try {
       );
     };
     await inWorker(
-      "for (const s of sessions) for (const t of s.tabs.values()) t.unscannable = null",
+      `globalThis.fewPlaces = ${goesByNames(seed)}; for (const s of sessions) for (const t of s.tabs.values()) t.unscannable = null`,
     );
     const questions = process.env.LARGE_SEARCH_ASK
       ? JSON.parse(process.env.LARGE_SEARCH_ASK)
@@ -459,6 +488,7 @@ try {
       );
       await change();
       const before = await wholeReadings();
+      const namesBefore = await byWholeName();
       const started = performance.now();
       const answer = await tool(name, args);
       const took = performance.now() - started;
@@ -467,8 +497,10 @@ try {
         short: (await wholeReadings()) === before,
         stance: await stance(),
       });
+      const wholly = (await byWholeName()) > namesBefore;
+      named += answers.at(-1).short && wholly ? 1 : 0;
       const reason = answers.at(-1).short
-        ? "short"
+        ? `short${wholly ? ", by whole names" : ""}`
         : (await why()) || "unsettled";
       reasons.set(reason, (reasons.get(reason) || 0) + 1);
       if (process.env.LARGE_SEARCH_VERBOSE) {
@@ -510,6 +542,11 @@ try {
     "and those are enough of them to say so",
     `${short} of ${pages * QUESTIONS}`,
   );
+  check(
+    named > 0,
+    `${named} of them by whole names, on pages where too much has the words`,
+  );
+  await inWorker("globalThis.fewPlaces = false");
   console.log(`# ${JSON.stringify(Object.fromEntries(reasons))}`);
 
   // -- a page of twelve thousand elements ----------------------------------------------------------
@@ -529,12 +566,25 @@ try {
     "without the page being read whole",
     click.text,
   );
+  // Every one of these has its words in many others: 170 to 179, 1700 to 1799, and so on.
+  for (const target of ["Open invoice 17", "the Open invoice 40 button"]) {
+    const [number] = /\d+/.exec(target);
+    const reply = await tool("browser_click", { target });
+    await new Promise((resolve) => {
+      setTimeout(resolve, 300);
+    });
+    check(
+      site.pressed.at(-1) === number && (await wholeReadings()) === read,
+      `so is "${target}", whose words are in many other names`,
+      `${site.pressed.join()} / ${reply.text}`,
+    );
+  }
   const late = await tool("browser_click", { target: "Late arrival" });
   await new Promise((resolve) => {
     setTimeout(resolve, 300);
   });
   check(
-    site.pressed.join() === "3217,late",
+    site.pressed.at(-1) === "late",
     "and one that is not there yet is waited for",
     `${site.pressed.join()} / ${late.text}`,
   );

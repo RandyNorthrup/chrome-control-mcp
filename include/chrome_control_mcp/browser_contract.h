@@ -112,6 +112,8 @@ inline constexpr int kMaxSearchNodes = 50'000;
 /// `partial` is whether the capture holds only the elements whose names can
 /// have the words of searchWords(), with what is around them: enough for that
 /// search when settles() or targetAnswer() says so, and for nothing else.
+/// `exact` lists the searches, by their place in the call, for which it holds
+/// only the elements called what targetNames() says and no more.
 struct SnapshotView {
   QString url;
   QString title;
@@ -126,6 +128,7 @@ struct SnapshotView {
   bool positions{false};
   bool truncated{false};
   bool partial{false};
+  QVector<qsizetype> exact;
 };
 
 /// What part of a snapshot to show: the subtree under `ref`, `depth` levels
@@ -219,14 +222,21 @@ struct TargetPhrases {
 /// The same for the elements @p phrases name (resolveTarget).
 [[nodiscard]] QVector<QStringList> targetWords(const QStringList &phrases);
 
+/// The names that would each settle, whatever else has some of the words, which
+/// element the phrase at the same place in @p phrases means. Each is a list:
+/// the name, and after it what no name on the page may have in it for that to
+/// hold; or nothing, for a phrase that gives no name.
+[[nodiscard]] QVector<QStringList> targetNames(const QStringList &phrases);
+
 /// Whether a `partial` @p view answers @p query as the whole page would.
 [[nodiscard]] bool settles(const SnapshotView &view, const FindQuery &query);
 
 /// What a `partial` view says of the element a phrase names: which one it is,
-/// that the page has none, or not enough to tell.
+/// that the page has none, or not enough to tell. @p exact is whether the view
+/// has only the elements called what targetNames() says.
 enum class TargetAnswer : std::uint8_t { kFound, kNone, kUnsure };
 [[nodiscard]] TargetAnswer targetAnswer(const SnapshotView &view,
-                                        const QString &phrase);
+                                        const QString &phrase, bool exact);
 
 /// The one element @p phrase names in @p view, matched as browser_find's
 /// `query` matches. Empty with @p error set when nothing matches well enough,

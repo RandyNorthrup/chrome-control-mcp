@@ -11,6 +11,7 @@
 // them all it says why, and the whole page is read as before.
 
 import {
+  ALWAYS_DRAWN,
   MIN_INLINE_FRAME_PX,
   POINTER_HANDLER_ATTRS,
   PRESENCE_IDS,
@@ -31,13 +32,16 @@ export const NAME_SCAN_LIMITS = {
   // What it says of words in a part that is not drawn before it is scrolled near (see uncover.js).
   later: "a part that is not drawn yet",
   minFrame: MIN_INLINE_FRAME_PX,
+  alwaysDrawn: ALWAYS_DRAWN,
   styles: SNAPSHOT_STYLES,
   handlers: [...POINTER_HANDLER_ATTRS],
   ours: PRESENCE_IDS,
 };
 
-// Runs in the page, in a world of ours. @p phrases are the searches, each a list of words that a name
-// must hold every one of. Returns { facts, nodes }: `facts` as JSON, and the nodes it describes, whose
+// Runs in the page, in a world of ours. @p phrases are the searches: { words, name, unless }, where a
+// name must hold every one of `words`. Where too many do, the elements called `name` and no more are
+// enough for a search that says so, unless something on the page says `unless`; `exactly` lists the
+// searches this was done for. Returns { facts, nodes }: `facts` as JSON, and the nodes it describes, whose
 // ids Chrome adds on the way out. `facts` is one of
 //   { small, elements }          the page is not a large one
 //   { why, elements }            it cannot vouch for having found every place
@@ -273,8 +277,17 @@ export function nameScanFn(phrases, limits, within) {
 
   // -- the look -------------------------------------------------------------------------------
 
-  const wanted = phrases.map((words) => [...new Set(words.map(key))]);
-  const words = [...new Set(wanted.flat())];
+  const wanted = phrases.map((phrase) => [...new Set(phrase.words.map(key))]);
+  const called = phrases.map(({ name, unless }) => ({
+    name: key(name || ""),
+    unless: key(unless || ""),
+  }));
+  const words = [
+    ...new Set([
+      ...wanted.flat(),
+      ...called.map(({ unless }) => unless).filter((said) => said !== ""),
+    ]),
+  ];
   if (words.length === 0 || wanted.some((each) => each.includes(""))) {
     return answer({ why: "no words" });
   }
@@ -293,24 +306,21 @@ export function nameScanFn(phrases, limits, within) {
     }
     return indexes.get(element);
   };
-  // Which nodes hold a word themselves.
-  const holders = new Map(words.map((word) => [word, []]));
+  // What the attributes and values of the nodes say, each as [text, node].
+  const heard = [];
   const hear = (text, at) => {
     const said = key(text);
     if (said) {
-      for (const word of words) {
-        if (said.includes(word)) {
-          holders.get(word).push(at);
-        }
-      }
+      heard.push([said, at]);
     }
   };
   // A word can be written across several elements. So the text is looked through in one piece: as it
-  // is written, and as it is read out, where a label takes the place of what it labels.
+  // is written, and as it is read out, where a label takes the place of what it labels, and that is a
+  // piece of its own.
   const texts = [];
   const stream = () => ({ parts: [], owners: [], made: [] });
   const written = stream();
-  const spoken = stream();
+  const spoken = [stream()];
   const add = (into, text, at, made) => {
     into.parts.push(text);
     into.owners.push(at);
@@ -535,7 +545,7 @@ export function nameScanFn(phrases, limits, within) {
         const text = texts.push(node.data) - 1;
         add(written, text, at, false);
         if (aloud) {
-          add(spoken, text, at, false);
+          add(aloud, text, at, false);
         }
       }
       return;
@@ -572,7 +582,7 @@ export function nameScanFn(phrases, limits, within) {
       } else if (name === "aria-owns") {
         references.push([at, named(node, name, "ariaOwnsElements")]);
       } else if (name === "aria-hidden") {
-        readOut = readOut && node.getAttribute(name) !== "true";
+        readOut = node.getAttribute(name) === "true" ? null : readOut;
       }
     }
     if (space === HTML) {
@@ -610,19 +620,20 @@ export function nameScanFn(phrases, limits, within) {
       if (said) {
         const text = texts.push(said) - 1;
         add(written, text, at, true);
-        if (readOut) {
-          add(spoken, text, at, true);
+        if (inside) {
+          add(inside, text, at, true);
         }
       }
     };
+    let inside = readOut;
+    if (readOut && key(label) !== "") {
+      add(readOut, texts.push(label) - 1, at, false);
+      inside = stream();
+      spoken.push(inside);
+    }
     if (styled) {
       put("::before");
     }
-    const labelled = label !== "" && key(label) !== "";
-    if (labelled && readOut) {
-      add(spoken, texts.push(label) - 1, at, false);
-    }
-    const inside = readOut && !labelled;
     const given = tag === "slot" ? node.assignedNodes() : [];
     if (given.length > 0) {
       for (const child of given) {
@@ -684,25 +695,41 @@ export function nameScanFn(phrases, limits, within) {
   //
   // Its text is taken five times over, for whether Chrome passes over a part depends on who asks: once
   // all of it, and with labels in the place of what they label, once each with and without what
-  // aria-hidden and what is not shown.
+  // aria-hidden and what is not shown. Texts that are not as @p fits says are left out.
+  const ANY = () => true;
   const ALL = 0;
   const WAYS = [ALL, 1, 2, 3, 4];
   const passesHidden = (way) => way < 3;
   const passesUnseen = (way) => way % 2 === 1;
   const lent = new Map();
-  const lends = (start) => {
+  const lends = (start, fits = ANY) => {
     if (!start) {
       return { said: [], tells: [] };
     }
-    if (lent.has(start)) {
-      return lent.get(start);
+    if (!lent.has(fits)) {
+      lent.set(fits, new Map());
+    }
+    const known = lent.get(fits);
+    if (known.has(start)) {
+      return known.get(start);
     }
     const said = [];
     const tells = [];
     const taken = WAYS.map(() => "");
-    const put = (text, ways) => {
+    const putAny = (text, ways) => {
       for (const way of ways) {
         taken[way] += text;
+      }
+    };
+    const put = (text, ways) => {
+      if (fits === ANY || fits(key(text))) {
+        putAny(text, ways);
+      }
+    };
+    const say = (text) => {
+      const told = key(text);
+      if (fits(told)) {
+        said.push(told);
       }
     };
     // What it takes in from elsewhere in the page, once.
@@ -729,7 +756,7 @@ export function nameScanFn(phrases, limits, within) {
       for (const name of element.getAttributeNames()) {
         if (SAID.has(name)) {
           const value = element.getAttribute(name);
-          said.push(key(value));
+          say(value);
           label = name === "aria-label" || name === "alt" ? value : label;
         } else if (name === "aria-labelledby" && deep) {
           follow(named(element, name, "ariaLabelledByElements"), false);
@@ -747,7 +774,7 @@ export function nameScanFn(phrases, limits, within) {
         (element.localName === "input" && element.type !== "password") ||
         element.localName === "textarea"
       ) {
-        said.push(key(element.value));
+        say(element.value);
         put(element.value, around);
       }
       const { display, visibility } = getComputedStyle(element);
@@ -769,37 +796,40 @@ export function nameScanFn(phrases, limits, within) {
       const seen = inner.filter(
         (way) => way === ALL || visibility === "visible" || passesUnseen(way),
       );
-      put(generated(element, "::before"), seen);
+      putAny(generated(element, "::before"), seen);
       for (const held of [element.shadowRoot, element]) {
         for (const node of held ? held.childNodes : []) {
           gatherAll([node], deep, node.nodeType === TEXT ? seen : inner);
         }
       }
-      put(generated(element, "::after"), seen);
+      putAny(generated(element, "::after"), seen);
     };
     gatherAll(start.nodeType === 1 ? [start] : start.childNodes, true, WAYS);
     const all = { said: [...said, ...taken.map(key)], tells };
-    lent.set(start, all);
+    known.set(start, all);
     return all;
   };
 
-  const lookThrough = (heard, said) => {
+  // Adds to @p holders where the words are in the text of a stream. One that is not as @p fits says
+  // stands between those beside it, and holds none.
+  const lookThrough = (holders, taken, said, fits) => {
+    const BETWEEN = "\u0001";
     const starts = [];
     const owners = [];
     const made = [];
     const parts = [];
     let size = 0;
-    heard.parts.forEach((part, i) => {
+    taken.parts.forEach((part, i) => {
       if (said[part]) {
+        const counts = taken.made[i] || fits(said[part]);
         starts.push(size);
-        owners.push(heard.owners[i]);
-        made.push(heard.made[i]);
-        size += parts[parts.push(said[part]) - 1].length;
+        owners.push(taken.owners[i]);
+        made.push(taken.made[i]);
+        size += parts[parts.push(counts ? said[part] : BETWEEN) - 1].length;
       }
     });
     const text = parts.join("");
-    for (const word of words) {
-      const found = holders.get(word);
+    for (const [word, found] of holders) {
       for (
         let from = text.indexOf(word);
         from >= 0;
@@ -828,11 +858,12 @@ export function nameScanFn(phrases, limits, within) {
   const HIDDEN = 2;
   const LATER = 3;
   const shows = new Map([[document, DRAWN]]);
+  const always = new RegExp(limits.alwaysDrawn);
   const drawnIn = (element) => {
     const { contentVisibility, display } = getComputedStyle(element);
     if (
       contentVisibility === "visible" ||
-      display === "inline" ||
+      always.test(display) ||
       !element.checkVisibility()
     ) {
       return DRAWN;
@@ -885,10 +916,67 @@ export function nameScanFn(phrases, limits, within) {
       ),
     );
 
-  // The smallest nodes that hold every word of a search, themselves or in what they hold. Any
-  // element whose name has the words is one of these, or around one.
-  const placesOf = (each) => {
-    const lists = each.map((word) => holders.get(word));
+  // The nodes that hold each of @p sought themselves, in order. @p fits says which texts count: a name
+  // that is a certain one and no more has no text in it that is not in that.
+  let keyed = null;
+  const holdersOf = (sought, fits) => {
+    const holders = new Map(sought.map((word) => [word, []]));
+    for (const [said, at] of heard) {
+      if (fits(said)) {
+        for (const [word, list] of holders) {
+          if (said.includes(word)) {
+            list.push(at);
+          }
+        }
+      }
+    }
+    // Which number an item has is not told to the page. So it may be any that the list goes up to.
+    const highest = numberedItems.length + highestStart;
+    for (const [word, list] of holders) {
+      const numbers = {
+        decimal: /^\d+$/.test(word) && Number(word) <= highest,
+        roman: /^[ivxlcdm]+$/.test(word),
+        letters: /^[a-z]{1,3}$/.test(word),
+        others: word.length <= 6,
+      };
+      for (const [at, style] of numberedItems) {
+        const kind =
+          (/^decimal/.test(style) && "decimal") ||
+          (/^(?:lower|upper)-roman$/.test(style) && "roman") ||
+          (/^(?:lower|upper)-(?:alpha|latin)$/.test(style) && "letters") ||
+          "others";
+        if (numbers[kind]) {
+          list.push(at);
+          drawn.add(at);
+        }
+      }
+    }
+    for (const [at, others] of references) {
+      for (const lender of others) {
+        const { said } = lends(lender, fits);
+        for (const [word, list] of holders) {
+          if (said.some((text) => text.includes(word))) {
+            list.push(at);
+            lenders.set(at, [...(lenders.get(at) || []), lender]);
+          }
+        }
+      }
+    }
+    keyed ||= keys(texts);
+    lookThrough(holders, written, keyed, fits);
+    for (const piece of spoken) {
+      lookThrough(holders, piece, keyed, fits);
+    }
+    for (const list of holders.values()) {
+      list.sort((a, b) => a - b);
+    }
+    return holders;
+  };
+
+  // The smallest nodes that hold every word of a search, themselves or in what they hold, given the
+  // holders of each. Any element whose name has the words is one of these, or around one. Null when
+  // there are too many.
+  const placesOf = (lists) => {
     const rarest = lists.reduce((a, b) => (b.length < a.length ? b : a));
     const smallest = new Set();
     if (rarest.length === 0) {
@@ -909,7 +997,7 @@ export function nameScanFn(phrases, limits, within) {
       }
       smallest.add(at);
       if (smallest.size > 4 * limits.places) {
-        giveUp("too many places");
+        return null;
       }
     }
     const sorted = [...smallest].sort((a, b) => a - b);
@@ -919,27 +1007,22 @@ export function nameScanFn(phrases, limits, within) {
       }
     });
     if (smallest.size > limits.places) {
-      giveUp("too many places");
+      return null;
     }
     // What is hidden holds nothing. That is seldom, so it is asked of these alone, and all are looked
     // for again where one is only there for that.
     for (const at of smallest) {
       for (const list of lists) {
-        const heard = list.slice(
-          firstFrom(list, at),
-          firstFrom(list, ends[at]),
-        );
-        if (heard.some(later)) {
+        const here = list.slice(firstFrom(list, at), firstFrom(list, ends[at]));
+        if (here.some(later)) {
           giveUp(limits.later);
         }
-        if (heard.every((holder) => stateOf(holder) === HIDDEN)) {
-          for (const [word, all] of holders) {
-            holders.set(
-              word,
+        if (here.every((holder) => stateOf(holder) === HIDDEN)) {
+          return placesOf(
+            lists.map((all) =>
               all.filter((holder) => stateOf(holder) !== HIDDEN),
-            );
-          }
-          return placesOf(each);
+            ),
+          );
         }
       }
     }
@@ -955,29 +1038,8 @@ export function nameScanFn(phrases, limits, within) {
         saying.add(element);
       }
     }
-    visit(document.documentElement, 0, true, true);
+    visit(document.documentElement, 0, true, spoken[0]);
     ends[0] = nodes.length;
-    // Which number an item has is not told to the page. So it may be any that the list goes up to.
-    const highest = numberedItems.length + highestStart;
-    for (const word of words) {
-      const numbers = {
-        decimal: /^\d+$/.test(word) && Number(word) <= highest,
-        roman: /^[ivxlcdm]+$/.test(word),
-        letters: /^[a-z]{1,3}$/.test(word),
-        others: word.length <= 6,
-      };
-      for (const [at, style] of numberedItems) {
-        const kind =
-          (/^decimal/.test(style) && "decimal") ||
-          (/^(?:lower|upper)-roman$/.test(style) && "roman") ||
-          (/^(?:lower|upper)-(?:alpha|latin)$/.test(style) && "letters") ||
-          "others";
-        if (numbers[kind]) {
-          holders.get(word).push(at);
-          drawn.add(at);
-        }
-      }
-    }
     for (const root of roots) {
       for (const label of root.querySelectorAll("label")) {
         const at = label.control ? indexOf(label.control) : undefined;
@@ -988,24 +1050,30 @@ export function nameScanFn(phrases, limits, within) {
     }
     for (const [at, others] of references) {
       for (const lender of others) {
-        const { said, tells } = lends(lender);
-        if (tells.some((element) => element !== nodes[at])) {
+        if (lends(lender).tells.some((element) => element !== nodes[at])) {
           tell(at);
-        }
-        for (const word of words) {
-          if (said.some((text) => text.includes(word))) {
-            holders.get(word).push(at);
-            lenders.set(at, [...(lenders.get(at) || []), lender]);
-          }
         }
       }
     }
-    const keyed = keys(texts);
-    lookThrough(written, keyed);
-    lookThrough(spoken, keyed);
-    for (const list of holders.values()) {
-      list.sort((a, b) => a - b);
-    }
+    const holders = holdersOf(words, ANY);
+    const exactly = [];
+    const lookFor = (each, i) => {
+      const found = placesOf(each.map((word) => holders.get(word)));
+      if (found) {
+        return found;
+      }
+      const { name, unless } = called[i];
+      const alone =
+        name !== "" && (unless === "" || holders.get(unless).length === 0);
+      const those =
+        alone &&
+        placesOf([...holdersOf(each, (said) => name.includes(said)).values()]);
+      if (!those || those.size === 0) {
+        giveUp("too many places");
+      }
+      exactly.push(i);
+      return those;
+    };
 
     const want = new Set();
     const withHolders = (from) => {
@@ -1014,8 +1082,8 @@ export function nameScanFn(phrases, limits, within) {
       }
     };
     let places = 0;
-    for (const each of wanted) {
-      for (const place of placesOf(each)) {
+    for (const found of wanted.map(lookFor)) {
+      for (const place of found) {
         places += 1;
         withHolders(place);
         let top = place;
@@ -1074,14 +1142,14 @@ export function nameScanFn(phrases, limits, within) {
       for (const element of root.querySelectorAll(
         "input[type=file i],audio,video,iframe,frame",
       )) {
-        const called = [
+        const names = [
           element.localName,
           "file input",
           ...["aria-label", "title", "name", "id", "src"].map(
             (name) => element.getAttribute(name) || "",
           ),
         ].map(key);
-        if (holdsPhrase(called)) {
+        if (holdsPhrase(names)) {
           const at = indexOf(element);
           if (at === undefined) {
             outside.push(element);
@@ -1104,7 +1172,7 @@ export function nameScanFn(phrases, limits, within) {
       apart,
       held,
       later,
-      more: { counted, places, spriteElsewhere },
+      more: { counted, places, spriteElsewhere, exactly },
     };
     const result = describe(scan);
     globalThis[HELD] = scan;

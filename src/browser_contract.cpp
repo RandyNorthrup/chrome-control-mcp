@@ -5492,6 +5492,9 @@ SnapshotView renderSnapshot(const QJsonObject &capture,
                           kMaxFrameIdChars);
   view.positions = capture.value(QStringLiteral("viewport")).isObject();
   view.partial = capture.value(QStringLiteral("partial")).toBool();
+  for (const QJsonValue at : capture.value(QStringLiteral("exact")).toArray()) {
+    view.exact.append(at.toInt(-1));
+  }
 
   // A ref names a NODE, not a position. The outline is rebuilt on every
   // snapshot, and numbering purely by document order means an element that
@@ -6420,6 +6423,32 @@ QVector<QStringList> targetWords(const QStringList &phrases) {
   return phrases.isEmpty() ? QVector<QStringList>{} : searchWords(query);
 }
 
+QVector<QStringList> targetNames(const QStringList &phrases) {
+  // What findMatches() compares names with.
+  const auto nameIn = [](const QString &phrase) -> QStringList {
+    const QString needle = normalized(phrase);
+    if (needle.size() >= kMaxNameChars) {
+      return {}; // names are cut there
+    }
+    if (const std::optional<QuotedName> quoted = quotedName(needle)) {
+      return {quoted->name};
+    }
+    QStringList words = phraseFrom(needle, false).words;
+    const QString said = words.join(QLatin1Char(' '));
+    if (words.isEmpty() || words.first() != QLatin1String("the")) {
+      return said.isEmpty() ? QStringList{} : QStringList{said};
+    }
+    words.removeFirst();
+    return words.isEmpty() ? QStringList{}
+                           : QStringList{words.join(QLatin1Char(' ')), said};
+  };
+  QVector<QStringList> names;
+  names.reserve(phrases.size());
+  std::transform(phrases.cbegin(), phrases.cend(), std::back_inserter(names),
+                 nameIn);
+  return names;
+}
+
 namespace {
 
 bool settlesOne(const SnapshotView &view, const FindQuery &query) {
@@ -6463,7 +6492,8 @@ bool settles(const SnapshotView &view, const FindQuery &query) {
                      });
 }
 
-TargetAnswer targetAnswer(const SnapshotView &view, const QString &phrase) {
+TargetAnswer targetAnswer(const SnapshotView &view, const QString &phrase,
+                          bool exact) {
   FindQuery query;
   query.text = phrase.trimmed();
   query.natural = true;
@@ -6471,12 +6501,15 @@ TargetAnswer targetAnswer(const SnapshotView &view, const QString &phrase) {
   if (found.needle.isEmpty() || !found.first_try) {
     return TargetAnswer::kUnsure;
   }
+  // An element called just what was asked for is meant before any other, so the
+  // others need not be here.
+  const int least = exact ? kScoreExact - 2 : kScoreHolds;
   if (std::none_of(found.matches.cbegin(), found.matches.cend(),
-                   [&view](const FindMatch &match) {
-                     return match.words >= kScoreHolds &&
+                   [&view, least](const FindMatch &match) {
+                     return match.words >= least &&
                             !view.lines.at(match.line).ref.isEmpty();
                    })) {
-    return TargetAnswer::kNone;
+    return exact ? TargetAnswer::kUnsure : TargetAnswer::kNone;
   }
   return resolveTarget(view, phrase, nullptr).isEmpty() ? TargetAnswer::kUnsure
                                                         : TargetAnswer::kFound;

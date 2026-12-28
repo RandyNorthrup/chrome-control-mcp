@@ -3,6 +3,7 @@
 // Pure accessibility-tree, DOMSnapshot geometry, actionability, and frame-omission analysis.
 
 import {
+  ALWAYS_DRAWN,
   AX_VALUE_MAX_CHARS,
   INTERACTABLE_ROLES,
   MAX_CAPTURE_NODES,
@@ -153,10 +154,14 @@ function foldedNodes(doc, strings) {
       closed.add(node);
     }
   });
+  const always = new RegExp(ALWAYS_DRAWN);
   const empty = new Set(
     nodeIndex.filter(
       (_node, i) =>
-        hidden >= 0 && styles[i] && styles[i][STYLE_DRAWN] === hidden,
+        hidden >= 0 &&
+        styles[i] &&
+        styles[i][STYLE_DRAWN] === hidden &&
+        !always.test(strings[styles[i][STYLE_DISPLAY]]),
     ),
   );
   const folded = new Set();
@@ -521,6 +526,7 @@ const STYLE_CLIP_PATH = SNAPSHOT_STYLES.indexOf("clip-path");
 const STYLE_OVERFLOW = SNAPSHOT_STYLES.indexOf("overflow-y");
 const STYLE_SCHEME = SNAPSHOT_STYLES.indexOf("color-scheme");
 const STYLE_DRAWN = SNAPSHOT_STYLES.indexOf("content-visibility");
+const STYLE_DISPLAY = SNAPSHOT_STYLES.indexOf("display");
 
 const DOM_TEXT_NODE = 3;
 const CLIPPED_AWAY =

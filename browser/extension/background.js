@@ -152,7 +152,7 @@ import {
   zoomCrop,
   zoomFactor,
 } from "./lib/png.js";
-import { UNCOVER_SOURCE } from "./lib/uncover.js";
+import { uncoverSource } from "./lib/uncover.js";
 import {
   NAME_SCAN_LIMITS,
   NAME_SCAN_SOURCE,
@@ -9348,9 +9348,10 @@ async function uncover(tab, sessionId, frames, on) {
         tab.id,
         "Runtime.evaluate",
         {
-          expression: `(${UNCOVER_SOURCE})(${on})`,
+          expression: uncoverSource(on),
           contextId,
           returnByValue: true,
+          awaitPromise: true,
         },
         sessionId,
       );
@@ -9940,9 +9941,12 @@ const CLICK_EVENTS = new Set(["click", "mousedown", "mouseup", "DOMActivate"]);
 // Says that the whole page has to be read, and why.
 class ReadWhole extends Error {}
 
-// The words of each search in a command, or null when it does not say them all.
+// What each search in a command is after, as nameScanFn() takes it, or null when the command does not
+// say so of them all: the words, and of a search for one element its name in full (args.names), which
+// is enough to go by where many elements have the words.
 function searchPhrases(args) {
   const given = args && args.words;
+  const names = (args && args.names) || [];
   if (
     !Array.isArray(given) ||
     given.length === 0 ||
@@ -9956,7 +9960,12 @@ function searchPhrases(args) {
       words.length > 0 &&
       words.every((word) => typeof word === "string" && word !== ""),
   );
-  return usable ? given : null;
+  return usable
+    ? given.map((words, i) => {
+        const [name, unless] = Array.isArray(names[i]) ? names[i] : [];
+        return { words, name, unless };
+      })
+    : null;
 }
 
 function rememberSize(tab, epoch, elements) {
@@ -10468,6 +10477,7 @@ async function namedReply(session, tab, args, got, page) {
     nodes: captured,
     truncated: records.truncated,
     partial: true,
+    exact: facts.exactly,
     ...inside,
     ...liveFrameIds(tab, page.frameTree),
     ...viewportFields(page.shown),
