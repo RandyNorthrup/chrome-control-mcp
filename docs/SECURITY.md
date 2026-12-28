@@ -156,6 +156,12 @@ place: no session of the user's is there to be misused.
 - The profile is in a folder only the user can enter and is deleted when the browser closes. One left by a
   server that was killed is deleted by the next to start; until then what was signed
   in to there is on the disk, as it is for any browser. Its password store is not the user's.
+- A `saved:<name>` browser keeps its profile, with the sign-ins in it, until it is deleted. That is in
+  `saved-browsers` in `CHROME_CONTROL_MCP_DATA_DIR`, or else in `ChromeControlMCP` in the user's data
+  directory (`%LOCALAPPDATA%`, `~/.local/share`, `~/Library/Application Support`), in a folder only the user
+  can enter. On Linux and macOS its cookies are not encrypted with a key of the user's keyring, so whoever can
+  read the user's files can read them. No tool shows an agent what is kept: it can open the browser and act
+  in it, under the same policies as anywhere.
 - It is a separate profile, not a sandbox around the browser: it runs as the user, on their network, and
   what it downloads goes to the user's downloads folder.
 

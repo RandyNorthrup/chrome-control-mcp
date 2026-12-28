@@ -43,11 +43,21 @@ using Clock = std::chrono::steady_clock;
 using std::chrono::milliseconds;
 
 constexpr QLatin1StringView kClean{"clean"};
+constexpr QLatin1StringView kSavedPrefix{"saved:"};
 constexpr QLatin1StringView kFolderPrefix{"clean-"};
+constexpr QLatin1StringView kSavedFolderPrefix{"saved-"};
 constexpr QLatin1StringView kLockSuffix{".lock"};
 
 // How long the browser gets to close by itself before it is ended.
 constexpr milliseconds kCloseGrace{3'000};
+// The same for one whose profile is kept, which it writes the last of then.
+constexpr milliseconds kSavedCloseGrace{10'000};
+// How often one is started on a profile that another browser may only just be
+// done with, and how long after each other.
+constexpr int kSavedStarts = 4;
+constexpr milliseconds kSavedStartPause{1'000};
+// How long a server that was killed may still count as running.
+constexpr milliseconds kSavedLockWait{3'000};
 // How long the last of its processes may go on writing to the profile.
 constexpr milliseconds kRemoveGrace{3'000};
 constexpr milliseconds kRemovePoll{100};
@@ -181,6 +191,17 @@ bool removeFolder(const QString &path) {
   }
 }
 
+// The note, beside a kept profile, of the program it is of.
+QString programNote(const QString &saved_in) {
+  return QDir(saved_in).filePath(QStringLiteral("browser.txt"));
+}
+
+QString savedFolderBase() {
+  const QString data = BrowserExtensionInstaller().config().data_dir;
+  return data.isEmpty() ? QString()
+                        : QDir(data).filePath(QStringLiteral("saved-browsers"));
+}
+
 bool isFolderName(const QString &name) {
   static const QRegularExpression kName(QRegularExpression::anchoredPattern(
       QStringLiteral("clean-[0-9]{1,10}-[0-9a-f]{16}")));
@@ -188,12 +209,14 @@ bool isFolderName(const QString &name) {
 }
 
 // Lock the file beside @p folder that its server holds for as long as it runs,
-// or null while another does. Whichever version of this program that server is
-// makes no difference, nor does what else got its process number since.
-std::unique_ptr<QLockFile> lockFolder(const QString &folder) {
+// or null while another does, and goes on to for @p wait. Whichever version of
+// this program that server is makes no difference, nor does what else got its
+// process number since.
+std::unique_ptr<QLockFile>
+lockFolder(const QString &folder, milliseconds wait = milliseconds::zero()) {
   auto lock = std::make_unique<QLockFile>(folder + kLockSuffix);
   lock->setStaleLockTime(milliseconds::zero()); // however old it is
-  return lock->tryLock() ? std::move(lock) : nullptr;
+  return lock->tryLock(wait) ? std::move(lock) : nullptr;
 }
 
 #ifdef Q_OS_WIN
@@ -232,19 +255,73 @@ CleanProfile cleanProfileFrom(const QString &profile) {
   if (wanted == kClean) {
     return {.asked = true, .name = wanted, .error = {}};
   }
-  if (!wanted.startsWith(QStringLiteral("clean:"))) {
+  if (!wanted.startsWith(QStringLiteral("clean:")) && !isSavedBrowser(wanted)) {
     return {};
   }
   static const QRegularExpression kName(QRegularExpression::anchoredPattern(
-      QStringLiteral("clean:[a-z0-9_-]{1,20}")));
+      QStringLiteral("(clean|saved):[a-z0-9_-]{1,20}")));
   if (!kName.match(wanted).hasMatch()) {
     return {.asked = true,
             .name = {},
             .error = QStringLiteral(
-                "A separate browser is named \"clean\" or \"clean:<name>\", "
-                "with 1 to 20 letters, digits, \"-\" or \"_\" as its name.")};
+                "A separate browser is named \"clean\", \"clean:<name>\" or "
+                "\"saved:<name>\", with 1 to 20 letters, digits, \"-\" or "
+                "\"_\" as its name.")};
   }
   return {.asked = true, .name = wanted, .error = {}};
+}
+
+bool isSavedBrowser(const QString &name) {
+  return name.startsWith(kSavedPrefix);
+}
+
+QString savedBrowserFolder(const QString &name) {
+  const QString base = isSavedBrowser(name) ? savedFolderBase() : QString();
+  // With a prefix, since "con" and "aux" are no names for a folder on Windows.
+  return base.isEmpty() ? QString()
+                        : QDir(base).filePath(kSavedFolderPrefix +
+                                              name.sliced(kSavedPrefix.size()));
+}
+
+QStringList savedBrowserNames() {
+  const QString base = savedFolderBase();
+  QStringList names;
+  if (!base.isEmpty()) {
+    for (const QString &folder :
+         QDir(base).entryList({kSavedFolderPrefix + QStringLiteral("*")},
+                              QDir::Dirs | QDir::NoDotAndDotDot |
+                                  QDir::NoSymLinks | QDir::Hidden,
+                              QDir::Name)) {
+      const CleanProfile saved = cleanProfileFrom(
+          kSavedPrefix + folder.sliced(kSavedFolderPrefix.size()));
+      if (saved.error.isEmpty()) {
+        names.append(saved.name);
+      }
+    }
+  }
+  return names;
+}
+
+bool deleteSavedBrowser(const QString &name, QString *error) {
+  if (!savedBrowserNames().contains(name)) {
+    setError(error,
+             QStringLiteral("There is no saved browser \"%1\".").arg(name));
+    return false;
+  }
+  const QString folder = savedBrowserFolder(name);
+  const std::unique_ptr<QLockFile> lock = lockFolder(folder);
+  if (!lock) {
+    setError(error, QStringLiteral("The saved browser \"%1\" is open. Release "
+                                   "its tabs first.")
+                        .arg(name));
+    return false;
+  }
+  if (!removeFolder(folder)) {
+    setError(error, QStringLiteral("Not all of %1 could be deleted.")
+                        .arg(QDir::toNativeSeparators(folder)));
+    return false;
+  }
+  return true;
 }
 
 CleanBrowserSettings CleanBrowserSettings::parse(const QString &mode,
@@ -288,7 +365,8 @@ CleanBrowserSettings CleanBrowserSettings::fromEnvironment() {
 }
 
 QString cleanBrowserProgram(const CleanBrowserSettings &settings,
-                            quint64 user_browser_pid, QString *error) {
+                            const QString &name, quint64 user_browser_pid,
+                            QString *error) {
   if (!settings.program.isEmpty()) {
     if (QDir::isAbsolutePath(settings.program) && isProgram(settings.program)) {
       return QDir::cleanPath(settings.program);
@@ -297,6 +375,25 @@ QString cleanBrowserProgram(const CleanBrowserSettings &settings,
              QStringLiteral("CHROME_CONTROL_MCP_CLEAN_BROWSER_PATH does not "
                             "name a program by its full path: %1")
                  .arg(settings.program));
+    return {};
+  }
+  // Another browser could not read the cookies of a profile, or would spoil it.
+  const QString kept_in = savedBrowserFolder(name);
+  if (QFile note(programNote(kept_in));
+      !kept_in.isEmpty() && note.open(QIODevice::ReadOnly)) {
+    QString program = QString::fromUtf8(note.readAll()).trimmed();
+    if (isProgram(program)) {
+      return program;
+    }
+    setError(
+        error,
+        QStringLiteral(
+            "The saved browser \"%1\" was made in %2, which is no longer "
+            "there, and another browser could not use what is kept in it. "
+            "Put that back, or name a browser in "
+            "CHROME_CONTROL_MCP_CLEAN_BROWSER_PATH, or delete what is kept "
+            "with browser_release and delete_saved \"%1\".")
+            .arg(name, QDir::toNativeSeparators(program)));
     return {};
   }
   QString running =
@@ -405,13 +502,8 @@ bool CleanBrowser::prepare(QString *error) {
     return false;
   }
   folder_ = folder;
-  const QDir in(folder_);
-  if (!makePrivateFolder(in.filePath(QStringLiteral("run")), error) ||
-      !makePrivateFolder(in.filePath(QStringLiteral("profile")), error) ||
-      !makePrivateFolder(in.filePath(QStringLiteral("profile/Default")),
-                         error) ||
-      !writeNewFile(in.filePath(QStringLiteral("profile/Default/Preferences")),
-                    firstPreferences(), error)) {
+  if (!makePrivateFolder(runtimeDirectory(), error) ||
+      !(plan_.saved_in.isEmpty() ? makeProfile(error) : takeSaved(error))) {
     return false;
   }
 #ifndef Q_OS_WIN
@@ -423,7 +515,8 @@ bool CleanBrowser::prepare(QString *error) {
       .host_exe_path = plan_.host_executable,
       .native_host_key_path = {},
       .native_host_manifest_dir =
-          in.filePath(QStringLiteral("profile/NativeMessagingHosts")),
+          QDir(profileDirectory())
+              .filePath(QStringLiteral("NativeMessagingHosts")),
       .system_wide = false});
   const ExtensionInstallResult registered = installer.install();
   if (!registered.ok) {
@@ -434,16 +527,55 @@ bool CleanBrowser::prepare(QString *error) {
   return true;
 }
 
+bool CleanBrowser::makeProfile(QString *error) const {
+  const QDir profile(profileDirectory());
+  return makePrivateFolder(profile.path(), error) &&
+         makePrivateFolder(profile.filePath(QStringLiteral("Default")),
+                           error) &&
+         writeNewFile(profile.filePath(QStringLiteral("Default/Preferences")),
+                      firstPreferences(), error);
+}
+
+bool CleanBrowser::takeSaved(QString *error) {
+  const QString &saved = plan_.saved_in;
+  if (!QDir().mkpath(QFileInfo(saved).absolutePath())) {
+    setError(error, QStringLiteral("Cannot create the folder %1")
+                        .arg(QDir::toNativeSeparators(
+                            QFileInfo(saved).absolutePath())));
+    return false;
+  }
+  saved_lock_ = lockFolder(saved, kSavedLockWait);
+  if (!saved_lock_) {
+    setError(error, QStringLiteral("The saved browser \"%1\" is open in "
+                                   "another server, and one has it at a time.")
+                        .arg(plan_.name));
+    return false;
+  }
+  // The note is written last: without it, what is there was never finished.
+  if (QFileInfo::exists(programNote(saved))) {
+    new_ = false;
+    return true;
+  }
+  return removeFolder(saved) && makePrivateFolder(saved, error) &&
+         makeProfile(error) &&
+         writeNewFile(programNote(saved), plan_.program.toUtf8(), error);
+}
+
+QString CleanBrowser::profileDirectory() const {
+  return QDir(plan_.saved_in.isEmpty() ? folder_ : plan_.saved_in)
+      .filePath(QStringLiteral("profile"));
+}
+
 QString CleanBrowser::runtimeDirectory() const {
   return folder_.isEmpty() ? QString()
                            : QDir(folder_).filePath(QStringLiteral("run"));
 }
 
-QStringList CleanBrowser::commandLine(const Plan &plan, const QString &folder) {
+QStringList CleanBrowser::commandLine(const Plan &plan,
+                                      const QString &profile) {
   QStringList arguments{
       QStringLiteral("--user-data-dir=%1")
-          .arg(QDir::toNativeSeparators(
-              QDir(folder).filePath(QStringLiteral("profile")))),
+          .arg(QDir::toNativeSeparators(profile)),
       // A pair of pipes handed to the browser, and no port anyone could
       // connect to. Older versions want the second switch before they load an
       // extension over it.
@@ -469,6 +601,13 @@ QStringList CleanBrowser::commandLine(const Plan &plan, const QString &folder) {
       QStringLiteral("--password-store=basic"),
 #endif
   };
+  if (!plan.saved_in.isEmpty()) {
+    // Cookies without a date, which many sign-ins are, last until the browser
+    // closes, unless it is to go on where it left off. Without a window at the
+    // start that brings back no tab.
+    arguments << QStringLiteral("--restore-last-session")
+              << QStringLiteral("--hide-crash-restore-bubble");
+  }
   if (plan.headless) {
     arguments << QStringLiteral("--headless=new")
               << QStringLiteral("--window-size=1280,800");
@@ -481,19 +620,31 @@ bool CleanBrowser::launch(const Cancelled &cancelled, QString *error) {
   QProcessEnvironment environment = QProcessEnvironment::systemEnvironment();
   environment.insert(QString::fromLatin1(kBrowserBridgeRuntimeDirVariable),
                      QDir::toNativeSeparators(runtimeDirectory()));
-  process_ = BrowserProcess::start(
-      {.program = plan_.program,
-       .arguments = commandLine(plan_, folder_),
-       .environment = environment.toStringList(),
-       .log_path = QDir(folder_).filePath(QStringLiteral("browser.log"))},
-      error);
-  if (!process_) {
-    return false;
-  }
-  pid_ = process_->pid();
-  QString why;
-  if (!call(QStringLiteral("Browser.getVersion"), {}, plan_.start_timeout,
-            cancelled, nullptr, &why)) {
+  const BrowserProcess::Start what{
+      .program = plan_.program,
+      .arguments = commandLine(plan_, profileDirectory()),
+      .environment = environment.toStringList(),
+      .log_path = QDir(folder_).filePath(QStringLiteral("browser.log"))};
+  for (int starts = 1;; ++starts) {
+    process_ = BrowserProcess::start(what, error);
+    if (!process_) {
+      return false;
+    }
+    pid_ = process_->pid();
+    QString why;
+    if (call(QStringLiteral("Browser.getVersion"), {}, plan_.start_timeout,
+             cancelled, nullptr, &why)) {
+      return true;
+    }
+    // One whose server was killed goes on for a moment, writing its profile.
+    // Another that is started on that ends at once.
+    if (saved_lock_ && starts < kSavedStarts && !(cancelled && cancelled()) &&
+        process_->waitForExit(kReadSlice)) {
+      unread_.clear();
+      (void)QFile::remove(what.log_path); // each writes one of its own
+      std::this_thread::sleep_for(kSavedStartPause);
+      continue;
+    }
     const QString words = lastWords();
     setError(error,
              QStringLiteral("The browser %1 did not start: %2%3")
@@ -502,7 +653,6 @@ bool CleanBrowser::launch(const Cancelled &cancelled, QString *error) {
                                       : QStringLiteral(" It said: ") + words));
     return false;
   }
-  return true;
 }
 
 bool CleanBrowser::loadExtension(const Cancelled &cancelled, QString *error) {
@@ -636,7 +786,8 @@ void CleanBrowser::end() {
         !(process_->write(
               QByteArrayLiteral("{\"id\":0,\"method\":\"Browser.close\"}") +
               '\0') &&
-          process_->waitForExit(kCloseGrace))) {
+          process_->waitForExit(saved_lock_ ? kSavedCloseGrace
+                                            : kCloseGrace))) {
       process_->end();
     }
     process_.reset();
@@ -646,6 +797,7 @@ void CleanBrowser::end() {
     (void)removeFolder(folder_);
     folder_.clear();
     lock_.reset();
+    saved_lock_.reset();
   }
 }
 

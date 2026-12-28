@@ -13,10 +13,12 @@ import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import {
   copyFileSync,
+  cpSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
+  realpathSync,
   rmSync,
 } from "node:fs";
 import os from "node:os";
@@ -131,9 +133,9 @@ async function refused(client, args, pattern) {
 }
 
 // The user's browser, connected to whichever server runs in the runtime directory.
-function userBrowser(firstTab, ...more) {
+function userBrowser(firstTab, { program = browser, more = [] } = {}) {
   const child = spawn(
-    browser,
+    program,
     [
       "--fake-user",
       `--fake-host=${executable}`,
@@ -209,8 +211,9 @@ test("a separate browser opens on request and is gone once its tabs are released
 
   const listed = await client.json("browser_tabs");
   assert.deepEqual(
-    listed.tabs.map((each) => each.tab_id),
-    [tab.tab_id],
+    listed.tabs.map((each) => [each.tab_id, each.profile]),
+    [[tab.tab_id, "clean"]],
+    "which one a tab is in is said though it is the only one",
   );
   const profiles = await profilesOf(client);
   assert.deepEqual(
@@ -595,6 +598,182 @@ test("a server of another version leaves alone what is in use", async (t) => {
   await older.close();
 });
 
+const saved = path.join(data, "saved-browsers");
+
+// All a tool says, its notes after it, whether it is refused or not.
+async function said(client, name, args) {
+  const { result } = await client.tool(name, args);
+  return result.content.map((block) => block.text).join("\n");
+}
+
+test("a saved browser is as it was the next time, in whichever server that is", async (t) => {
+  if (skip) {
+    t.skip(skip);
+    return;
+  }
+  const client = await server();
+  const shop = { profile: "Saved:Shop" };
+  const first = await client.tool("browser_new_tab", shop);
+  const tab = JSON.parse(first.text);
+  assert.deepEqual([tab.profile, tab.starts_on_profile], ["saved:shop", 1]);
+  assert.match(first.result.content[1].text, /There was no saved browser "sa/);
+  assert.ok(tab.switches.includes("--restore-last-session"));
+  const [listed] = await profilesOf(client);
+  assert.deepEqual(
+    [listed.name, listed.separate_browser],
+    ["saved:shop", true],
+  );
+
+  // One server has it at a time, and it is not deleted while one does.
+  const other = await server();
+  await refused(other, shop, /"saved:shop" is open in another server/);
+  assert.deepEqual(left(pidOf(other)), []);
+  for (const each of [client, other]) {
+    assert.match(
+      await said(each, "browser_release", { delete_saved: "saved:shop" }),
+      /is open\. Release its tabs first/,
+    );
+  }
+  assert.match(
+    await release(client),
+    /"saved:shop" is closed\. What was signed in to in it is kept/,
+  );
+  assert.equal(alive(tab.browser_pid), false);
+  assert.deepEqual(left(), []);
+  assert.deepEqual(readdirSync(saved), ["saved-shop"]);
+
+  const second = await other.tool("browser_new_tab", shop);
+  assert.equal(JSON.parse(second.text).starts_on_profile, 2);
+  assert.doesNotMatch(
+    second.result.content.map((block) => block.text).join("\n"),
+    /saved browser/,
+    "there is nothing to say of it",
+  );
+  // An empty one beside it has nothing of it, and does not ask Chrome to go on where it left off.
+  const empty = await other.json("browser_new_tab", { profile: "clean:shop" });
+  assert.equal(empty.starts_on_profile, 1);
+  assert.ok(!empty.switches.includes("--restore-last-session"));
+  await release(other, { tab_id: empty.tab_id });
+
+  // Killed with its server, it is there for the next.
+  other.child.kill("SIGKILL");
+  await until("it ended", () => !alive(pidOf(other)));
+  const third = await client.json("browser_new_tab", shop);
+  assert.equal(third.starts_on_profile, 3);
+  assert.deepEqual(
+    (await client.json("browser_extension_status")).running.saved_browsers,
+    ["saved:shop"],
+  );
+  process.kill(third.browser_pid, "SIGKILL");
+  await until("its end is seen", () => left(pidOf(client)).length === 0);
+  const fourth = await client.tool("browser_new_tab", shop);
+  assert.equal(JSON.parse(fourth.text).starts_on_profile, 4);
+  assert.match(fourth.result.content[1].text, /its tabs are gone\. It is open/);
+  await client.close();
+  assert.deepEqual(readdirSync(saved), ["saved-shop"]);
+});
+
+test("a saved browser is deleted when asked to, and nothing else is", async (t) => {
+  if (skip) {
+    t.skip(skip);
+    return;
+  }
+  const client = await server();
+  for (const name of ["saved:a", "saved:con"]) {
+    await client.json("browser_new_tab", { profile: name });
+  }
+  await release(client);
+  const drop = async (args) => await said(client, "browser_release", args);
+  for (const args of [
+    { delete_saved: "clean" },
+    { delete_saved: "a" },
+    { delete_saved: "saved:../a" },
+    { delete_saved: "saved:a", keep_open: true },
+  ]) {
+    assert.match(await drop(args), /stands alone and names a saved browser/);
+  }
+  assert.match(
+    await drop({ delete_saved: "saved:b" }),
+    /no saved browser "saved:b"\. There is: saved:a, saved:con/,
+  );
+  assert.match(await drop({ delete_saved: "saved:a" }), /"saved:a" and .* del/);
+  const { running } = await client.json("browser_extension_status");
+  assert.ok(running.saved_browsers.includes("saved:con"));
+  assert.ok(!running.saved_browsers.includes("saved:a"));
+  const again = await client.json("browser_new_tab", { profile: "saved:a" });
+  assert.equal(again.starts_on_profile, 1, "a new, empty one");
+  await client.close();
+
+  const off = await server("", { CHROME_CONTROL_MCP_CLEAN_BROWSER: "off" });
+  assert.match(
+    await said(off, "browser_release", { delete_saved: "saved:con" }),
+    /turned off on this server/,
+  );
+  assert.ok(existsSync(path.join(saved, "saved-con")));
+  await off.close();
+});
+
+test("one that another browser is only just done with is waited for", async (t) => {
+  if (skip) {
+    t.skip(skip);
+    return;
+  }
+  const client = await server("--fake-in-use");
+  const tab = await client.json("browser_new_tab", { profile: "saved:busy" });
+  assert.equal(tab.starts_on_profile, 2);
+  await refused(client, { profile: "clean" }, /did not start/);
+  await client.close();
+});
+
+test("it stays with the browser it was made in", async (t) => {
+  if (skip) {
+    t.skip(skip);
+    return;
+  }
+  // Two that are installed, of which the user runs one and later the other.
+  const installed = ["one", "other"].map((name) => {
+    const to = path.join(root, name);
+    cpSync(path.dirname(browser), to, { recursive: true });
+    // A running program is known by the path it really has, without links (macOS's /tmp is one).
+    return realpathSync.native(path.join(to, path.basename(browser)));
+  });
+  for (const running of installed) {
+    const client = await server("", {
+      CHROME_CONTROL_MCP_CLEAN_BROWSER_PATH: "",
+    });
+    const users = userBrowser(700, { program: running });
+    await connected(client);
+    const empty = await client.json("browser_new_tab", { profile: "clean" });
+    const kept = await client.json("browser_new_tab", { profile: "saved:own" });
+    assert.equal(path.normalize(empty.switches[0]), running);
+    assert.equal(path.normalize(kept.switches[0]), installed[0]);
+    await client.close();
+    users.kill("SIGKILL");
+    await until("the user's browser ended", () => !alive(users.pid));
+  }
+
+  // Without that one, what is kept is left alone and not opened in another.
+  rmSync(path.dirname(installed[0]), { recursive: true, maxRetries: 10 });
+  const client = await server("", {
+    CHROME_CONTROL_MCP_CLEAN_BROWSER_PATH: "",
+  });
+  const users = userBrowser(700, { program: installed[1] });
+  await connected(client);
+  const why = await refused(
+    client,
+    { profile: "saved:own" },
+    /"saved:own" was made in .+, which is no longer there/,
+  );
+  assert.ok(why.includes(installed[0]), why);
+  assert.deepEqual(left(pidOf(client)), []);
+  assert.ok(readdirSync(saved).includes("saved-own"));
+  await release(client, { delete_saved: "saved:own" });
+  const anew = await client.json("browser_new_tab", { profile: "saved:own" });
+  assert.equal(path.normalize(anew.switches[0]), installed[1]);
+  await client.close();
+  users.kill("SIGKILL");
+});
+
 test("a tab with the number of another browser's is never acted on", async (t) => {
   if (skip) {
     t.skip(skip);
@@ -624,7 +803,7 @@ test("nor is a window", async (t) => {
     return;
   }
   const client = await server("--fake-window=900");
-  const users = userBrowser(700, "--fake-window=900");
+  const users = userBrowser(700, { more: ["--fake-window=900"] });
   await connected(client);
   const own = await client.json("browser_new_tab", { profile: "clean" });
   const listed = await client.tool("browser_windows");

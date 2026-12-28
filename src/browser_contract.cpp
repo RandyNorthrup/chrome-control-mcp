@@ -642,7 +642,8 @@ QHash<QString, CmdSpec> pageAndTabCommandSpecs() {
       {QStringLiteral("browser_release"),
        {QStringLiteral("release"),
         QStringLiteral("none"),
-        {{QStringLiteral("keep_open"), QStringLiteral("bool"), false}}}},
+        {{QStringLiteral("keep_open"), QStringLiteral("bool"), false},
+         {QStringLiteral("delete_saved"), QStringLiteral("string"), false}}}},
   };
 }
 
@@ -2908,10 +2909,11 @@ QJsonObject tabIdProperty(const QString &description) {
 // units in some validators, which only ever makes them stricter than ours.
 // The Chrome profile a call opens its tab or window in, or reads cookies and
 // sets permissions in.
-QJsonObject profileProperty(const QString &what, const QString &more = {}) {
-  QJsonObject property = stringProperty(
-      QStringLiteral("Chrome profile name/email to %1 (default: last used)%2.")
-          .arg(what, more));
+// Told in full once, where a tab is opened in one: a catalog is paid for by
+// every session.
+QJsonObject profileProperty(
+    const QString &what = QStringLiteral("Profile, as in browser_new_tab.")) {
+  QJsonObject property = stringProperty(what);
   property.insert(QStringLiteral("minLength"), 1);
   property.insert(QStringLiteral("maxLength"),
                   static_cast<int>(kMaxProfileArgChars));
@@ -3608,9 +3610,10 @@ void appendTabTools(QJsonArray &tools) {
               {QStringLiteral("agent"), agentProperty()},
               {QStringLiteral("profile"),
                profileProperty(
-                   QStringLiteral("open the tab in"),
-                   QStringLiteral("; \"clean\": a separate empty browser, "
-                                  "deleted on release"))}},
+                   QStringLiteral("Chrome profile name/email (default: last "
+                                  "used); \"clean\": a separate empty browser, "
+                                  "deleted on release; \"saved:<name>\": one "
+                                  "that keeps its sign-ins."))}},
           {})));
   tools.append(toolEntry(
       QStringLiteral("browser_close_tab"),
@@ -3628,19 +3631,21 @@ void appendTabTools(QJsonArray &tools) {
       QStringLiteral("browser_release"),
       QStringLiteral(
           "Call when your task is done: closes opened tabs, hands borrowed "
-          "tabs back (never closed). Pass tab_id for one tab, agent for an "
-          "agent group, or omit both for all."),
+          "tabs back (never closed). All, or those of tab_id or agent."),
       toolSchema(
-          QJsonObject{{QStringLiteral("tab_id"),
-                       tabIdProperty(QStringLiteral(
-                           "Release this tab (and popups it opened)."))},
-                      {QStringLiteral("agent"),
-                       stringProperty(
-                           QStringLiteral("Release all tabs for this agent."))},
-                      {QStringLiteral("keep_open"),
-                       typedProperty(
-                           QStringLiteral("boolean"),
-                           QStringLiteral("Keep opened tabs open for user."))}},
+          QJsonObject{
+              {QStringLiteral("tab_id"),
+               tabIdProperty(
+                   QStringLiteral("This tab (and popups it opened)."))},
+              {QStringLiteral("agent"),
+               stringProperty(QStringLiteral("All tabs of this agent."))},
+              {QStringLiteral("keep_open"),
+               typedProperty(
+                   QStringLiteral("boolean"),
+                   QStringLiteral("Keep opened tabs open for user."))},
+              {QStringLiteral("delete_saved"),
+               stringProperty(QStringLiteral(
+                   "Instead: delete this \"saved:<name>\" browser."))}},
           {})));
   // Tab-group organization helpers for user-visible tab grouping.
   const QJsonObject tab_ids_prop{
@@ -3802,8 +3807,7 @@ void appendWindowTools(QJsonArray &tools) {
                                    QStringLiteral("minimized"),
                                    QStringLiteral("maximized"),
                                    QStringLiteral("fullscreen")})},
-              {QStringLiteral("profile"),
-               profileProperty(QStringLiteral("open the window in"))}},
+              {QStringLiteral("profile"), profileProperty()}},
           QJsonArray{QStringLiteral("action")})));
 }
 
@@ -3914,8 +3918,7 @@ void appendPermissionTool(QJsonArray &tools) {
                     QStringLiteral("microphone"), QStringLiteral("images"),
                     QStringLiteral("javascript"), QStringLiteral("popups"),
                     QStringLiteral("automatic_downloads")})},
-              {QStringLiteral("profile"),
-               profileProperty(QStringLiteral("set it in"))},
+              {QStringLiteral("profile"), profileProperty()},
               {QStringLiteral("setting"),
                bareChoiceProperty({QStringLiteral("allow"),
                                    QStringLiteral("block"),
@@ -3960,8 +3963,7 @@ void appendCookiesTool(QJsonArray &tools) {
               {QStringLiteral("action"),
                bareChoiceProperty({QStringLiteral("get"), QStringLiteral("set"),
                                    QStringLiteral("remove")})},
-              {QStringLiteral("profile"),
-               profileProperty(QStringLiteral("use cookies of"))},
+              {QStringLiteral("profile"), profileProperty()},
               {QStringLiteral("url"), bareProperty(QStringLiteral("string"))},
               {QStringLiteral("name"),
                stringProperty(

@@ -22,7 +22,7 @@ import { fileURLToPath } from "node:url";
 import { waitForExtensionAttached } from "./extension_attach.mjs";
 import { McpClient } from "./mcp_client.mjs";
 
-const EXPECTED_CHECKS = 17;
+const EXPECTED_CHECKS = 22;
 // A separate browser is a whole Chrome, on a runner that has others to run.
 const START_MS = 120_000;
 const GONE_MS = 30_000;
@@ -66,7 +66,11 @@ async function startShop() {
       const headers = { "content-type": "text/html; charset=utf-8" };
       if (url.pathname === "/sign-in") {
         const who = url.searchParams.get("who");
-        headers["set-cookie"] = `who=${who}; Max-Age=86400; Path=/`;
+        headers["set-cookie"] = [`who=${who}; Max-Age=86400; Path=/`];
+        if (url.searchParams.has("session")) {
+          // Many sign-ins are a cookie without a date, which lasts as long as the browser is open.
+          headers["set-cookie"].push(`session=${who}; Path=/; HttpOnly`);
+        }
         response.writeHead(200, headers);
         response.end(
           page(
@@ -472,6 +476,69 @@ async function main() {
       JSON.stringify(left(doomedPid)),
     );
     await heir.close();
+
+    // -- one that stays signed in -----------------------------------------------------------------
+    const savedFolder = path.join(data, "saved-browsers");
+    const signedIn = async (server, by) => {
+      const tab = await open(server, {
+        url: `${home}/account?by=${by}`,
+        profile: "saved:shop",
+      });
+      const visit = await shop.request(
+        ({ path: to, search }) => to === "/account" && search.by === by,
+      );
+      const word = await shop.request(
+        ({ search }) => search.kind === "stored" && search.by === by,
+      );
+      return { tab, cookie: visit?.cookie, stored: word?.search.who };
+    };
+    const isMember = ({ cookie, stored: word }) =>
+      cookie === "who=member; session=member" && word === "member";
+    await open(client, {
+      url: `${home}/sign-in?who=member&session`,
+      profile: "saved:shop",
+    });
+    const closed = await all(client, "browser_release", {});
+    check(
+      closed.includes('"saved:shop" is closed. What was signed in') &&
+        (await until(() => processesWith(savedFolder).length === 0, GONE_MS)) &&
+        folders(pid).length === 0 &&
+        readdirSync(savedFolder).join() === "saved-shop",
+      "a saved browser closes like any other, and its profile stays",
+      `${closed} ${JSON.stringify([left(pid), readdirSync(savedFolder)])}`,
+    );
+    const later = await serve();
+    const next = await signedIn(later, "later");
+    timings.saved_start_ms = next.tab.ms;
+    check(
+      isMember(next),
+      "the next server finds it signed in, also by a cookie without a date",
+      JSON.stringify(next),
+    );
+    const { tabs: shown } = await later.json("browser_tabs");
+    check(
+      shown.filter((tab) => tab.profile === "saved:shop").length === 1,
+      "and brings back no tab of the last time",
+      JSON.stringify(shown),
+    );
+    later.child.kill("SIGKILL");
+    const after = await signedIn(client, "after");
+    check(
+      isMember(after),
+      "it is still signed in when the server that had it was killed",
+      JSON.stringify(after),
+    );
+    await all(client, "browser_close_tab", { tab_id: after.tab.tab_id });
+    const dropped = await all(client, "browser_release", {
+      delete_saved: "saved:shop",
+    });
+    check(
+      /"saved:shop" and what was signed in to in it are deleted/.test(
+        dropped,
+      ) && readdirSync(savedFolder).length === 0,
+      "and it is deleted when that is asked for",
+      `${dropped} ${JSON.stringify(readdirSync(savedFolder))}`,
+    );
 
     await installedOne();
     await client.tool("browser_release", {});

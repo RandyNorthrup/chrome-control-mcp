@@ -48,6 +48,9 @@ QString protocolMismatchGuidance() {
 // newer than it is, from a newer server.
 constexpr QLatin1StringView kUnknownCommandMarker{"Unknown command: "};
 
+// browser_release's argument that no browser is asked about.
+constexpr QLatin1StringView kDeleteSaved{"delete_saved"};
+
 // How long a target the page does not show is waited for, and how long the page
 // is left alone between looks at it, unless it changes. An agent names a target
 // from what it expects the last action to bring up, which can take a moment to
@@ -332,9 +335,11 @@ ToolResult BrowserControl::invoke(const QString &name,
         QStringLiteral(
             "The separate browser \"%1\" gave a tab or a window the number "
             "of one in another browser, so no call could tell the two apart. "
-            "It was closed and its profile deleted: open a new one, and take "
-            "new snapshots of your other tabs before using their refs.")
-            .arg(clashing));
+            "It was closed%2: open it again, and take new snapshots of your "
+            "other tabs before using their refs.")
+            .arg(clashing, isSavedBrowser(clashing)
+                               ? QString()
+                               : QStringLiteral(" and its profile deleted")));
   }
   if (result.is_error && result.text.contains(kProtocolMismatchMarker)) {
     result.text += protocolMismatchGuidance();
@@ -426,7 +431,9 @@ QJsonObject BrowserControl::connectionVersions() const {
       {QStringLiteral("installed_version"), versionOrNull(peer.installed)},
       {QStringLiteral("notice"),
        connected ? bridgeVersionNotice(serverVersionText(), peer) : QString()},
-      {QStringLiteral("profiles"), profiles}};
+      {QStringLiteral("profiles"), profiles},
+      {QStringLiteral("saved_browsers"),
+       QJsonArray::fromStringList(savedBrowserNames())}};
 }
 
 QString BrowserControl::profileName(quint64 id) const {
@@ -452,6 +459,12 @@ quint64 BrowserControl::cleanConnection(const QString &name) const {
   return found != known_.crend() ? found->first : 0;
 }
 
+QString BrowserControl::cleanBrowsersOff() const {
+  return clean_settings_.why_off.isEmpty()
+             ? QStringLiteral("Separate browsers are off here.")
+             : clean_settings_.why_off;
+}
+
 bool BrowserControl::openCleanBrowser(const CleanProfile &wanted,
                                       bool may_start, QString *note,
                                       QString *error) {
@@ -460,9 +473,7 @@ bool BrowserControl::openCleanBrowser(const CleanProfile &wanted,
     return false;
   }
   if (clean_settings_.window == CleanBrowserSettings::Window::Off) {
-    setError(error, clean_settings_.why_off.isEmpty()
-                        ? QStringLiteral("Separate browsers are off here.")
-                        : clean_settings_.why_off);
+    setError(error, cleanBrowsersOff());
     return false;
   }
   if (const auto open = clean_.find(wanted.name); open != clean_.end()) {
@@ -503,8 +514,23 @@ bool BrowserControl::openCleanBrowser(const CleanProfile &wanted,
     return false;
   }
   browser->watch();
+  const bool is_new = browser->isNew();
   clean_.emplace(wanted.name, std::move(browser));
-  if (lost_browsers_.remove(wanted.name)) {
+  const bool lost = lost_browsers_.remove(wanted.name);
+  if (isSavedBrowser(wanted.name)) {
+    if (is_new) {
+      *note =
+          QStringLiteral("There was no saved browser \"%1\". This is a new, "
+                         "empty one, and what is signed in to in it is kept "
+                         "for the next time.")
+              .arg(wanted.name);
+    } else if (lost) {
+      *note = QStringLiteral("The saved browser \"%1\" had closed or stopped "
+                             "answering, and its tabs are gone. It is open "
+                             "again, with what was signed in to in it.")
+                  .arg(wanted.name);
+    }
+  } else if (lost) {
     *note = QStringLiteral("The separate browser \"%1\" there was had closed "
                            "or stopped answering, and its tabs and sign-ins "
                            "are gone. This is a new, empty one.")
@@ -521,8 +547,10 @@ BrowserControl::startCleanBrowser(const QString &name, QString *error) {
       users_browser = info.browser_pid;
     }
   }
+  const QString saved_in =
+      isSavedBrowser(name) ? savedBrowserFolder(name) : QString();
   const QString program =
-      cleanBrowserProgram(clean_settings_, users_browser, error);
+      cleanBrowserProgram(clean_settings_, name, users_browser, error);
   if (program.isEmpty()) {
     return nullptr;
   }
@@ -538,7 +566,8 @@ BrowserControl::startCleanBrowser(const QString &name, QString *error) {
       .extension_path = own.extension_path,
       .extension_id = QString::fromLatin1(kBrowserExtensionId),
       .host_executable = own.host_exe_path,
-      .folder_base = folders});
+      .folder_base = folders,
+      .saved_in = saved_in});
   const auto cancelled = [this] { return isCancelled(); };
   if (!browser->prepare(error) ||
       !pipe_.publishIn(browser->runtimeDirectory(), error) ||
@@ -617,11 +646,44 @@ void BrowserControl::closeEmptiedBrowser(quint64 id, QString &note) {
 
 void BrowserControl::closeSeparateBrowser(const QString &name, QString &note) {
   // Told first: the name may be the browser's own, and goes with it.
-  note += (note.isEmpty() ? QString() : QStringLiteral("\n")) +
-          QStringLiteral("The separate browser \"%1\" is closed and its "
-                         "profile deleted.")
-              .arg(name);
+  const QString said =
+      isSavedBrowser(name)
+          ? QStringLiteral("The saved browser \"%1\" is closed. What was "
+                           "signed in to in it is kept.")
+          : QStringLiteral("The separate browser \"%1\" is closed and its "
+                           "profile deleted.");
+  note += (note.isEmpty() ? QString() : QStringLiteral("\n")) + said.arg(name);
   closeCleanBrowser(name);
+}
+
+ToolResult BrowserControl::deleteSaved(const QJsonObject &arguments) {
+  if (clean_settings_.window == CleanBrowserSettings::Window::Off) {
+    return errorResult(cleanBrowsersOff());
+  }
+  const CleanProfile wanted =
+      cleanProfileFrom(arguments.value(kDeleteSaved).toString());
+  if (arguments.size() > 1 || !wanted.asked || !wanted.error.isEmpty() ||
+      !isSavedBrowser(wanted.name)) {
+    return errorResult(
+        QStringLiteral("delete_saved stands alone and names a saved browser, "
+                       "as \"saved:shop\"."));
+  }
+  forgetEndedBrowsers();
+  QString why;
+  if (!deleteSavedBrowser(wanted.name, &why)) {
+    const QStringList there = savedBrowserNames();
+    return errorResult(there.isEmpty() || there.contains(wanted.name)
+                           ? why
+                           : why + QStringLiteral(" There is: %1.")
+                                       .arg(there.join(QStringLiteral(", "))));
+  }
+  lost_browsers_.remove(wanted.name);
+  return {.text = QStringLiteral("The saved browser \"%1\" and what was signed "
+                                 "in to in it are deleted.")
+                      .arg(wanted.name),
+          .is_error = false,
+          .image_base64 = {},
+          .image_mime = {}};
 }
 
 void BrowserControl::noteOwner(QHash<qint64, quint64> &owners, qint64 number,
@@ -900,6 +962,44 @@ void BrowserControl::learnFromReply(quint64 id, const QJsonObject &reply) {
   }
 }
 
+namespace {
+
+// A tab or window of a listing with the name of the profile it is in, which a
+// call that acts on it can give.
+QJsonObject withProfile(const QJsonValue &entry, const QString &profile) {
+  QJsonObject object = entry.toObject();
+  object.insert(QStringLiteral("profile"), profile);
+  return object;
+}
+
+// The reply @p payload to @p command of the separate browser @p name. Its
+// extension knows only the name it made up for its profile, and names it in a
+// listing for nobody. Agents are told the one the browser was asked for by.
+QJsonObject inSeparateBrowser(QJsonObject payload, const QString &command,
+                              const QString &name) {
+  if (payload.contains(QStringLiteral("profile")) ||
+      command == QLatin1String("newTab")) {
+    payload.insert(QStringLiteral("profile"), name);
+  }
+  if (command == QLatin1String("listTabs") ||
+      command == QLatin1String("listWindows")) {
+    for (const QString &list :
+         {QStringLiteral("tabs"), QStringLiteral("your_tabs"),
+          QStringLiteral("windows")}) {
+      QJsonArray entries = payload.value(list).toArray();
+      std::transform(
+          entries.cbegin(), entries.cend(), entries.begin(),
+          [&](const QJsonValue &entry) { return withProfile(entry, name); });
+      if (!entries.isEmpty()) {
+        payload.insert(list, entries);
+      }
+    }
+  }
+  return payload;
+}
+
+} // namespace
+
 // Fan a profile-agnostic tool call (browser_tabs, browser_windows, or
 // browser_release) out across every connected Chrome profile and merge their
 // replies into one JSON envelope while tagging per-profile ownership.
@@ -919,13 +1019,6 @@ ToolResult BrowserControl::fanOut(const QString &name,
   qint64 other_agents_held = 0;
   bool capped = false;
   QString note;
-  // Annotate each tab/window entry with the profile name that owns it so the
-  // caller can route follow-up actions unambiguously.
-  const auto withProfile = [](const QJsonValue &entry, const QString &profile) {
-    QJsonObject object = entry.toObject();
-    object.insert(QStringLiteral("profile"), profile);
-    return object;
-  };
   const auto append = [](QJsonArray &into, const QJsonArray &from,
                          const auto &transform) {
     for (const auto &entry : from) {
@@ -1115,6 +1208,11 @@ ToolResult BrowserControl::dispatch(const QString &name,
               .image_mime = {}};
     }
   }
+  if (name == QLatin1String("browser_release") &&
+      given.contains(kDeleteSaved)) {
+    const QString why = session_.argumentsError(name, given);
+    return why.isEmpty() ? deleteSaved(given) : errorResult(why);
+  }
   // A separate browser is started by the call that names it, once the call is
   // known to make sense, and such a call has no need of the user's browser.
   const CleanProfile clean =
@@ -1297,18 +1395,14 @@ ToolResult BrowserControl::exchangeOnce(
             .image_base64 = {},
             .image_mime = {}};
   }
-  // A separate browser's extension knows only the name it made up for its
-  // profile. Agents are told the one the browser was asked for by.
   QJsonObject reply = answered.reply;
   if (const auto known = known_.find(id);
       known != known_.end() && !known->second.clean.isEmpty()) {
-    QJsonObject payload = reply.value(QStringLiteral("payload")).toObject();
-    if (payload.contains(QStringLiteral("profile")) ||
-        outgoing.frame.value(QStringLiteral("cmd")).toString() ==
-            QLatin1String("newTab")) {
-      payload.insert(QStringLiteral("profile"), known->second.clean);
-      reply.insert(QStringLiteral("payload"), payload);
-    }
+    reply.insert(QStringLiteral("payload"),
+                 inSeparateBrowser(
+                     reply.value(QStringLiteral("payload")).toObject(),
+                     outgoing.frame.value(QStringLiteral("cmd")).toString(),
+                     known->second.clean));
   }
   const browser::BrowserBridgeSession::Incoming incoming =
       session_.onReply(reply);
