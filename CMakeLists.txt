@@ -525,6 +525,13 @@ if(BUILD_TESTING)
     )
     set_tests_properties(test_browser_extension_hosts PROPERTIES TIMEOUT 120)
 
+    # The report on a page's speed, made from traces whose times are set by hand.
+    add_test(NAME test_browser_extension_performance
+        COMMAND "${NODE_EXECUTABLE}" --test
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_browser_extension_performance.mjs"
+    )
+    set_tests_properties(test_browser_extension_performance PROPERTIES TIMEOUT 120)
+
     # Every version string agrees, and the version being shipped has its changelog entry and
     # release note -- checked on each push, not first discovered by the release workflow.
     add_test(NAME test_release_versions

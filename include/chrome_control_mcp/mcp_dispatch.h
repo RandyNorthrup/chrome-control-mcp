@@ -42,7 +42,7 @@ struct McpServerPolicy {
   // CHROME_CONTROL_MCP_TOOLSET == "core": advertise and allow only the 23 core
   // browsing tools (cutting upfront tool-schema tokens ~70% and keeping tool
   // count below the 30-50 tool-selection degradation threshold for smaller or
-  // non-deferring clients). Unset or "full" keeps all 58 tools.
+  // non-deferring clients). Unset or "full" keeps all 59 tools.
   bool core_toolset{false};
   // CHROME_CONTROL_MCP_DISABLE_UPDATES == "true": hide and refuse
   // browser_update_check and browser_update_apply (fail closed on typos).

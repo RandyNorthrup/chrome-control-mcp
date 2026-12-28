@@ -160,6 +160,31 @@ export const MAX_SHOT_EDGE_PX = 16384;
 export const MAX_SHOT_BASE64 = 16 * 1024 * 1024;
 
 export const MAX_PDF_BASE64 = 24 * 1024 * 1024;
+// How much of each kind a report on a page's speed names, the worst first.
+export const REPORT_LIMITS = { limit: 5, functions: 3 };
+export const MAX_REPORT_URL_CHARS = 200;
+export const MAX_MEASURED_REQUESTS = 5000;
+// What of a page is traced for such a report. DevTools draws its recordings from these as well.
+export const TRACE_CATEGORIES = [
+  "devtools.timeline",
+  "loading",
+  "blink.user_timing",
+  "disabled-by-default-devtools.timeline",
+  "disabled-by-default-v8.cpu_profiler",
+];
+// A page is measured until nothing was loaded for this long after it was up, and for no longer than that.
+export const MEASURED_QUIET_MS = 1000;
+export const MEASURED_CAP_MS = 10000;
+// Before a measuring that watched a page in use ends: the page has this long to draw what came of the last
+// thing done to it, and then this much passes. An input's event is told only when that is on the screen,
+// and what the scripts did only by the hundred samples, a millisecond each.
+export const MEASURED_DRAWN_MS = 5000;
+export const MEASURED_TAIL_MS = 250;
+export const TRACE_END_MS = 15000;
+// How much of a trace is taken, as Chrome sends it, packed: some eight times that once it is read.
+export const MAX_TRACE_BYTES = 24 * 1024 * 1024;
+// And how much of it is handed over to be saved.
+export const MAX_SAVED_TRACE_BASE64 = 24 * 1024 * 1024;
 
 // What an agent is shown. A model is billed for an image by its pixels, and Claude scales any
 // image whose long edge passes 1,568 px down to it anyway, so a view screenshot is taken at one

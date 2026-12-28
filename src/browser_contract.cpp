@@ -736,6 +736,12 @@ QHash<QString, CmdSpec> renderingCommandSpecs() {
           false},
          {QStringLiteral("page_ranges"), QStringLiteral("string"), false},
          {QStringLiteral("filename"), QStringLiteral("string"), false}}}},
+      {QStringLiteral("browser_performance"),
+       {QStringLiteral("performance"),
+        QStringLiteral("none"),
+        {{QStringLiteral("action"), QStringLiteral("string"), false},
+         {QStringLiteral("keep_cache"), QStringLiteral("bool"), false},
+         {QStringLiteral("save_trace"), QStringLiteral("bool"), false}}}},
   };
 }
 
@@ -888,6 +894,7 @@ const QSet<QString> &tabScopedCommands() {
       QStringLiteral("route"),       QStringLiteral("upload"),
       QStringLiteral("closeTab"),    QStringLiteral("selectTab"),
       QStringLiteral("clipboard"),   QStringLiteral("listFrames"),
+      QStringLiteral("performance"),
   };
   return kCommands;
 }
@@ -2531,6 +2538,30 @@ QString applyPrintExtra(const QJsonObject &arguments, QJsonObject &command) {
   return QString();
 }
 
+// Validate browser_performance's action, and the options only some of them
+// have.
+QString applyPerformanceExtra(const QJsonObject &arguments) {
+  const QString action =
+      arguments.contains(QStringLiteral("action"))
+          ? arguments.value(QStringLiteral("action")).toString()
+          : QStringLiteral("load");
+  if (action != QLatin1String("load") && action != QLatin1String("start") &&
+      action != QLatin1String("stop")) {
+    return QStringLiteral(
+        "browser_performance action must be \"load\", \"start\", or "
+        "\"stop\"");
+  }
+  if (action != QLatin1String("load") &&
+      arguments.contains(QStringLiteral("keep_cache"))) {
+    return QStringLiteral("keep_cache is only for action \"load\"");
+  }
+  if (action == QLatin1String("start") &&
+      arguments.contains(QStringLiteral("save_trace"))) {
+    return QStringLiteral("save_trace is only for action \"load\" or \"stop\"");
+  }
+  return QString();
+}
+
 // Validate browser_group_tabs / browser_ungroup_tabs optional `tab_ids` array.
 QString applyGroupTabIds(const QJsonObject &arguments, QJsonObject &command) {
   if (!arguments.contains(QStringLiteral("tab_ids"))) {
@@ -2680,6 +2711,9 @@ QString applyToolExtras(const QString &tool, const QJsonObject &arguments,
   }
   if (tool == QLatin1String("browser_print")) {
     return applyPrintExtra(arguments, command);
+  }
+  if (tool == QLatin1String("browser_performance")) {
+    return applyPerformanceExtra(arguments);
   }
   if (tool == QLatin1String("browser_group_tabs") ||
       tool == QLatin1String("browser_ungroup_tabs")) {
@@ -3901,6 +3935,26 @@ void appendPrintTool(QJsonArray &tools) {
                               bareProperty(QStringLiteral("string"))},
                              {QStringLiteral("filename"),
                               bareProperty(QStringLiteral("string"))}},
+                 {})));
+}
+
+void appendPerformanceTool(QJsonArray &tools) {
+  tools.append(toolEntry(
+      QStringLiteral("browser_performance"),
+      QStringLiteral(
+          "Measure how fast a page is: Core Web Vitals and what they are owed "
+          "to (largest paint, shifts, long tasks, scripts, requests). Reloads "
+          "it, or measures its use from start to stop."),
+      toolSchema(QJsonObject{{QStringLiteral("action"),
+                              bareChoiceProperty({QStringLiteral("load"),
+                                                  QStringLiteral("start"),
+                                                  QStringLiteral("stop")})},
+                             {QStringLiteral("keep_cache"),
+                              bareProperty(QStringLiteral("boolean"))},
+                             {QStringLiteral("save_trace"),
+                              typedProperty(
+                                  QStringLiteral("boolean"),
+                                  QStringLiteral("To a file for DevTools."))}},
                  {})));
 }
 
@@ -6729,6 +6783,7 @@ QJsonArray browserToolCatalog() {
     appendWindowTools(tools);
     appendInfraTools(tools);
     appendPrintTool(tools);
+    appendPerformanceTool(tools);
     appendPermissionTool(tools);
     appendStorageTool(tools);
     appendCookiesTool(tools);

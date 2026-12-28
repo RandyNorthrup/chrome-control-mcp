@@ -350,6 +350,10 @@ export function loadWorker(
     btoa,
     atob,
     crypto: globalThis.crypto,
+    Blob,
+    Response,
+    CompressionStream,
+    DecompressionStream,
     ...globals,
   });
   const fields = exported.join(", ");

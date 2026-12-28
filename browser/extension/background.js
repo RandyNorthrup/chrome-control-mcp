@@ -31,6 +31,8 @@ import {
   MAX_SHOT_EDGE_PX,
   MAX_STAGED_UPLOADS_IN_FLIGHT,
   MAX_COPIED_UPLOAD_BYTES,
+  MAX_REPORT_URL_CHARS,
+  MAX_SAVED_TRACE_BASE64,
   MAX_STAGE_PIECES_UNDERWAY,
   MAX_STAGED_UPLOAD_BYTES,
   MAX_STAGE_PIECE_BASE64,
@@ -40,12 +42,17 @@ import {
   MAX_TAB_TITLE_CHARS,
   MAX_TAB_URL_CHARS,
   MAX_TIMELINE_ENTRIES,
+  MAX_TRACE_BYTES,
   MAX_TRACKED_DOWNLOADS,
   MAX_UNTIMED_POLLS,
   MAX_UPLOADS_IN_FLIGHT,
   MAX_UPLOAD_BASE64,
   MAX_UPLOAD_CHUNKS,
   MAX_WATCHED_FRAMES,
+  MEASURED_CAP_MS,
+  MEASURED_DRAWN_MS,
+  MEASURED_QUIET_MS,
+  MEASURED_TAIL_MS,
   MIN_INLINE_FRAME_PX,
   MODIFIER_BITS,
   MOUSE_BUTTONS,
@@ -78,6 +85,8 @@ import {
   SNAPSHOT_SETTLE_POLL_MS,
   SNAPSHOT_STYLES,
   STAGE_FOLD_BYTES,
+  TRACE_CATEGORIES,
+  TRACE_END_MS,
   GPU_RESTART_MS,
   GPU_RESTART_POLL_MS,
   UPLOAD_TTL_MS,
@@ -161,6 +170,13 @@ import {
   zoomCrop,
   zoomFactor,
 } from "./lib/png.js";
+import {
+  eventsOfTab,
+  newSightings,
+  noteFrames,
+  noteSeen,
+  traceReport,
+} from "./lib/trace_report.js";
 import { uncoverSource } from "./lib/uncover.js";
 import {
   NAME_SCAN_LIMITS,
@@ -783,6 +799,12 @@ function makeTabState(tabId, origin) {
     // since -- a full-page shot is document-space, not click-space. null when no valid screenshot is
     // outstanding.
     lastShot: null,
+
+    // The trace being taken for browser_performance, { ended, end, frames, seen }: a promise of what Chrome
+    // says of it when it stops, what settles that, the hold on the tab's frames, and what else was seen.
+    trace: null,
+    // The script that draws the control presence into each new document, as Chrome numbers it.
+    presenceScript: "",
 
     // Live network-activity tracking for browser_wait_for network_idle: the IDS of the in-flight
     // requests and the timestamp of the last request start/finish. Fed by the CDP Network domain
@@ -3840,6 +3862,7 @@ const COMMAND_TABLE = new Map([
   ["listWindows", { fn: handleListWindows, tab: false, args: false }],
   ["window", { fn: handleWindow, tab: false, args: true }],
   ["emulate", { fn: handleEmulate, tab: true, args: true }],
+  ["performance", { fn: handlePerformance, tab: true, args: true }],
   ["print", { fn: handlePrint, tab: true, args: true }],
   ["permission", { fn: handlePermission, tab: false, args: true }],
   ["storage", { fn: handleStorage, tab: true, args: true }],
@@ -7735,11 +7758,7 @@ async function enableSessionDomains(session, state) {
     }).catch((e) => {
       console.warn("[ChromeControlMCP] focus emulation unavailable:", e);
     }),
-    sendCdp(tabId, "Page.addScriptToEvaluateOnNewDocument", {
-      source: presenceOnNewDocumentScript(tabId),
-    }).catch((e) => {
-      console.warn("[ChromeControlMCP] presence registration unavailable:", e);
-    }),
+    registerPresence(state),
     sendCdp(tabId, "Runtime.addBinding", { name: PICKER_BINDING }).catch(
       () => {},
     ),
@@ -7921,6 +7940,10 @@ function releaseTabState(session, state, { went = false } = {}) {
   state.presenceKey = null;
   state.storageContext = null;
   state.lastShot = null; // and any screenshot coordinates are against a dead render
+  if (state.trace) {
+    state.trace.end(null); // which ended with the attachment
+    state.trace = null;
+  }
   state.pendingDialogPolicy = null; // an armed dialog response does not carry across attachments
   state.dialogArmActive = false;
   state.lastDialog = null; // nor does a prior page's dialog report
@@ -8604,6 +8627,12 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
     }
     return;
   }
+  if (method === "Tracing.tracingComplete") {
+    if (tab.trace) {
+      tab.trace.end(params || {});
+    }
+    return;
+  }
   // A request held for browser_route or browser_http_auth, in the page or in a frame of another
   // site. It is answered in the session that holds it, whichever frame a command is acting in.
   if (method === "Fetch.requestPaused") {
@@ -8612,6 +8641,9 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
   }
   if (!source.sessionId && GOING_EVENTS.test(method)) {
     noteGoing(tab, method, params || {});
+  }
+  if (tab.trace) {
+    noteSeen(tab.trace.seen, method, params || {}, !source.sessionId);
   }
   // A script or a link sends a frame of the page's process elsewhere. The new page comes later than
   // the reply to the click that asked for it, which is to say that something is changing.
@@ -12479,6 +12511,35 @@ function presenceOnNewDocumentScript(tabId) {
   );
 }
 
+async function registerPresence(tab) {
+  try {
+    const { identifier } = await sendCdp(
+      tab.id,
+      "Page.addScriptToEvaluateOnNewDocument",
+      { source: presenceOnNewDocumentScript(tab.id) },
+      null,
+    );
+    tab.presenceScript = identifier || "";
+  } catch (e) {
+    console.warn("[ChromeControlMCP] presence registration unavailable:", e);
+  }
+}
+
+// While the speed of @p tab is measured nothing of ours is drawn into its pages: the badge would be the
+// first thing painted on one that comes up empty, and be reported as the page's own first paint.
+async function withholdPresence(tab) {
+  const { presenceScript: identifier } = tab;
+  if (identifier) {
+    tab.presenceScript = "";
+    await sendCdp(
+      tab.id,
+      "Page.removeScriptToEvaluateOnNewDocument",
+      { identifier },
+      null,
+    );
+  }
+}
+
 function presenceStateKey(tab, x, y, look) {
   return tab.domEpoch + "|" + look.rgb + "|" + look.label + "|" + x + "," + y;
 }
@@ -12492,6 +12553,9 @@ async function moveAgentCursor(tabId, x, y) {
   const look = presenceLook(tabId);
   if (held) {
     held.tab.cursor = { x, y };
+    if (held.tab.trace) {
+      return; // it is drawn there once the measuring is over
+    }
   }
   // The overlay is usually already on this document, so try the cheap move first and build it
   // only when the nudge reports there is nothing to move (a fresh document, or a page that wiped
@@ -12536,6 +12600,10 @@ async function refreshControlPresence(tabId, force = false) {
     ? presenceStateKey(held.tab, cursor.x, cursor.y, look)
     : null;
   if (!force && held && key !== null && held.tab.presenceKey === key) {
+    return;
+  }
+  if (held && held.tab.trace) {
+    setTabControlBadge(tabId, true);
     return;
   }
   await Promise.all([
@@ -19260,6 +19328,303 @@ async function handleEmulate(session, tabId, args) {
     }
   }
   return { ok: true, applied };
+}
+
+// -- how fast a page is ------------------------------------------------------------------------------
+
+// Begins to measure @p tab, unless @p command, which asked for that, is canceled by the time all is ready.
+async function startTrace(tab, command) {
+  if (tab.trace) {
+    throw new Error(
+      'This tab is being measured already; end that with action "stop".',
+    );
+  }
+  const trace = { seen: newSightings() };
+  trace.ended = new Promise((resolve) => {
+    trace.end = resolve;
+  });
+  tab.trace = trace;
+  // A page nobody can see draws nothing, and has no times to tell of.
+  trace.frames = holdFrames(tab.id);
+  try {
+    const inOthers = [...tab.childSessions.values()];
+    await Promise.all([
+      trace.frames.started,
+      withholdPresence(tab),
+      treeOfFrames(tab, null).then((tree) => {
+        noteFrames(trace.seen, tree, true);
+      }),
+      ...inOthers.map((child) =>
+        askFrame(child, () => treeOfFrames(tab, child.sessionId)).then(
+          ({ value }) => {
+            noteFrames(trace.seen, value, false);
+          },
+        ),
+      ),
+    ]);
+    refuseWhenOver(command);
+    await sendCdp(
+      tab.id,
+      "Tracing.start",
+      {
+        transferMode: "ReturnAsStream",
+        streamCompression: "gzip",
+        traceConfig: {
+          includedCategories: TRACE_CATEGORIES,
+          excludedCategories: ["*"],
+        },
+      },
+      null,
+    );
+    // The profiler starts in the first script to run after this, and takes some 20 ms of it: this one, not
+    // one of the page's.
+    await sendCdp(
+      tab.id,
+      "Runtime.evaluate",
+      { expression: "(() => { for (let i = 0; i < 100; i += 1); })()" },
+      null,
+    ).catch(() => {});
+  } catch (error) {
+    await stopMeasuring(tab, trace);
+    refuseWhenOver(command);
+    throw new Error(
+      "Chrome would not start measuring (" +
+        String((error && error.message) || error) +
+        "). Another tool may be: DevTools' own Performance panel, or another session.",
+      { cause: error },
+    );
+  }
+}
+
+// What a command that is over would still do is done to a tab that others may be using by now.
+function refuseWhenOver(command) {
+  if (command && command.over) {
+    throw new Error(COMMAND_OVER);
+  }
+}
+
+// @p tab is no longer measured: what was withheld for it is back.
+async function stopMeasuring(tab, trace) {
+  if (tab.trace !== trace) {
+    return; // the attachment ended, and all of it with that
+  }
+  tab.trace = null;
+  trace.frames.release(false);
+  await registerPresence(tab);
+  await refreshControlPresence(tab.id, true);
+}
+
+// Ends the trace of @p tab, and gives it as Chrome packed it, in pieces, with whether some was lost.
+async function endTrace(tab) {
+  const { trace } = tab;
+  const ended = raceDeadline(trace.ended, TRACE_END_MS);
+  try {
+    await sendCdp(tab.id, "Tracing.end", {}, null);
+    const { value } = await ended;
+    if (!value || !value.stream) {
+      throw new Error("Chrome did not hand over what it measured; try again.");
+    }
+    const { stream: handle } = value;
+    const pieces = [];
+    let size = 0;
+    for (let last = false; !last;) {
+      const piece = await sendCdp(tab.id, "IO.read", { handle }, null);
+      const bytes = base64ToBytes(piece.data);
+      size += bytes.length;
+      if (size > MAX_TRACE_BYTES) {
+        break;
+      }
+      pieces.push(bytes);
+      last = piece.eof === true;
+    }
+    await sendCdp(tab.id, "IO.close", { handle }, null).catch(() => {});
+    if (size > MAX_TRACE_BYTES) {
+      throw new Error(
+        "Too much happened to be read in one go; measure a shorter time.",
+      );
+    }
+    const { seen } = trace;
+    return {
+      pieces,
+      seen,
+      lost: seen.lost || value.dataLossOccurred === true,
+    };
+  } finally {
+    await stopMeasuring(tab, trace);
+  }
+}
+
+function piped(parts, through) {
+  return new Response(new Blob(parts).stream().pipeThrough(through));
+}
+
+// Until the page has asked for nothing for a while, now that it is up.
+async function untilQuiet(tab, command) {
+  const from = Date.now();
+  for (;;) {
+    refuseWhenOver(command);
+    const now = Date.now();
+    const last = Math.max(from, tab.lastNetworkActivityMs);
+    if (
+      now - from >= MEASURED_CAP_MS ||
+      (tab.inflightRequests.size === 0 && now - last >= MEASURED_QUIET_MS)
+    ) {
+      return;
+    }
+    await new Promise((resolve) => {
+      setTimeout(resolve, MEASURED_QUIET_MS / 10);
+    });
+  }
+}
+
+// Until what was last done to the page is drawn and told of in the trace.
+async function untilTold(tab) {
+  const expression =
+    "new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)))";
+  await raceDeadline(
+    sendCdp(
+      tab.id,
+      "Runtime.evaluate",
+      { expression: `${expression}.then(() => true)`, awaitPromise: true },
+      null,
+    ).catch(() => {}),
+    MEASURED_DRAWN_MS,
+  );
+  await new Promise((resolve) => {
+    setTimeout(resolve, MEASURED_TAIL_MS);
+  });
+}
+
+// An element in a few words, for a report that has only its number.
+const nameElementFn = function () {
+  const MAX_CHARS = 60;
+  const element = this.nodeType === 1 ? this : this.parentElement;
+  if (!element) {
+    return "";
+  }
+  const name = [
+    element.localName,
+    element.id && "#" + element.id,
+    ...[...element.classList].slice(0, 2).map((each) => "." + each),
+  ].join("");
+  const said =
+    element.getAttribute("aria-label") ||
+    element.getAttribute("alt") ||
+    (element.childElementCount < 3 && element.textContent) ||
+    "";
+  const text = said.replace(/\s+/g, " ").trim().slice(0, MAX_CHARS);
+  return text ? name + ' "' + text + '"' : name;
+};
+
+// Measure how fast a page is: as it loads, or from "start" to "stop" while it is used.
+async function handlePerformance(session, tabId, args) {
+  const tab = tabStateOf(session, tabId);
+  const { command } = session;
+  await ensureAttached(session, tabId);
+  const action = args.action || "load";
+  // Ends what was begun when the command, or what it did next, failed.
+  const orEnd = async (next) => {
+    try {
+      refuseWhenOver(command);
+      return await next();
+    } catch (error) {
+      if (tab.trace) {
+        await endTrace(tab).catch(() => {});
+      }
+      throw error;
+    }
+  };
+  if (action === "start") {
+    await startTrace(tab, command);
+    return await orEnd(() => ({ ok: true, measuring: true }));
+  }
+  if (action === "stop") {
+    if (!tab.trace) {
+      throw new Error(
+        'Nothing is being measured in this tab; begin with action "start".',
+      );
+    }
+    await untilTold(tab);
+    return { ok: true, ...(await measured(tab, args)) };
+  }
+  const startGen = session.commandGeneration;
+  const load = async () => {
+    await startTrace(tab, command);
+    const page = await orEnd(async () => {
+      const loaded = await navigateTab(session, tabId, {}, "load", () =>
+        chrome.tabs.reload(tabId, { bypassCache: args.keep_cache !== true }),
+      );
+      await untilQuiet(tab, command);
+      return loaded;
+    });
+    return { ...page, ...(await measured(tab, args)) };
+  };
+  return await raceWithCancel(
+    session,
+    startGen,
+    load(),
+    "Measuring cancelled.",
+  );
+}
+
+// What the trace of @p tab, which ends here, says of its speed.
+async function measured(tab, args) {
+  const { pieces, seen, lost } = await endTrace(tab);
+  const text = await piped(pieces, new DecompressionStream("gzip")).text();
+  const { traceEvents } = JSON.parse(text);
+  const policy = commandOriginPolicy(args);
+  const { report, nodes } = traceReport(traceEvents, seen, (url) =>
+    pageDenial(url, policy)
+      ? null
+      : boundedText(
+          url.replace(/^(data:[^,]{0,40}),.*$/s, "$1,..."),
+          MAX_REPORT_URL_CHARS,
+        ),
+  );
+  await Promise.all(
+    nodes.map(async ({ node, put }) => {
+      const resolved = await sendCdp(
+        tab.id,
+        "DOM.resolveNode",
+        { backendNodeId: node, objectGroup: CDP_OBJECT_GROUP },
+        null,
+      ).catch(() => null);
+      const objectId = resolved && resolved.object && resolved.object.objectId;
+      const name = objectId
+        ? await callOnNode(tab.id, objectId, nameElementFn).catch(() => "")
+        : "";
+      if (name) {
+        put(name);
+      }
+    }),
+  );
+  if (lost) {
+    report.incomplete = true; // Chrome had no room for all of it
+  }
+  if (args.save_trace === true) {
+    const kept = eventsOfTab(
+      traceEvents,
+      seen,
+      (url) => !pageDenial(url, policy),
+    );
+    const data = kept ? await packedTrace(kept) : "";
+    if (data && data.length <= MAX_SAVED_TRACE_BASE64) {
+      report.trace_data = data;
+    } else {
+      report.trace_not_saved = data
+        ? "It is too large; measure a shorter time."
+        : "The page has a frame the origin policy blocks, and a trace tells of that too.";
+    }
+  }
+  return report;
+}
+
+async function packedTrace(traceEvents) {
+  const packed = piped(
+    [JSON.stringify({ traceEvents })],
+    new CompressionStream("gzip"),
+  );
+  return bytesToBase64(new Uint8Array(await packed.arrayBuffer()));
 }
 
 async function handlePrint(session, tabId, args) {
