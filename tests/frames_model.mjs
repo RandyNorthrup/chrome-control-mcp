@@ -76,7 +76,13 @@ export function layoutOf(root) {
     return strings.indexOf(text);
   };
   const docs = withInside(root);
-  const shown = { opacity: "1", "font-size": "16px", "overflow-y": "visible" };
+  const shown = {
+    opacity: "1",
+    "font-size": "16px",
+    "overflow-y": "visible",
+    "content-visibility": "visible",
+    display: "block",
+  };
   const styleOf = (look) =>
     lib.SNAPSHOT_STYLES.map((name) =>
       intern({ ...shown, ...look }[name] ?? "auto"),
@@ -177,6 +183,7 @@ const frameTreeOf = (doc) => ({
 // `options.silentOnHolders` is a Chrome that does not say which frame an <iframe> is in, and
 // `options.late`, given what is asked of which session, says how many milliseconds that takes, or
 // gives a promise that settles then, and with `options.stale` the answer is from before those.
+// `options.scan` answers the question where on a large page some words can be (lib/name_scan.js).
 export async function open(root, options = {}) {
   const docs = numbered(root);
   const world = (doc) => doc.context + 1000;
@@ -328,6 +335,9 @@ export async function open(root, options = {}) {
               );
         if (!doc) {
           throw new Error("Cannot find context with specified id");
+        }
+        if (params.serializationOptions) {
+          return options.scan ? options.scan(doc, params) : { result: {} };
         }
         if (params.awaitPromise) {
           if (doc.restless) {

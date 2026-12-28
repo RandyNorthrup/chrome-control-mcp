@@ -81,8 +81,8 @@ export const INLINE_FRAME_CAPTURE_MS = 1500;
 export const SILENT_FRAME_CAPTURE_MS = 100;
 
 // The computed styles a capture asks DOMSnapshot for, in the order every styles array has them:
-// the cursor says what the page wired to the pointer, and the rest say whether a person looking
-// at the page can see its text.
+// the cursor says what the page wired to the pointer, the last two whether Chrome draws what
+// is in it at all (see uncover.js), and the rest whether a person looking at the page can see its text.
 export const SNAPSHOT_STYLES = [
   "cursor",
   "opacity",
@@ -93,7 +93,32 @@ export const SNAPSHOT_STYLES = [
   "clip-path",
   "overflow-y",
   "color-scheme",
+  "content-visibility",
+  "display",
 ];
+
+// The kinds of box that `content-visibility` has no say over, as their computed `display` names them.
+export const ALWAYS_DRAWN = [
+  "contents",
+  "inline",
+  "inline list-item",
+  "table",
+  "inline-table",
+  "table-caption",
+  "table-row",
+  "table-row-group",
+  "table-header-group",
+  "table-footer-group",
+  "ruby",
+  "ruby-base",
+  "ruby-text",
+  "ruby-base-container",
+  "ruby-text-container",
+];
+
+// What a part drawn for a reading is given as its `clip-path` when it has no size to be seen in until
+// then: a shape that cuts nothing away, which no page has a reason to ask for.
+export const DRAWN_FOR_READING = "inset(0px -1px -1px 0px)";
 
 export const MAX_READ_CHARS = 200000;
 
@@ -102,6 +127,10 @@ export const MAX_READ_CHARS = 200000;
 export const DEFAULT_READ_CHARS = 30000;
 
 export const NAV_TIMEOUT_MS = 15000;
+// How long a navigation the page asked for may take to begin, and how long after a frame has stopped
+// loading a page Chrome had kept whole may take to be there.
+export const NAV_START_MS = 1000;
+export const NAV_STOPPED_MS = 50;
 
 export const DEFAULT_SCROLL_PX = 400;
 

@@ -931,6 +931,7 @@ export function pageReadFn(
   maxChars,
   presenceIds,
   readAll = false,
+  alwaysDrawn = [],
 ) {
   const lifted = [];
   for (const id of presenceIds) {
@@ -961,7 +962,26 @@ export function pageReadFn(
           return false;
         }
       }
-      return true;
+      // What is folded away has a size all the same.
+      return typeof el.checkVisibility !== "function" || el.checkVisibility();
+    };
+    // Which of what is in an element is folded away with it: all, or in a closed <details> all but
+    // its summary. (bodyContainsText has the same.)
+    const foldedIn = (el, cs) => {
+      if (
+        cs &&
+        cs.contentVisibility === "hidden" &&
+        !alwaysDrawn.includes(cs.display)
+      ) {
+        return () => true;
+      }
+      const content =
+        el.tagName === "DETAILS" && getComputedStyle(el, "::details-content");
+      if (!content || content.contentVisibility !== "hidden") {
+        return () => false;
+      }
+      const summary = el.querySelector(":scope > summary");
+      return (node) => node !== summary;
     };
     const deepQueryAll = (root, sel, acc) => {
       if (!root || typeof root.querySelectorAll !== "function") {
@@ -1135,6 +1155,33 @@ export function pageReadFn(
           (color === null || (ink[3] !== 0 && !alike(ink, color))),
       );
     };
+    // Chrome puts off drawing some parts of a page until they are scrolled to, and one may have no size
+    // until then. All in the document or shadow tree @p el is in are tried at once.
+    const grown = new Map();
+    const growsOnceDrawn = (el) => {
+      if (!grown.has(el)) {
+        const parts = [...el.getRootNode().querySelectorAll("*")].filter(
+          (each) => getComputedStyle(each).contentVisibility === "auto",
+        );
+        const drawn = { contentVisibility: "visible" };
+        const tried = parts.map((each) => {
+          const animation = each.animate([drawn, drawn], {
+            duration: 1,
+            fill: "both",
+          });
+          animation.pause();
+          return animation;
+        });
+        for (const each of parts) {
+          const { width, height } = each.getBoundingClientRect();
+          grown.set(each, width > 1 && height > 1);
+        }
+        for (const animation of tried) {
+          animation.cancel();
+        }
+      }
+      return grown.get(el) === true;
+    };
     const hidesItsText = (el, cs, clipped) => {
       if (
         /^(?:inset\((?:[5-9]\d|100)(?:\.\d+)?%|(?:circle|ellipse)\(0)/.test(
@@ -1156,8 +1203,11 @@ export function pageReadFn(
         return false;
       }
       const r = el.getBoundingClientRect();
+      const nothing = r.width <= 1 || r.height <= 1;
       return (
-        (clips && (r.width <= 1 || r.height <= 1)) ||
+        (clips &&
+          nothing &&
+          !(cs.contentVisibility === "auto" && growsOnceDrawn(el))) ||
         (moved &&
           r.width > 0 &&
           (r.right + (window.scrollX || 0) <= -1000 ||
@@ -1284,8 +1334,11 @@ export function pageReadFn(
               tag !== "HTML" &&
               Boolean(cs && cs.overflow && cs.overflow !== "visible")),
         };
+        const folded = foldedIn(node, cs);
+        const within = (child) =>
+          folded(child) ? { ...inside, hidden: true } : inside;
         if (node.shadowRoot) {
-          walk(node.shadowRoot, false, nextPre, inside);
+          walk(node.shadowRoot, false, nextPre, within(node.shadowRoot));
         } else {
           if (
             tag.indexOf("-") > 0 &&
@@ -1298,7 +1351,7 @@ export function pageReadFn(
             }
           }
           for (let c = node.firstChild; c; c = c.nextSibling) {
-            walk(c, false, nextPre, inside);
+            walk(c, false, nextPre, within(c));
           }
         }
         if (tag === "TD" || tag === "TH") {
@@ -1481,6 +1534,28 @@ export function pageReadFn(
   }
 }
 
+// Resolves to whether the element, in a part of the page that Chrome puts off drawing until it is
+// scrolled near, is drawn: as soon as it is, and after @p ms at the latest.
+export function untilDrawnFn(ms) {
+  return new Promise((resolve) => {
+    const giveUp = performance.now() + ms;
+    const look = () => {
+      const drawn = this.checkVisibility({ contentVisibilityAuto: true });
+      if (drawn || !this.checkVisibility() || performance.now() >= giveUp) {
+        resolve(drawn);
+        return;
+      }
+      // A frame draws it. One that is not shown comes late or never, so the clock is asked as well.
+      const timer = setTimeout(look, 50);
+      requestAnimationFrame(() => {
+        clearTimeout(timer);
+        setTimeout(look, 0);
+      });
+    };
+    look();
+  });
+}
+
 // Whether the element's whole box is visible as the page stands, so bringing it into view would
 // move nothing: inside the viewport, and inside every scrolling container around it. Only in the
 // top document (an element in a frame is in view only if the frame is, which this cannot see) and
@@ -1530,6 +1605,11 @@ export function whollyInViewFn(withViewport) {
       height: Math.round(ih),
     };
   };
+  // In a part of the page that Chrome puts off drawing until it is scrolled near.
+  const later =
+    typeof this.checkVisibility === "function" &&
+    this.checkVisibility() &&
+    !this.checkVisibility({ contentVisibilityAuto: true });
   const finish = (inView) =>
     withViewport === true
       ? {
@@ -1537,9 +1617,10 @@ export function whollyInViewFn(withViewport) {
           view: inView ? readView() : null,
           framed: window !== window.top,
           gone: this.isConnected === false,
+          later,
         }
       : inView;
-  if (window !== window.top) {
+  if (window !== window.top || later) {
     return finish(false);
   }
   const v = window.visualViewport;
@@ -1577,6 +1658,147 @@ export function whollyInViewFn(withViewport) {
     }
   }
   return finish(false);
+}
+
+// -- a link in a picture -----------------------------------------------------------------------
+//
+// An <area> of an image map is a link like any other, to Chrome's accessibility tree and to whoever
+// clicks on it, but it has no box: only a shape on the picture that uses its map.
+
+// The picture on show that the <area> it is called on is a part of, or null.
+export function areaPictureFn() {
+  const map =
+    this.localName === "area" && this.closest ? this.closest("map") : null;
+  if (!map) {
+    return null;
+  }
+  for (const picture of this.getRootNode().querySelectorAll("img[usemap]")) {
+    const [, name] = /#(.*)$/s.exec(picture.useMap) || [];
+    if (
+      name &&
+      (name === map.name || name === map.id) &&
+      picture.getClientRects().length > 0
+    ) {
+      return picture;
+    }
+  }
+  return null;
+}
+
+// Where on the picture it is called on @p area is: its edges and a point in it, as shares of how wide
+// and high the picture is, and `rect`, the same edges in pixels. Null when it has nothing there that a
+// click could reach. Chrome counts from the picture's outer corner, with its border and padding in it.
+// The first of a map's areas that has a point is the one that is clicked at it, a default one the last.
+export function areaRegionFn(area) {
+  const width = this.offsetWidth;
+  const height = this.offsetHeight;
+  const shapeOf = (each) => {
+    const at = (each.getAttribute("coords") || "")
+      .split(/[\s,;]+/)
+      .map(parseFloat)
+      .filter(Number.isFinite);
+    const shape = (each.getAttribute("shape") || "rect").toLowerCase();
+    if (shape === "default") {
+      return { box: [0, 0, width, height], has: () => true, last: true };
+    }
+    if (shape.startsWith("circ")) {
+      const [x, y, r] = at;
+      return {
+        box: [x - r, y - r, x + r, y + r],
+        has: (px, py) => Math.hypot(px - x, py - y) < r,
+      };
+    }
+    if (shape.startsWith("poly")) {
+      const xs = at.filter((_value, i) => i % 2 === 0);
+      const ys = at.filter((_value, i) => i % 2 === 1);
+      const corners = Math.min(xs.length, ys.length);
+      return {
+        box: [
+          Math.min(...xs),
+          Math.min(...ys),
+          Math.max(...xs),
+          Math.max(...ys),
+        ],
+        // In it is what a line to the left crosses an odd number of its sides from.
+        has: (px, py) => {
+          let inside = false;
+          for (let i = 0, j = corners - 1; i < corners; j = i, i += 1) {
+            if (
+              ys[i] > py !== ys[j] > py &&
+              px > xs[i] + ((py - ys[i]) * (xs[j] - xs[i])) / (ys[j] - ys[i])
+            ) {
+              inside = !inside;
+            }
+          }
+          return inside;
+        },
+      };
+    }
+    const [a, b, c, d] = at;
+    const box = [
+      Math.min(a, c),
+      Math.min(b, d),
+      Math.max(a, c),
+      Math.max(b, d),
+    ];
+    return {
+      box,
+      has: (px, py) =>
+        px >= box[0] && py >= box[1] && px < box[2] && py < box[3],
+    };
+  };
+  const { box } = shapeOf(area);
+  const left = Math.max(0, box[0]);
+  const top = Math.max(0, box[1]);
+  const right = Math.min(width, box[2]);
+  const bottom = Math.min(height, box[3]);
+  if (!(right > left && bottom > top)) {
+    return null;
+  }
+  // From the middle outward, for the middle of a shape need not be in it, or be another's.
+  const STEPS = 24;
+  const points = [];
+  for (let i = 0; i <= STEPS; i += 1) {
+    for (let j = 0; j <= STEPS; j += 1) {
+      // Half a step in from the edges, but for the middle itself.
+      const u = i === STEPS ? 0.5 : (i + 0.5) / STEPS;
+      const v = j === STEPS ? 0.5 : (j + 0.5) / STEPS;
+      points.push([u, v, Math.hypot(u - 0.5, v - 0.5)]);
+    }
+  }
+  points.sort((a, b) => a[2] - b[2]);
+  const areas = [...area.closest("map").querySelectorAll("area")]
+    .map((each) => ({ each, last: false, ...shapeOf(each) }))
+    .sort((a, b) => a.last - b.last);
+  const isMine = (x, y) =>
+    (areas.find(({ has }) => has(x, y)) || {}).each === area;
+  const places = points.map(([u, v]) => [
+    left + u * (right - left),
+    top + v * (bottom - top),
+  ]);
+  // Not at its very edge where there is a choice: a pointer is at whole pixels.
+  const EDGE = 2;
+  const mine =
+    places.find(
+      ([x, y]) =>
+        isMine(x, y) &&
+        isMine(x - EDGE, y) &&
+        isMine(x + EDGE, y) &&
+        isMine(x, y - EDGE) &&
+        isMine(x, y + EDGE),
+    ) || places.find(([x, y]) => isMine(x, y));
+  if (!mine) {
+    return null;
+  }
+  return {
+    left: left / width,
+    top: top / height,
+    right: right / width,
+    bottom: bottom / height,
+    x: mine[0] / width,
+    y: mine[1] / height,
+    rect: { x: left, y: top, width: right - left, height: bottom - top },
+  };
 }
 
 // Move a cursor that is ALREADY there, and say so if it is not.

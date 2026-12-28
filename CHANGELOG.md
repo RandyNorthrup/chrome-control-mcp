@@ -96,6 +96,12 @@ the user cannot see are marked; and the server speaks the newest MCP revision.
   other: a click takes five round trips to the page and not eight. A screenshot wakes a tab in the
   background while it asks how large the page is, and of a window behind another it no longer waits a third of
   a second for a frame that may not come.
+- On a page of 150 elements or more, `browser_find` and `target` ask the page which elements can have the
+  words and read those, not the whole page. On GitHub's Linux machines a search of 485 elements went from 51 to
+  75 milliseconds down to 15 to 20, one of 1,205 from 126 to 172 down to 23 to 31, and one of 3,005 from 313 to
+  402 down to 37 to 45. One the page cannot settle that way reads all of it as before, 3 to 11 milliseconds later.
+- Chrome builds no accessibility tree while a page loads, only when something is read from it. A page of
+  12,000 elements loaded in 459 milliseconds and not 943.
 - Built with Qt 6.12.1, and the Linux archives carry only the ICU libraries Qt loads.
 
 ### Fixed
@@ -123,6 +129,9 @@ the user cannot see are marked; and the server speaks the newest MCP revision.
 - A file picker that a frame of another site opened was not caught: Chrome canceled it, or in the tab in
   front showed its own dialog, which an agent can neither see nor answer. `browser_upload` by `ref` failed in such a frame, and
   `showOpenFilePicker` in every frame, and in a page that a click had led to less than two seconds before.
+- A frame that asked for a file after the page had, or after another frame, took away the picker of the one
+  before it, even a frame the origin policy blocks. Each keeps its own now, and `browser_upload` with a
+  `frame_id` answers that frame's.
 - When the user ended control within about two seconds of an agent's click, or went back to a page such a click
   had led away from, the page's next `showOpenFilePicker` was never answered.
 - `browser_upload` could fail with `No node with given id found` after a click that opened a file picker. A
@@ -157,6 +166,18 @@ the user cannot see are marked; and the server speaks the newest MCP revision.
   and response bodies, and `browser_dialog` and `changes` what they said in a dialog. The console and
   the network list now count what they withhold as `blocked_by_policy`; of a dialog the kind and the
   answer are left.
+- What a page puts off drawing until it is scrolled to, with `content-visibility: auto`, was in no snapshot
+  or find, so the far part of many long pages could not be found or clicked.
+- `browser_wait_for` took words in a closed `<details>`, in a part folded away with
+  `content-visibility: hidden` or at no opacity for shown, and with `visible: true` an element in one.
+  `browser_read` gave the folded words like any others; it now marks them `[invisible: ...]`.
+- An element folded away was given a place on the page, where something else is.
+- A link in a picture, an `<area>` of an image map, was listed but could not be clicked, hovered, measured or
+  brought into view: it has no box, only a shape on the picture. It is now acted on where that shape is.
+- A form sent by a click or with Enter, and at times a link, was reported as having changed nothing when the
+  server took its time to answer. The reply waits for the next page now, as it mostly did for a link, up to 15
+  seconds, and then has `loading: true`; a link that leads to a file or to nothing is told as soon as that is known.
+- The `title` an action reported for the page it led to could be the page's address, read before its title.
 - A click that scrolled answered before a busy machine had drawn the page, so the page read next was
   one frame old. On one too busy to draw it in three seconds, whoever looks at the page next waits for it.
 - A screenshot failed with `Unable to capture screenshot` while Chrome's GPU process was starting again, as it
@@ -170,6 +191,8 @@ the user cannot see are marked; and the server speaks the newest MCP revision.
 - Copying a whole page took the text of the badge drawn on it as well.
 - The frame, badge and pointer were pink for every agent, whatever the color of its tab group, and a page's
   own styles could hide them. Each has its group's color now, and no style of a page's outranks theirs.
+- A scroll with the wheel that took a slow machine more than two seconds was reported before it had ended. The
+  reply waits for the page to say that it has, for up to 5 seconds.
 - A scroll with the wheel over an iframe reported 0 and room left, whether the iframe had moved or what is
   around it. The reply says what moved, with the `frame_id` or as `page_scrolled`.
 - A command that was canceled in the middle could still do the rest of what it was sent for, clicks,

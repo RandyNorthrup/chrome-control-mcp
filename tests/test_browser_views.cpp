@@ -38,9 +38,15 @@ using chrome_control_mcp::browser::renderFind;
 using chrome_control_mcp::browser::renderOutline;
 using chrome_control_mcp::browser::renderSnapshot;
 using chrome_control_mcp::browser::resolveTarget;
+using chrome_control_mcp::browser::searchWords;
+using chrome_control_mcp::browser::settles;
 using chrome_control_mcp::browser::SnapshotLine;
 using chrome_control_mcp::browser::SnapshotView;
+using chrome_control_mcp::browser::TargetAnswer;
+using chrome_control_mcp::browser::targetAnswer;
+using chrome_control_mcp::browser::targetNames;
 using chrome_control_mcp::browser::targetPhrases;
+using chrome_control_mcp::browser::targetWords;
 using chrome_control_mcp::browser::withTargetRefs;
 
 namespace {
@@ -225,6 +231,105 @@ QVector<qsizetype> changeCounts(const QString &reply) {
           match.captured(3).toLongLong()};
 }
 
+// A search in plain words, as browser_find's query is.
+FindQuery naturalQuery(const QString &text) {
+  FindQuery query;
+  query.text = text;
+  query.natural = true;
+  return query;
+}
+
+// A page of elements whose names are made of few words, so that they share
+// them, one inside another.
+QJsonArray randomPage(QRandomGenerator &dice) {
+  static const QStringList kWords{
+      QStringLiteral("the"), QStringLiteral("Save"), QStringLiteral("open"),
+      QStringLiteral("17"),  QStringLiteral("170"),  QStringLiteral("button"),
+      QStringLiteral("a")};
+  static const QStringList kRoles{
+      QStringLiteral("button"), QStringLiteral("link"), QStringLiteral("group"),
+      QStringLiteral("dialog"), QStringLiteral("textbox")};
+  const auto words = [&dice](int most) {
+    QStringList some;
+    for (int i = dice.bounded(1, most + 1); i > 0; --i) {
+      some.append(kWords.at(dice.bounded(kWords.size())));
+    }
+    return some.join(QLatin1Char(' '));
+  };
+  QJsonArray nodes;
+  int depth = 0;
+  for (int backend = 1; backend <= 30; ++backend) {
+    const QString role = kRoles.at(dice.bounded(kRoles.size()));
+    const bool control = role != QLatin1String("group");
+    QJsonObject node =
+        rec(backend, role, dice.bounded(5) == 0 ? QString() : words(4), depth,
+            control, dice.bounded(3) == 0);
+    if (role == QLatin1String("textbox")) {
+      node.insert(QStringLiteral("placeholder"), words(3));
+    }
+    nodes.append(node);
+    depth = dice.bounded(depth + 2);
+  }
+  return nodes;
+}
+
+// What the extension sends of @p nodes when only some are asked for: those
+// @p wanted picks, all that is in them, what they are in, and here and there
+// one that nobody asked for.
+template <typename Wanted>
+QJsonArray partOf(const QJsonArray &nodes, QRandomGenerator &dice,
+                  const Wanted &wanted) {
+  const auto depthAt = [&nodes](qsizetype i) {
+    return nodes.at(i).toObject().value(QStringLiteral("depth")).toInt();
+  };
+  QSet<qsizetype> kept;
+  for (qsizetype i = 0; i < nodes.size(); ++i) {
+    if (!wanted(nodes.at(i).toObject()) && dice.bounded(12) != 0) {
+      continue;
+    }
+    kept.insert(i);
+    for (qsizetype in = i + 1; in < nodes.size() && depthAt(in) > depthAt(i);
+         ++in) {
+      kept.insert(in);
+    }
+    int depth = depthAt(i);
+    for (qsizetype up = i - 1; up >= 0 && depth > 0; --up) {
+      if (depthAt(up) < depth) {
+        depth = depthAt(up);
+        kept.insert(up);
+      }
+    }
+  }
+  QJsonArray part;
+  for (qsizetype i = 0; i < nodes.size(); ++i) {
+    if (kept.contains(i)) {
+      part.append(nodes.at(i));
+    }
+  }
+  return part;
+}
+
+// The refs of @p view by node, to hand to another view of the same page.
+QHash<qint64, QString> refsByNode(const SnapshotView &view) {
+  QHash<qint64, QString> refs;
+  for (const auto &[ref, entry] : view.ref_entries) {
+    refs.insert(entry.backend_node_id, ref);
+  }
+  return refs;
+}
+
+// Whether the name of @p node, or its placeholder, has every one of @p words.
+bool saysAll(const QJsonObject &node, const QStringList &words) {
+  const auto has = [&words](const QString &text) {
+    return std::all_of(words.cbegin(), words.cend(),
+                       [&text](const QString &word) {
+                         return text.contains(word, Qt::CaseInsensitive);
+                       });
+  };
+  return has(node.value(QStringLiteral("name")).toString()) ||
+         has(node.value(QStringLiteral("placeholder")).toString());
+}
+
 // Take @p page as the reply to a click that asked for the changes.
 QString clickChanges(BrowserBridgeSession &session, const QString &ref,
                      QJsonObject page) {
@@ -276,6 +381,15 @@ private slots:
   static void target_aLeadIsNotAnAnswer();
   static void target_argumentsBecomeRefsInOrder();
   static void target_isOfferedWhereverOneElementIsNamed();
+  static void words_areWhatEveryMatchMustHave();
+  static void names_areWhatAPhraseWouldSettleOn();
+  static void part_settlesASearchOnlyAsTheWholePageWould();
+  static void part_namesATargetOnlyAsTheWholePageWould();
+  static void part_ofOneNameNamesOnlyThat();
+  static void part_agreesWithTheWholePageOnRandomPages();
+  static void session_aSearchSendsItsWordsAndMayAskForAll();
+  static void session_aSearchForTargetsSendsTheirNames();
+  static void session_partOfAPageIsNotALook();
   static void changes_listWhatIsNewChangedAndGone();
   static void changes_countAnElementsContentsOnce();
   static void changes_pastTheEndOfACutCaptureAreNotGuessed();
@@ -913,6 +1027,368 @@ void BrowserViewsTests::target_argumentsBecomeRefsInOrder() {
   QCOMPARE(phrases("browser_navigate", QJsonObject{{QStringLiteral("target"),
                                                     QStringLiteral("x")}}),
            QString());
+}
+
+void BrowserViewsTests::words_areWhatEveryMatchMustHave() {
+  const auto words = [](const QString &phrase) {
+    return searchWords(naturalQuery(phrase)).value(0);
+  };
+  using Words = QStringList;
+  QCOMPARE(words(QStringLiteral("Open  Invoice 17")),
+           (Words{QStringLiteral("open"), QStringLiteral("invoice"),
+                  QStringLiteral("17")}));
+  // Words that name a role, the speaker's article, and letters too few to miss
+  // a name for are not looked for; unless there is nothing else.
+  QCOMPARE(words(QStringLiteral("the Save a draft button")),
+           (Words{QStringLiteral("save"), QStringLiteral("draft")}));
+  QCOMPARE(words(QStringLiteral("button \"The end\"")),
+           (Words{QStringLiteral("end")}));
+  QCOMPARE(words(QStringLiteral("a b")),
+           (Words{QStringLiteral("a"), QStringLiteral("b")}));
+  // Literal text has them all.
+  FindQuery literal;
+  literal.text = QStringLiteral("the Save-button");
+  QCOMPARE(searchWords(literal).value(0),
+           (Words{QStringLiteral("the"), QStringLiteral("save"),
+                  QStringLiteral("button")}));
+  // Of several searches one that cannot be told so stands for all.
+  FindQuery several;
+  several.queries = {QStringLiteral("Save"), QStringLiteral("Open file")};
+  QCOMPARE(searchWords(several).size(), 2);
+  several.queries.append(QStringLiteral("button"));
+  QVERIFY(searchWords(several).isEmpty());
+  FindQuery regex;
+  regex.regex = QStringLiteral("Save.*");
+  QVERIFY(searchWords(regex).isEmpty());
+  FindQuery role;
+  role.role = QStringLiteral("button");
+  QVERIFY(searchWords(role).isEmpty());
+  QVERIFY(targetWords({}).isEmpty());
+  QVERIFY(targetWords({QStringLiteral("...")}).isEmpty());
+  QCOMPARE(targetWords({QStringLiteral("Save"), QStringLiteral("Go on")}),
+           (QVector<Words>{{QStringLiteral("save")},
+                           {QStringLiteral("go"), QStringLiteral("on")}}));
+}
+
+void BrowserViewsTests::names_areWhatAPhraseWouldSettleOn() {
+  const auto name = [](const QString &phrase) {
+    return targetNames({phrase}).value(0);
+  };
+  using Names = QStringList;
+  QCOMPARE(name(QStringLiteral(" Open  Invoice 17 ")),
+           (Names{QStringLiteral("open invoice 17")}));
+  QCOMPARE(name(QStringLiteral("Open invoice 17 button")),
+           (Names{QStringLiteral("open invoice 17")}));
+  QCOMPARE(name(QStringLiteral("button \"The end\"")),
+           (Names{QStringLiteral("the end")}));
+  // Whose the article is depends on whether a name has it.
+  QCOMPARE(name(QStringLiteral("the Save button")),
+           (Names{QStringLiteral("save"), QStringLiteral("the save")}));
+  QVERIFY(name(QStringLiteral("the button")).isEmpty());
+  QVERIFY(name(QStringLiteral("button")).isEmpty());
+  // Longer than names are kept, where one that is cut short could pass for it.
+  QVERIFY(name(QStringLiteral("long ").repeated(24)).isEmpty() == false);
+  QVERIFY(name(QStringLiteral("long ").repeated(25)).isEmpty());
+  QCOMPARE(
+      targetNames({QStringLiteral("button"), QStringLiteral("Save")}).size(),
+      2);
+}
+
+void BrowserViewsTests::part_settlesASearchOnlyAsTheWholePageWould() {
+  const auto part = [](const QJsonArray &nodes) {
+    return renderSnapshot(capture(nodes));
+  };
+  const FindQuery save = naturalQuery(QStringLiteral("Save file"));
+  QVERIFY(settles(part({rec(1, QStringLiteral("button"),
+                            QStringLiteral("Save file"), 0, true)}),
+                  save));
+  // Nothing found, or no more than some of the words, may be found elsewhere.
+  QVERIFY(!settles(part({}), save));
+  QVERIFY(!settles(
+      part({rec(1, QStringLiteral("button"), QStringLiteral("Save"), 0, true)}),
+      save));
+  // So may a button, where only a heading has the name.
+  QVERIFY(!settles(part({rec(1, QStringLiteral("heading"),
+                             QStringLiteral("Save file button"), 0)}),
+                   naturalQuery(QStringLiteral("Save file button"))));
+  // Two alike are told apart by what is beside them, which is not here, or by
+  // what they are in, which is.
+  const QJsonObject one =
+      rec(2, QStringLiteral("button"), QStringLiteral("Save file"), 1, true);
+  const QJsonObject two =
+      rec(4, QStringLiteral("button"), QStringLiteral("Save file"), 1, true);
+  const auto box = [](int backend, const QString &name) {
+    return rec(backend, QStringLiteral("group"), name, 0);
+  };
+  QVERIFY(!settles(
+      part({box(1, QStringLiteral("Left")), one, box(3, QString()), two}),
+      save));
+  QVERIFY(!settles(
+      part({box(1, QString()), one, box(3, QStringLiteral("Right")), two}),
+      save));
+  QVERIFY(settles(part({box(1, QStringLiteral("Left")), one,
+                        box(3, QStringLiteral("Right")), two}),
+                  save));
+  // Every one of several searches has to be.
+  FindQuery several;
+  several.queries = {QStringLiteral("Save file"), QStringLiteral("Open")};
+  QVERIFY(!settles(part({one}), several));
+  QVERIFY(settles(part({one, rec(5, QStringLiteral("link"),
+                                 QStringLiteral("Open"), 0, true)}),
+                  several));
+}
+
+void BrowserViewsTests::part_namesATargetOnlyAsTheWholePageWould() {
+  const auto answer = [](const QJsonArray &nodes, const QString &phrase) {
+    return targetAnswer(renderSnapshot(capture(nodes)), phrase, false);
+  };
+  const QJsonObject save =
+      rec(1, QStringLiteral("button"), QStringLiteral("Save file"), 0, true);
+  QCOMPARE(answer({save}, QStringLiteral("Save file")), TargetAnswer::kFound);
+  QCOMPARE(answer({save}, QStringLiteral("Save")), TargetAnswer::kFound);
+  // What has all the words is all here: without one there is none.
+  QCOMPARE(answer({}, QStringLiteral("Save file")), TargetAnswer::kNone);
+  QCOMPARE(answer({rec(1, QStringLiteral("statictext"),
+                       QStringLiteral("Save file"), 0)},
+                  QStringLiteral("Save file")),
+           TargetAnswer::kNone);
+  // Two alike are listed with what is beside them.
+  QCOMPARE(answer({save, rec(2, QStringLiteral("button"),
+                             QStringLiteral("Save file"), 0, true)},
+                  QStringLiteral("Save file")),
+           TargetAnswer::kUnsure);
+  // A role alone, and a role taken for part of the name, are for the whole.
+  QCOMPARE(answer({save}, QStringLiteral("button")), TargetAnswer::kUnsure);
+  QCOMPARE(answer({save}, QStringLiteral("Save file link")),
+           TargetAnswer::kUnsure);
+}
+
+void BrowserViewsTests::part_ofOneNameNamesOnlyThat() {
+  const auto answer = [](const QJsonArray &nodes, const QString &phrase) {
+    return targetAnswer(renderSnapshot(capture(nodes)), phrase, true);
+  };
+  const QJsonObject open = rec(1, QStringLiteral("button"),
+                               QStringLiteral("Open invoice 17"), 0, true);
+  QCOMPARE(answer({open}, QStringLiteral("open invoice 17")),
+           TargetAnswer::kFound);
+  QCOMPARE(answer({open}, QStringLiteral("the Open invoice 17 button")),
+           TargetAnswer::kFound);
+  // Others that are not here may be as good as this one, or better.
+  QCOMPARE(answer({open}, QStringLiteral("Open invoice")),
+           TargetAnswer::kUnsure);
+  QCOMPARE(answer({open}, QStringLiteral("invoice 17")), TargetAnswer::kUnsure);
+  QCOMPARE(answer({}, QStringLiteral("Open invoice 17")),
+           TargetAnswer::kUnsure);
+  // A placeholder or a text that is the name is as good as the name.
+  QJsonObject field = rec(2, QStringLiteral("textbox"), QString(), 0, true);
+  field.insert(QStringLiteral("placeholder"), QStringLiteral("Invoice"));
+  QCOMPARE(answer({field}, QStringLiteral("Invoice field")),
+           TargetAnswer::kFound);
+}
+
+// Whatever part of a page the extension sends, an answer from it is the one the
+// whole page gives: to a search, to a target, and to a target by its whole
+// name.
+void BrowserViewsTests::part_agreesWithTheWholePageOnRandomPages() {
+  QRandomGenerator dice(20261227);
+  const QStringList phrases{
+      QStringLiteral("Save"),         QStringLiteral("open 17"),
+      QStringLiteral("the open"),     QStringLiteral("the save button"),
+      QStringLiteral("17 link"),      QStringLiteral("button \"open 17\""),
+      QStringLiteral("save open"),    QStringLiteral("17 170 field"),
+      QStringLiteral("\"the open\""), QStringLiteral("a save")};
+  int settled = 0;
+  int found = 0;
+  int none = 0;
+  int by_name = 0;
+  for (int round = 0; round < 1000; ++round) {
+    const QJsonArray nodes = randomPage(dice);
+    const SnapshotView whole = renderSnapshot(capture(nodes));
+    const QString phrase = phrases.at(dice.bounded(phrases.size()));
+    const FindQuery query = naturalQuery(phrase);
+    const auto partWith = [&](const auto &wanted) {
+      return renderSnapshot(capture(partOf(nodes, dice, wanted)),
+                            refsByNode(whole), 1000, {});
+    };
+    const QStringList words = searchWords(query).value(0);
+    QVERIFY(!words.isEmpty());
+    const SnapshotView part = partWith(
+        [&words](const QJsonObject &node) { return saysAll(node, words); });
+    if (settles(part, query)) {
+      ++settled;
+      QCOMPARE(renderFind(part, query), renderFind(whole, query));
+    }
+    const QString meant = resolveTarget(whole, phrase, nullptr);
+    switch (targetAnswer(part, phrase, false)) {
+    case TargetAnswer::kFound:
+      ++found;
+      QCOMPARE(resolveTarget(part, phrase, nullptr), meant);
+      break;
+    case TargetAnswer::kNone: {
+      ++none;
+      QString error;
+      QVERIFY(resolveTarget(whole, phrase, &error).isEmpty());
+      QVERIFY2(error.startsWith(QStringLiteral("No element matches target ")),
+               qPrintable(phrase + QLatin1Char('\n') + error));
+      break;
+    }
+    case TargetAnswer::kUnsure:
+      break;
+    }
+    const QStringList names = targetNames({phrase}).value(0);
+    QVERIFY(!names.isEmpty());
+    const bool barred = std::any_of(
+        nodes.cbegin(), nodes.cend(), [&names](const QJsonValue &node) {
+          return names.size() > 1 && saysAll(node.toObject(), {names.at(1)});
+        });
+    if (barred) {
+      continue;
+    }
+    const SnapshotView alike = partWith([&names](const QJsonObject &node) {
+      return node.value(QStringLiteral("name"))
+                     .toString()
+                     .compare(names.first(), Qt::CaseInsensitive) == 0 ||
+             node.value(QStringLiteral("placeholder"))
+                     .toString()
+                     .compare(names.first(), Qt::CaseInsensitive) == 0;
+    });
+    if (targetAnswer(alike, phrase, true) == TargetAnswer::kFound) {
+      ++by_name;
+      QCOMPARE(resolveTarget(alike, phrase, nullptr), meant);
+    }
+  }
+  // And each came up often enough to say so.
+  QVERIFY2(settled > 100 && found > 100 && none > 30 && by_name > 30,
+           qPrintable(QStringLiteral("%1 %2 %3 %4")
+                          .arg(settled)
+                          .arg(found)
+                          .arg(none)
+                          .arg(by_name)));
+}
+
+void BrowserViewsTests::session_aSearchSendsItsWordsAndMayAskForAll() {
+  using Lacks = BrowserBridgeSession::Incoming::Lacks;
+  BrowserBridgeSession session;
+  session.onHostConnected();
+  const QString words = QStringLiteral("words");
+  const QJsonObject arguments{
+      {QStringLiteral("query"), QStringLiteral("Send message")},
+      {QStringLiteral("max_results"), 3},
+      {QStringLiteral("tab_id"), kTab}};
+  const auto find =
+      session.beginCommand(QStringLiteral("browser_find"), arguments);
+  QVERIFY2(find.ok, qPrintable(find.error));
+  QCOMPARE(find.frame.value(words).toArray().size(), 1);
+  QCOMPARE(find.frame.value(words).toArray().first().toArray(),
+           (QJsonArray{QStringLiteral("send"), QStringLiteral("message")}));
+  QVERIFY(!find.frame.contains(QStringLiteral("names")));
+  // Part of the page, and not enough of it to answer from.
+  QJsonObject part = capture(QJsonArray{
+      rec(4, QStringLiteral("button"), QStringLiteral("Send"), 0, true)});
+  part.insert(QStringLiteral("partial"), true);
+  const auto lacking =
+      session.onReply(frame(find.frame.value(QStringLiteral("id")).toString(),
+                            QStringLiteral("snapshot"), part));
+  QVERIFY(lacking.matched && !lacking.is_error);
+  QCOMPARE(lacking.lacks, Lacks::kNotEnough);
+  QVERIFY(lacking.text.isEmpty());
+  // The same is asked again, for the whole page, and read as it was meant.
+  const auto again = session.askForAll();
+  QVERIFY2(again.ok, qPrintable(again.error));
+  QVERIFY(!again.frame.contains(words));
+  QJsonObject before = find.frame;
+  QJsonObject after = again.frame;
+  before.remove(words);
+  before.remove(QStringLiteral("id"));
+  after.remove(QStringLiteral("id"));
+  QCOMPARE(after, before);
+  const auto whole =
+      session.onReply(frame(again.frame.value(QStringLiteral("id")).toString(),
+                            QStringLiteral("snapshot"), messagesPage()));
+  QCOMPARE(whole.lacks, Lacks::kNone);
+  QVERIFY2(whole.text.contains(QStringLiteral("Found 2 matches")),
+           qPrintable(whole.text));
+  // One whose words cannot be told is for the whole page from the start.
+  const auto regex = session.beginCommand(
+      QStringLiteral("browser_find"),
+      QJsonObject{{QStringLiteral("regex"), QStringLiteral("^Send")}});
+  QVERIFY2(regex.ok, qPrintable(regex.error));
+  QVERIFY(!regex.frame.contains(words));
+}
+
+void BrowserViewsTests::session_aSearchForTargetsSendsTheirNames() {
+  using Lacks = BrowserBridgeSession::Incoming::Lacks;
+  BrowserBridgeSession session;
+  session.onHostConnected();
+  const QString names = QStringLiteral("names");
+  const auto reply = [&session](const auto &sent, const QJsonArray &nodes,
+                                const QJsonArray &exact) {
+    QJsonObject part = capture(nodes);
+    part.insert(QStringLiteral("partial"), true);
+    part.insert(QStringLiteral("exact"), exact);
+    return session.onReply(
+        frame(sent.frame.value(QStringLiteral("id")).toString(),
+              QStringLiteral("snapshot"), part));
+  };
+  const QStringList phrases{QStringLiteral("the Open 17 button"),
+                            QStringLiteral("Send")};
+  const QJsonArray nodes{
+      rec(1, QStringLiteral("button"), QStringLiteral("Open 17"), 0, true),
+      rec(2, QStringLiteral("link"), QStringLiteral("Send message"), 0, true)};
+  const auto locate = session.beginLocate(phrases, {});
+  QVERIFY2(locate.ok, qPrintable(locate.error));
+  QCOMPARE(locate.frame.value(names).toArray(),
+           (QJsonArray{QJsonArray{QStringLiteral("open 17"),
+                                  QStringLiteral("the open 17")},
+                       QJsonArray{QStringLiteral("send")}}));
+  // The first was answered by its whole name, the second by its words.
+  const auto located = reply(locate, nodes, {0});
+  QCOMPARE(located.lacks, Lacks::kNone);
+  QCOMPARE(located.text.split(QLatin1Char('\n')).size(), 2);
+  // "Send message" is not called "Send": were that asked for, others could be.
+  QCOMPARE(reply(session.beginLocate(phrases, {}), nodes, {0, 1}).lacks,
+           Lacks::kNotEnough);
+  // What is not there may still come, unless something else is unclear.
+  const QJsonArray open{nodes.first()};
+  QCOMPARE(reply(session.beginLocate(phrases, {}), open, {0}).lacks,
+           Lacks::kNothing);
+  const auto again = session.askForAll();
+  QVERIFY2(again.ok, qPrintable(again.error));
+  QVERIFY(!again.frame.contains(names) &&
+          !again.frame.contains(QStringLiteral("words")));
+  const auto whole =
+      session.onReply(frame(again.frame.value(QStringLiteral("id")).toString(),
+                            QStringLiteral("snapshot"), capture(nodes)));
+  QCOMPARE(whole.lacks, Lacks::kNone);
+  QCOMPARE(whole.text, located.text);
+  // A role alone has neither words nor a name.
+  const auto role = session.beginLocate({QStringLiteral("button")}, {});
+  QVERIFY(!role.frame.contains(names) &&
+          !role.frame.contains(QStringLiteral("words")));
+}
+
+// The next look is compared with the last whole one, not with the few elements
+// a search was answered from; and refs from either stay good.
+void BrowserViewsTests::session_partOfAPageIsNotALook() {
+  BrowserBridgeSession session;
+  session.onHostConnected();
+  const QString first = snapshotText(session, messagesPage());
+  const QString send = refOf(first, QStringLiteral("    - button \"Send"));
+  const auto find = session.beginCommand(
+      QStringLiteral("browser_find"),
+      QJsonObject{{QStringLiteral("text"), QStringLiteral("Load more")}});
+  QJsonObject part = capture(QJsonArray{
+      rec(10, QStringLiteral("button"), QStringLiteral("Load more"), 0, true)});
+  part.insert(QStringLiteral("partial"), true);
+  const auto found =
+      session.onReply(frame(find.frame.value(QStringLiteral("id")).toString(),
+                            QStringLiteral("snapshot"), part));
+  QVERIFY2(found.text.contains(QStringLiteral("Found 1 match")),
+           qPrintable(found.text));
+  QCOMPARE(refOf(found.text, QStringLiteral("- button \"Load more")),
+           refOf(first, QStringLiteral("    - button \"Load more")));
+  QVERIFY(clickChanges(session, send, messagesPage())
+              .contains(QStringLiteral("nothing changed since the last look")));
 }
 
 void BrowserViewsTests::changes_listWhatIsNewChangedAndGone() {

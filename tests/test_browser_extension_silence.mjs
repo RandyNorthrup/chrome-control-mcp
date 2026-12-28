@@ -54,6 +54,9 @@ async function browser(t, overrides = {}) {
     if (method === "Runtime.evaluate" && params.returnByValue) {
       return { result: { value: null } };
     }
+    if (method === "Page.getFrameTree") {
+      return { frameTree: { frame: { id: "MAIN", url: URL_HERE } } };
+    }
     return {};
   };
   let trigger = "";
@@ -84,7 +87,7 @@ async function browser(t, overrides = {}) {
           held.get(tabId).push(() => resolve(answer(method, params)));
         });
       }
-      const delay = delays.get(tabId)?.(method) ?? 0;
+      const delay = delays.get(tabId)?.(method, params) ?? 0;
       return delay > 0
         ? clock.sleep(delay).then(() => answer(method, params))
         : answer(method, params);
@@ -168,6 +171,43 @@ test("a page waiting for its next address fails the command in time, and says so
   reply = await b.ask("snapshot", { tab_id: b.other.id });
   assert.equal(reply.type, "result", JSON.stringify(reply));
   between(reply, 0, 1500);
+});
+
+test("an action that sets off to such a page, or was to open it, is answered in the same time", async (t) => {
+  let setOff = null;
+  const b = await browser(t, {
+    "tabs.update": async (id) => {
+      setOff();
+      return b.copy(b.tabs.get(id));
+    },
+  });
+  setOff = () => {
+    for (const name of ["RequestedNavigation", "StartedNavigating"]) {
+      b.fire("debugger.onEvent", { tabId: b.tab.id }, "Page.frame" + name, {
+        frameId: "MAIN",
+      });
+    }
+    b.silence(b.tab.id, URL_HERE + "stalled");
+  };
+  // From the key on Chrome keeps back what the page is asked, so what it changed is waited for too.
+  b.delays.set(b.tab.id, (method, params) => {
+    if (method === "Input.dispatchKeyEvent" && params.type === "keyUp") {
+      b.delays.delete(b.tab.id);
+      setOff();
+    }
+    return 0;
+  });
+  let reply = await b.ask("pressKey", { keys: "a" });
+  assert.equal(reply.type, "result", JSON.stringify(reply));
+  assert.equal(reply.payload.changes.loading, true);
+  between(reply, 14000, 20000);
+
+  b.release(b.tab.id);
+  Object.assign(b.tabs.get(b.tab.id), { pendingUrl: "" });
+  reply = await b.ask("navigate", { url: URL_HERE + "stalled" });
+  assert.equal(reply.type, "result", JSON.stringify(reply));
+  assert.equal(reply.payload.load_complete, false);
+  between(reply, 14000, 20000);
 });
 
 test("the page that then opens is given its own time to answer", async (t) => {

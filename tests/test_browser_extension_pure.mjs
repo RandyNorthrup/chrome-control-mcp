@@ -47,6 +47,7 @@ const EXPORTED = [
   "scrollEndScript",
   "CHANGE_COMMANDS",
   "whollyInViewFn",
+  "areaRegionFn",
   "viewFactor",
   "fullPageViewFactor",
   "zoomCrop",
@@ -1095,7 +1096,7 @@ test("what the wheel meets in a shadow root is seen there", () => {
 function scrollWorker(
   hitAnswers,
   scrollers = [["BODY/DIV[0]#scroll-region", 0, 600]],
-  { whollyVisible = false } = {},
+  { whollyVisible = false, moving = null } = {},
 ) {
   const calls = [];
   const hits = hitAnswers.slice();
@@ -1150,7 +1151,9 @@ function scrollWorker(
       // which is what a scroll that moves nothing produces. Matched before the offset reads
       // because the scrollend script carries scrollOffsetsFn's source inside it.
       if (expression.includes("new Promise")) {
-        return Promise.resolve({ result: { value: null } });
+        return moving
+          ? moving(expression)
+          : Promise.resolve({ result: { value: null } });
       }
       // scrollOffsetsAndContextFn: the offsets before the wheel, what it lands on, and the travel
       // left under it.
@@ -1230,6 +1233,62 @@ test("nothing moved with room left is waited out, not called rest", async () => 
     offsetReads > 2,
     `the reply was built without waiting for the page (${offsetReads} offset reads)`,
   );
+});
+
+// A macOS runner took 2.2 s over the animation of one wheel. The reply went out at 2 s: `settled`
+// false and half a pixel short of where the page then stopped. The page's own listener was still
+// waiting for the end, so the reply waits for it too.
+test("a wheel's scroll still on its way is waited out for as long as the page listens", async () => {
+  const offsetsAt = (y) => [
+    ["visual-viewport", 0, 0],
+    ["page", 0, y],
+  ];
+  const scroll = async (end) => {
+    const slow = scrollWorker(
+      [
+        {
+          hit: "DIV#scroll-region",
+          target: "DIV#scroll-region",
+          onTarget: true,
+        },
+      ],
+      [["BODY/DIV[0]#scroll-region", 0, 600]],
+      {
+        moving: (expression) => {
+          if (expression.includes("scrollend")) {
+            return end();
+          }
+          // The wait that gives up first: the page has moved most of the way.
+          const value = expression.includes("settled:false")
+            ? { settled: false, offsets: offsetsAt(179) }
+            : null;
+          return Promise.resolve({ result: { value } });
+        },
+      },
+    );
+    const session = slow.worker.makeSession();
+    holdAttached(session, 1);
+    session.tabs.get(1).lastSnapshotEpoch = session.tabs.get(1).domEpoch;
+    return crossRealm(
+      await slow.worker.handleScroll(session, 1, {
+        backendNodeId: 7,
+        direction: "down",
+        amount: 180,
+      }),
+    );
+  };
+  const laterWith = (value) => () =>
+    new Promise((resolve) => {
+      setTimeout(() => resolve({ result: { value } }), 40);
+    });
+
+  const arrived = await scroll(laterWith(offsetsAt(180)));
+  assert.equal(arrived.settled, true, JSON.stringify(arrived));
+  assert.deepEqual(arrived.scrolled, { x: 0, y: 180 });
+
+  // One that never came to rest while the page listened is not called settled.
+  const never = await scroll(laterWith(null));
+  assert.equal(never.settled, false, JSON.stringify(never));
 });
 
 test("nothing moved with nowhere to go is answered at once", async () => {
@@ -4689,6 +4748,53 @@ test("module service worker exposes sessions and probeForServers on globalThis f
   const before = nativeCalls.length;
   worker.globalThis.probeForServers({ force: true });
   assert.ok(nativeCalls.length > before, "forced probe opens a native port");
+});
+
+test("a link in a picture is clicked where its shape is, and where no other link is", () => {
+  const map = { areas: [], querySelectorAll: () => map.areas };
+  const area = (shape, coords) => {
+    const made = {
+      getAttribute: (name) => (name === "shape" ? shape : coords),
+      closest: () => map,
+    };
+    map.areas.push(made);
+    return made;
+  };
+  const picture = { offsetWidth: 200, offsetHeight: 100 };
+  const region = (of) =>
+    JSON.parse(JSON.stringify(w.areaRegionFn.call(picture, of)));
+  const rest = area("default", null);
+  const block = area(null, "60, 80 20,40"); // its corners the wrong way round
+  const round = area("circle", "150,50,20");
+  const bent = area("poly", "0,0 90,0 90,8 8,8 8,90 0,90");
+  const under = area("rect", "20,40,60,80");
+  const beyond = area("rect", "300,10,320,30");
+  const nameless = area("rect", "");
+
+  assert.deepEqual(region(block), {
+    ...{ left: 0.1, top: 0.4, right: 0.3, bottom: 0.8, x: 0.2, y: 0.6 },
+    rect: { x: 20, y: 40, width: 40, height: 40 },
+  });
+  assert.deepEqual([region(round).x, region(round).y], [0.75, 0.5]);
+  // The middle of what is bent is not in it, and the point is no nearer its edge than it must be.
+  const { x, y } = region(bent);
+  const [px, py] = [x * 200, y * 100];
+  assert.ok(
+    (px >= 2 && px <= 6 && py <= 88) || (py >= 2 && py <= 6 && px <= 88),
+    `${px}, ${py}`,
+  );
+  // One that is said to have the rest has what no other has, wherever it stands among them.
+  const free = region(rest);
+  const inBlock = free.x > 0.1 && free.x < 0.3 && free.y > 0.4 && free.y < 0.8;
+  assert.deepEqual(
+    [free.left, free.top, free.right, free.bottom],
+    [0, 0, 1, 1],
+  );
+  assert.ok(!inBlock && Math.hypot(free.x * 200 - 150, free.y * 100 - 50) > 20);
+  // Under another, off the picture, or nowhere at all.
+  for (const none of [under, beyond, nameless]) {
+    assert.equal(region(none), null);
+  }
 });
 
 test("Batch 2: whollyInViewFn(true) returns viewport alongside inView, scrollOffsetsAndContextFn fuses offsets and room", () => {

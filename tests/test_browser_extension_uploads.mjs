@@ -841,9 +841,58 @@ test("pieces go to what the first of them made, though the page asks elsewhere s
   await settle();
   assert.deepEqual(
     [...b.objects.values()].map(({ own, what }) => [own, what]),
-    [["page", "node-7"]],
-    "what the frame gathered is let go of",
+    [
+      ["other", "node-7"],
+      ["page", "node-7"],
+    ],
+    "what the frame gathered is let go of, and both still wait",
   );
+});
+
+test("a frame that asks for a file does not cost another its chooser", async () => {
+  const policy = { origin_policy: PAY };
+  const both = async (times = 1) => {
+    const b = await fileShop();
+    b.chooser("", "MAIN");
+    for (let i = 0; i < times; i += 1) {
+      b.chooser("other", "OTHER", { backendNodeId: 8 + i });
+    }
+    await settle();
+    return b;
+  };
+  // Of a frame the policy blocks, nothing is told but that, and the page's own chooser gets the file.
+  for (const times of [1, 9]) {
+    const b = await both(times);
+    assert.equal(b.objects.size, 2, "one is held for each");
+    const { file_chooser: said } = await b.tool("console", policy);
+    assert.equal(said.frame_id, undefined);
+    assert.equal(said.kind, "input");
+    assert.equal(said.blocked_by_policy, undefined);
+    assert.equal(said.another_blocked_by_policy, true);
+    assert.equal((await b.upload(policy)).error, undefined);
+    assert.deepEqual(b.given, [["page", "node-7"]]);
+    await settle();
+    assert.deepEqual([...b.objects.keys()], []);
+  }
+  // So it does when that comes out only as the file is on its way there.
+  const b = await both();
+  await b.tool("console");
+  assert.match(String((await b.upload(policy)).error), /polic/);
+  assert.equal((await b.upload(policy)).error, undefined);
+  assert.deepEqual(b.given, [["page", "node-7"]]);
+  // Of two the policy has nothing against the last is meant, or the one named.
+  for (const [named, whose] of [
+    [{}, ["other", "node-8"]],
+    [{ frame_id: "OTHER" }, ["other", "node-8"]],
+    [{ frame_id: "MAIN" }, ["page", "node-7"]],
+  ]) {
+    const c = await both();
+    assert.equal((await c.upload(named)).error, undefined);
+    assert.deepEqual(c.given, [whose]);
+    // What asked before the one that was answered waits no longer, and what asked after it does.
+    const { error } = await c.upload();
+    assert.equal(Boolean(error), whose[0] === "other", String(error));
+  }
 });
 
 test("a piece after the first is one question to the page, whatever frame it is for", async () => {

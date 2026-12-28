@@ -1086,7 +1086,9 @@ test("a device given up on half way is not set up, or taken down, any further", 
     b.calls.cdp
       .slice(from)
       .map(({ method }) => method)
-      .filter((method) => /^Emulation|emulateNetwork/.test(method))
+      .filter((method) =>
+        /^(?:Emulation\.|Network\.emulateNetwork)/.test(method),
+      )
       .filter((method) => !method.includes("FocusEmulation"));
   await sideBySide([set, { reset: true }], async (args) => {
     let held = "";

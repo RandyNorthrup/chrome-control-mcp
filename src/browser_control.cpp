@@ -752,7 +752,22 @@ ToolResult BrowserControl::resolveTargets(quint64 id, const QString &name,
   const auto deadline = Clock::now() + kTargetWait;
   ToolResult located;
   for (;;) {
-    located = exchange(id, session_.beginLocate(targets.phrases, arguments));
+    Lacks lacks = Lacks::kNone;
+    ToolResult answer =
+        exchangeOnce(id, session_.beginLocate(targets.phrases, arguments),
+                     nullptr, true, lacks);
+    // That a large page still has nothing of the name is learned from the few
+    // elements it could be. The whole page is read once to say what comes
+    // near, and at the end once more.
+    if (lacks == Lacks::kNotEnough ||
+        (lacks == Lacks::kNothing &&
+         (located.text.isEmpty() || Clock::now() >= deadline))) {
+      answer = exchange(id, session_.askForAll());
+      lacks = Lacks::kNone;
+    }
+    if (lacks == Lacks::kNone) {
+      located = answer;
+    }
     if (!located.is_error ||
         !located.text.startsWith(browser::kNoTargetMatch) || isCancelled() ||
         Clock::now() >= deadline) {
@@ -889,6 +904,20 @@ ToolResult BrowserControl::dispatch(const QString &name,
 ToolResult BrowserControl::exchange(
     quint64 id, const browser::BrowserBridgeSession::Outgoing &outgoing,
     QJsonObject *reply_payload, bool forward_beats) {
+  Lacks lacks = Lacks::kNone;
+  ToolResult result =
+      exchangeOnce(id, outgoing, reply_payload, forward_beats, lacks);
+  if (lacks != Lacks::kNone) {
+    result = exchangeOnce(id, session_.askForAll(), reply_payload,
+                          forward_beats, lacks);
+  }
+  return result;
+}
+
+ToolResult BrowserControl::exchangeOnce(
+    quint64 id, const browser::BrowserBridgeSession::Outgoing &outgoing,
+    QJsonObject *reply_payload, bool forward_beats, Lacks &lacks) {
+  lacks = Lacks::kNone;
   if (!outgoing.ok) {
     return {.text = outgoing.error,
             .is_error = true,
@@ -918,23 +947,23 @@ ToolResult BrowserControl::exchange(
           reporter(elapsed, std::nullopt, msg);
         };
   }
-  const BrowserBridgePipeServer::Exchange exchange =
+  const BrowserBridgePipeServer::Exchange answered =
       id != 0
           ? pipe_.sendCommandAwaitReply(id, outgoing.frame,
                                         std::move(progress_cb))
           : pipe_.sendCommandAwaitReply(outgoing.frame, std::move(progress_cb));
-  if (!exchange.ok) {
+  if (!answered.ok) {
     // The transport failed (no relay, or a deadline/reset). Retire the
     // outstanding op so a late-arriving reply for it can never be mis-paired to
     // the next call.
     session_.retireOutstanding();
-    return {.text = exchange.error,
+    return {.text = answered.error,
             .is_error = true,
             .image_base64 = {},
             .image_mime = {}};
   }
   const browser::BrowserBridgeSession::Incoming incoming =
-      session_.onReply(exchange.reply);
+      session_.onReply(answered.reply);
   if (!incoming.matched) {
     // Retire the still-outstanding op so a mismatched reply cannot permanently
     // wedge the session in "already in progress".
@@ -946,10 +975,10 @@ ToolResult BrowserControl::exchange(
             .image_mime = {}};
   }
   if (id != 0) {
-    learnFromReply(id, exchange.reply);
+    learnFromReply(id, answered.reply);
   }
   if (reply_payload != nullptr) {
-    *reply_payload = exchange.reply.value(QStringLiteral("payload")).toObject();
+    *reply_payload = answered.reply.value(QStringLiteral("payload")).toObject();
   }
   if (incoming.is_error) {
     return {.text = incoming.error,
@@ -957,6 +986,7 @@ ToolResult BrowserControl::exchange(
             .image_base64 = {},
             .image_mime = {}};
   }
+  lacks = incoming.lacks;
   return {.text = incoming.text,
           .is_error = false,
           .image_base64 = incoming.image_base64,

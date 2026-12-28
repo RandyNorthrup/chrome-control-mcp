@@ -368,10 +368,10 @@ async function routedTab({ url = "https://page.test/", ...options } = {}) {
     plain(
       b.calls.cdp
         .splice(0)
-        .filter((call) => pattern.test(call.method))
+        .filter((call) => !pattern || pattern.test(call.method))
         .map(({ tabId: _tabId, ...rest }) => rest),
     );
-  told(/^/);
+  told();
   return { ...b, tab, send, event, told, state: b.session.tabs.get(tab.id) };
 }
 

@@ -4363,6 +4363,7 @@ QVector<SnapshotLine> slimLines(const QVector<RawLine> &raw) {
     line.editable = raw.at(i).node.value(QStringLiteral("editable")).toBool();
     line.offscreen = raw.at(i).node.value(QStringLiteral("offscreen")).toBool();
     line.invisible = raw.at(i).node.value(QStringLiteral("invisible")).toBool();
+    line.ground = raw.at(i).node.value(QStringLiteral("ground")).toBool();
     line_of.replace(i, lines.size());
     lines.append(line);
   }
@@ -4378,7 +4379,8 @@ QVector<SnapshotLine> slimLines(const QVector<RawLine> &raw) {
     while (up >= 0 && !lines.at(up).interactable) {
       up = lines.at(up).parent;
     }
-    if (up >= 0 && lines.at(up).visible_text.size() < kMaxNameChars) {
+    if (up >= 0 && !lines.at(up).ground &&
+        lines.at(up).visible_text.size() < kMaxNameChars) {
       if (!lines[up].visible_text.isEmpty()) {
         lines[up].visible_text += QLatin1Char(' ');
       }
@@ -4740,6 +4742,13 @@ QStringList wordsOf(const QString &text) {
   return text.split(kBetweenWords, Qt::SkipEmptyParts);
 }
 
+// Whether a name that has the other words of a phrase must have @p word too: a
+// single letter is not worth missing one for.
+bool countsAsWord(const QString &word) {
+  return word.size() >= kMinOverlapWordChars ||
+         (!word.isEmpty() && word.at(0).isDigit());
+}
+
 // Whether the match of @p length at @p at in @p haystack starts and ends on a
 // word boundary.
 bool wordBounded(const QString &haystack, qsizetype at, qsizetype length) {
@@ -4880,7 +4889,13 @@ int nameScore(const QString &name, const QString &needle, bool natural,
 struct FindMatch {
   qsizetype line{0};
   int score{0};
+  // How well the words match, without what being actionable or on screen adds.
+  int words{0};
 };
+
+// The least `words` of a name, placeholder or visible text that holds what was
+// asked for, rather than sharing some words with it or having it as its value.
+constexpr int kScoreHolds = kScoreSubstring - 2;
 
 // Every line matching the needle (or the pattern), within @p roles when any
 // are given, best first and in page order among equals.
@@ -4890,10 +4905,8 @@ QVector<FindMatch> matchLines(const SnapshotView &view, const QString &needle,
   QStringList wanted_words;
   if (natural && !needle.isEmpty()) {
     wanted_words = wordsOf(needle);
-    wanted_words.removeIf([](const QString &word) {
-      return word.size() < kMinOverlapWordChars &&
-             (word.isEmpty() || !word.at(0).isDigit());
-    });
+    wanted_words.removeIf(
+        [](const QString &word) { return !countsAsWord(word); });
   }
   constexpr auto kRegexBudget = std::chrono::milliseconds(300);
   const auto regex_deadline =
@@ -4950,13 +4963,14 @@ QVector<FindMatch> matchLines(const SnapshotView &view, const QString &needle,
     if (score == 0) {
       continue;
     }
+    const int words = score;
     if (!line.ref.isEmpty()) {
       score += kBoostActionable;
     }
     if (view.positions && !line.offscreen) {
       score += kBoostOnScreen;
     }
-    matches.append({i, score});
+    matches.append({i, score, words});
   }
   std::stable_sort(
       matches.begin(), matches.end(),
@@ -5477,6 +5491,10 @@ SnapshotView renderSnapshot(const QJsonObject &capture,
   view.frame_id = oneLine(capture.value(QStringLiteral("frameId")).toString(),
                           kMaxFrameIdChars);
   view.positions = capture.value(QStringLiteral("viewport")).isObject();
+  view.partial = capture.value(QStringLiteral("partial")).toBool();
+  for (const QJsonValue at : capture.value(QStringLiteral("exact")).toArray()) {
+    view.exact.append(at.toInt(-1));
+  }
 
   // A ref names a NODE, not a position. The outline is rebuilt on every
   // snapshot, and numbering purely by document order means an element that
@@ -6067,16 +6085,26 @@ QString findQueryFrom(const QJsonObject &arguments, FindQuery *out) {
 
 namespace {
 
-// Short nearby label (nearest named non-context ancestor or preceding heading/
-// text) used to distinguish duplicate matches like two identical "Reply"
-// buttons.
-QString disambiguatingHint(const SnapshotView &view, qsizetype at) {
+// The nearest thing around a line, other than the containers findContext()
+// names, that has a name.
+QString holderHint(const SnapshotView &view, qsizetype at) {
   for (qsizetype up = view.lines.at(at).parent; up >= 0;
        up = view.lines.at(up).parent) {
     const SnapshotLine &anc = view.lines.at(up);
     if (!anc.name.isEmpty() && !roleIsContext(anc.role)) {
       return QStringLiteral("near: \"") + anc.name.left(60) + QLatin1Char('"');
     }
+  }
+  return {};
+}
+
+// Short nearby label (nearest named non-context ancestor or preceding heading/
+// text) used to distinguish duplicate matches like two identical "Reply"
+// buttons.
+QString disambiguatingHint(const SnapshotView &view, qsizetype at) {
+  QString holder = holderHint(view, at);
+  if (!holder.isEmpty()) {
+    return holder;
   }
   const qsizetype start = std::max<qsizetype>(0, at - 6);
   for (qsizetype i = at - 1; i >= start; --i) {
@@ -6090,10 +6118,38 @@ QString disambiguatingHint(const SnapshotView &view, qsizetype at) {
   return {};
 }
 
-// What @p query matches in @p view, best first. @p needle becomes the text that
-// was looked for, without the words that named a role.
-QVector<FindMatch> findMatches(const SnapshotView &view, const FindQuery &query,
-                               QString &needle) {
+// What a search found, best first, and `needle`, the text that was looked for
+// without the words that named a role. `first_try` is whether the search as it
+// was meant found it, and not only the whole phrase taken for a name.
+struct Found {
+  QVector<FindMatch> matches;
+  QString needle;
+  bool first_try{true};
+};
+
+// The words of a natural phrase that are not a role's, and those roles.
+struct Phrase {
+  QStringList words;
+  QSet<QString> roles;
+};
+
+Phrase phraseFrom(const QString &needle, bool with_roles) {
+  Phrase phrase;
+  for (const QString &word :
+       needle.split(QLatin1Char(' '), Qt::SkipEmptyParts)) {
+    const QString key = roleWordKey(word);
+    if (key.isEmpty()) {
+      phrase.words.append(word);
+    } else if (with_roles) {
+      phrase.roles.unite(rolesFor(key));
+    }
+  }
+  return phrase;
+}
+
+Found findMatches(const SnapshotView &view, const FindQuery &query) {
+  Found found;
+  QString &needle = found.needle;
   QSet<QString> roles =
       query.role.isEmpty() ? QSet<QString>{} : rolesFor(query.role);
   needle = normalized(query.text);
@@ -6106,21 +6162,15 @@ QVector<FindMatch> findMatches(const SnapshotView &view, const FindQuery &query,
                          : roles);
       if (!matches.isEmpty()) {
         needle = quoted->name;
-        return matches;
+        found.matches = std::move(matches);
+        return found;
       }
     }
-    QStringList words;
-    for (const QString &word :
-         needle.split(QLatin1Char(' '), Qt::SkipEmptyParts)) {
-      const QString key = roleWordKey(word);
-      if (key.isEmpty()) {
-        words.append(word);
-      } else if (query.role.isEmpty()) {
-        // Only infer role filters from natural-language words when the caller
-        // did not already pass an explicit role filter.
-        roles.unite(rolesFor(key));
-      }
-    }
+    // Only infer role filters from natural-language words when the caller did
+    // not already pass an explicit role filter.
+    Phrase phrase = phraseFrom(needle, query.role.isEmpty());
+    QStringList &words = phrase.words;
+    roles.unite(phrase.roles);
     // "the Save button": the article is the speaker's, unless a name has it.
     if (words.size() > 1 || !roles.isEmpty()) {
       const QString said = words.join(QLatin1Char(' '));
@@ -6138,34 +6188,46 @@ QVector<FindMatch> findMatches(const SnapshotView &view, const FindQuery &query,
   if (!query.regex.isEmpty()) {
     pattern = compileFindRegex(query.regex, nullptr);
   }
-  QVector<FindMatch> matches =
-      matchLines(view, needle, query.natural,
-                 pattern.has_value() ? &*pattern : nullptr, roles);
+  QVector<FindMatch> &matches = found.matches;
+  matches = matchLines(view, needle, query.natural,
+                       pattern.has_value() ? &*pattern : nullptr, roles);
   // A role word can be part of the name itself ("Image settings"): with
   // nothing found under the role it implied, look again by the whole phrase.
   if (matches.isEmpty() && query.natural && query.role.isEmpty() &&
       !roles.isEmpty()) {
     matches = matchLines(view, normalized(query.text), true, nullptr, {});
+    found.first_try = false;
   }
   // When a natural-language query hits strong matches (substring or better),
   // drop weak partial-word overlaps so match counts are not inflated by noise.
-  if (query.natural && !matches.isEmpty() &&
-      matches.first().score >= kScoreSubstring) {
-    matches.removeIf(
-        [](const FindMatch &m) { return m.score < kScoreSubstring; });
+  // Where a line is has no say in that: a weak match on screen is still weak.
+  const auto weak = [](const FindMatch &m) { return m.words < kScoreHolds; };
+  if (query.natural && !std::all_of(matches.cbegin(), matches.cend(), weak)) {
+    matches.removeIf(weak);
   }
-  return matches;
+  return found;
+}
+
+// One of the searches of @p query, for @p phrase.
+FindQuery oneOf(const FindQuery &query, const QString &phrase) {
+  FindQuery one;
+  one.text = phrase;
+  one.natural = true;
+  one.role = query.role;
+  one.max_results = query.max_results;
+  one.include_href = query.include_href;
+  return one;
 }
 
 QString renderSingleFind(const SnapshotView &view, const FindQuery &query,
                          bool include_notes) {
-  QString needle;
-  const QVector<FindMatch> matches = findMatches(view, query, needle);
+  const Found found = findMatches(view, query);
+  const QVector<FindMatch> &matches = found.matches;
   const QString what = describeFind(query);
   const QString tail = include_notes ? view.notes : QString();
   if (matches.isEmpty()) {
     const QString near_needle =
-        needle.isEmpty() ? normalized(query.text) : needle;
+        found.needle.isEmpty() ? normalized(query.text) : found.needle;
     return QStringLiteral("No element matches ") + what + QStringLiteral(". ") +
            closestNames(view, near_needle) +
            QStringLiteral("Try fewer words, or browser_snapshot with filter "
@@ -6221,8 +6283,9 @@ QString resolveTarget(const SnapshotView &view, const QString &phrase,
   FindQuery query;
   query.text = phrase.trimmed();
   query.natural = true;
-  QString needle;
-  QVector<FindMatch> matches = findMatches(view, query, needle);
+  Found found = findMatches(view, query);
+  QVector<FindMatch> &matches = found.matches;
+  const QString &needle = found.needle;
   // Only what can be acted on, and only a name that holds the words asked for:
   // a phrase that shares some words with a name is a lead, not an answer. The
   // two boosts are taken off again, since being on screen says nothing about
@@ -6237,7 +6300,7 @@ QString resolveTarget(const SnapshotView &view, const QString &phrase,
     }
     // A name found in the placeholder or the visible text scores one or two
     // below the same match in the accessible name.
-    match.score = match.score >= kScoreSubstring - 2
+    match.score = match.score >= kScoreHolds
                       ? (match.score + 2) / kScoreStep * kScoreStep
                       : 0;
     if (needle.isEmpty()) {
@@ -6307,6 +6370,149 @@ QString resolveTarget(const SnapshotView &view, const QString &phrase,
     *error = text;
   }
   return {};
+}
+
+namespace {
+
+// The words that every line holding what @p query is after has; none when that
+// cannot be said.
+QStringList wordsSought(const FindQuery &query) {
+  if (!query.regex.isEmpty()) {
+    return {};
+  }
+  const QString needle = normalized(query.text);
+  if (!query.natural) {
+    return wordsOf(needle);
+  }
+  const std::optional<QuotedName> quoted = quotedName(needle);
+  QStringList words =
+      phraseFrom(quoted.has_value() ? quoted->name : needle, false).words;
+  if (words.size() > 1 && words.first() == QLatin1String("the")) {
+    words.removeFirst();
+  }
+  words = wordsOf(words.join(QLatin1Char(' ')));
+  // A name may have all the words that count and not be what was typed.
+  QStringList counting = words;
+  counting.removeIf([](const QString &word) { return !countsAsWord(word); });
+  return counting.isEmpty() ? words : counting;
+}
+
+} // namespace
+
+QVector<QStringList> searchWords(const FindQuery &query) {
+  QVector<QStringList> out;
+  if (query.queries.isEmpty()) {
+    out.append(wordsSought(query));
+  }
+  for (const QString &phrase : query.queries) {
+    FindQuery sub;
+    sub.text = phrase;
+    sub.natural = true;
+    out.append(wordsSought(sub));
+  }
+  if (std::any_of(out.cbegin(), out.cend(),
+                  [](const QStringList &words) { return words.isEmpty(); })) {
+    out.clear();
+  }
+  return out;
+}
+
+QVector<QStringList> targetWords(const QStringList &phrases) {
+  FindQuery query;
+  query.queries = phrases;
+  return phrases.isEmpty() ? QVector<QStringList>{} : searchWords(query);
+}
+
+QVector<QStringList> targetNames(const QStringList &phrases) {
+  // What findMatches() compares names with.
+  const auto nameIn = [](const QString &phrase) -> QStringList {
+    const QString needle = normalized(phrase);
+    if (needle.size() >= kMaxNameChars) {
+      return {}; // names are cut there
+    }
+    if (const std::optional<QuotedName> quoted = quotedName(needle)) {
+      return {quoted->name};
+    }
+    QStringList words = phraseFrom(needle, false).words;
+    const QString said = words.join(QLatin1Char(' '));
+    if (words.isEmpty() || words.first() != QLatin1String("the")) {
+      return said.isEmpty() ? QStringList{} : QStringList{said};
+    }
+    words.removeFirst();
+    return words.isEmpty() ? QStringList{}
+                           : QStringList{words.join(QLatin1Char(' ')), said};
+  };
+  QVector<QStringList> names;
+  names.reserve(phrases.size());
+  std::transform(phrases.cbegin(), phrases.cend(), std::back_inserter(names),
+                 nameIn);
+  return names;
+}
+
+namespace {
+
+bool settlesOne(const SnapshotView &view, const FindQuery &query) {
+  const Found found = findMatches(view, query);
+  const QVector<FindMatch> &matches = found.matches;
+  if (matches.isEmpty() || found.needle.isEmpty() || !found.first_try) {
+    return false;
+  }
+  // A phrase that these lines only come near to may come nearer to others.
+  if (query.natural && matches.first().words < kScoreHolds) {
+    return false;
+  }
+  // Two of the same name are told apart by what comes before them, which is not
+  // here, unless something around them has a name.
+  const qsizetype shown =
+      std::min<qsizetype>(matches.size(), query.max_results);
+  QHash<QPair<QString, QString>, qsizetype> seen;
+  for (qsizetype k = 0; k < shown; ++k) {
+    const SnapshotLine &line = view.lines.at(matches.at(k).line);
+    const QPair<QString, QString> label{line.role, line.name};
+    const auto twin = seen.constFind(label);
+    if (twin == seen.cend()) {
+      seen.insert(label, matches.at(k).line);
+    } else if (holderHint(view, matches.at(k).line).isEmpty() ||
+               holderHint(view, *twin).isEmpty()) {
+      return false;
+    }
+  }
+  return true;
+}
+
+} // namespace
+
+bool settles(const SnapshotView &view, const FindQuery &query) {
+  if (query.queries.isEmpty()) {
+    return settlesOne(view, query);
+  }
+  return std::all_of(query.queries.cbegin(), query.queries.cend(),
+                     [&view, &query](const QString &phrase) {
+                       return settlesOne(view, oneOf(query, phrase));
+                     });
+}
+
+TargetAnswer targetAnswer(const SnapshotView &view, const QString &phrase,
+                          bool exact) {
+  FindQuery query;
+  query.text = phrase.trimmed();
+  query.natural = true;
+  const Found found = findMatches(view, query);
+  if (found.needle.isEmpty() || !found.first_try) {
+    return TargetAnswer::kUnsure;
+  }
+  // An element called just what was asked for is meant before any other, so the
+  // others need not be here.
+  const int least = exact ? kScoreExact - 2 : kScoreHolds;
+  if (std::none_of(found.matches.cbegin(), found.matches.cend(),
+                   [&view, least](const FindMatch &match) {
+                     return match.words >= least &&
+                            !view.lines.at(match.line).ref.isEmpty();
+                   })) {
+    return exact ? TargetAnswer::kUnsure : TargetAnswer::kNone;
+  }
+  return resolveTarget(view, phrase, nullptr).isEmpty() ? TargetAnswer::kUnsure
+                                                        : TargetAnswer::kFound;
 }
 
 TargetPhrases targetPhrases(const QString &tool, const QJsonObject &arguments) {
@@ -6396,13 +6602,8 @@ QString renderFind(const SnapshotView &view, const FindQuery &query) {
     QStringList sections;
     sections.reserve(query.queries.size());
     for (const QString &phrase : query.queries) {
-      FindQuery sub;
-      sub.text = phrase;
-      sub.natural = true;
-      sub.role = query.role;
-      sub.max_results = query.max_results;
-      sub.include_href = query.include_href;
-      sections.append(renderSingleFind(view, sub, /*include_notes=*/false));
+      sections.append(renderSingleFind(view, oneOf(query, phrase),
+                                       /*include_notes=*/false));
     }
     return sections.join(QLatin1Char('\n')) + view.notes;
   }

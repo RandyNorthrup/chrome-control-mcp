@@ -11,6 +11,7 @@
 #include <QSet>
 #include <QString>
 #include <QVector>
+#include <cstdint>
 
 /// @file browser_bridge.h
 /// @brief The browser-control session state machine that lives in the
@@ -61,6 +62,12 @@ public:
     QString image_base64; ///< Base64 image for a screenshot reply (empty
                           ///< otherwise).
     QString image_mime;   ///< MIME type for image_base64 (e.g. "image/png").
+    /// A search whose reply told of part of the page, and what it lacks:
+    /// kNothing when no element there can be the one meant, so the page may
+    /// still be drawing it, and kNotEnough when the whole page has to say. The
+    /// answer is not in `text` then; askForAll() gets it.
+    enum class Lacks : std::uint8_t { kNone, kNothing, kNotEnough };
+    Lacks lacks{Lacks::kNone};
   };
 
   /// A new relay has connected: this is a fresh browser/CDP session, so any
@@ -141,9 +148,15 @@ public:
   [[nodiscard]] QJsonObject previewCommand(const QString &tool,
                                            const QJsonObject &arguments) const;
 
+  /// Repeat the last search for all of the page, after a reply that lacked
+  /// something.
+  [[nodiscard]] Outgoing askForAll();
+
   /// Begin a search for the elements @p phrases describe (resolveTarget), in
   /// the tab and frame @p arguments name. The reply's text is their refs, one a
   /// line in that order, or its error says which phrase named none, or several.
+  /// A search first asks a large page only for the elements that can have its
+  /// words; askForAll() repeats the last one for the whole page.
   [[nodiscard]] Outgoing beginLocate(const QStringList &phrases,
                                      const QJsonObject &arguments);
 
@@ -330,6 +343,9 @@ private:
   // reply is shaped by what they asked: find, snapshot and read.
   QString outstanding_tool_;
   QJsonObject outstanding_args_;
+  // The last search: its arguments as sent, and those its reply is read by.
+  QJsonObject search_sent_;
+  QJsonObject search_args_;
   RefIndexMap ref_map_;
   // The tab's capture before the one just installed; empty when there was none
   // of the same document.

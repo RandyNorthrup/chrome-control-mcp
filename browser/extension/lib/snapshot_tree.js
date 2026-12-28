@@ -3,6 +3,8 @@
 // Pure accessibility-tree, DOMSnapshot geometry, actionability, and frame-omission analysis.
 
 import {
+  ALWAYS_DRAWN,
+  DRAWN_FOR_READING,
   AX_VALUE_MAX_CHARS,
   INTERACTABLE_ROLES,
   MAX_CAPTURE_NODES,
@@ -135,6 +137,134 @@ function hasRoom(box) {
     box[2] >= MIN_INLINE_FRAME_PX &&
     box[3] >= MIN_INLINE_FRAME_PX
   );
+}
+
+// The nodes of @p doc that are in a closed <details> or in what content-visibility hides. A page can
+// have a closed <details> show all it holds, and only Chrome's own tree says so: @p isTold says which
+// backendNodeIds that has, and it has nothing of what is folded away.
+function foldedNodes(doc, strings, isTold) {
+  const { nodeName = [], attributes = [], parentIndex = [] } = doc.nodes || {};
+  const { backendNodeId = [] } = doc.nodes || {};
+  const { nodeIndex = [], styles = [] } = doc.uncut || doc.layout || {};
+  const details = strings.indexOf("DETAILS");
+  const summary = strings.indexOf("SUMMARY");
+  const open = strings.indexOf("open");
+  const hidden = strings.indexOf("hidden");
+  const closed = new Set();
+  const opened = (list = []) =>
+    list.some((name, i) => i % 2 === 0 && name === open);
+  nodeName.forEach((name, node) => {
+    if (details >= 0 && name === details && !opened(attributes[node])) {
+      closed.add(node);
+    }
+  });
+  const empty = new Set(
+    nodeIndex.filter(
+      (_node, i) =>
+        hidden >= 0 &&
+        styles[i] &&
+        styles[i][STYLE_DRAWN] === hidden &&
+        !ALWAYS_DRAWN.includes(strings[styles[i][STYLE_DISPLAY]]),
+    ),
+  );
+  const folded = new Set();
+  if (closed.size === 0 && empty.size === 0) {
+    return folded;
+  }
+  // The nearest closed <details> each node is in, or none. Its first summary is not in it. A parent
+  // comes before what it holds.
+  const fold = [];
+  const headed = new Set();
+  parentIndex.forEach((parent, node) => {
+    const heads =
+      closed.has(parent) && nodeName[node] === summary && !headed.has(parent);
+    if (heads) {
+      headed.add(parent);
+    }
+    fold.push(closed.has(parent) && !heads ? parent : (fold[parent] ?? -1));
+  });
+  if (closed.size > 0) {
+    backendNodeId.forEach((id, node) => {
+      if (fold[node] >= 0 && isTold(id)) {
+        for (let at = fold[node]; at >= 0; at = fold[at]) {
+          closed.delete(at);
+        }
+      }
+    });
+  }
+  parentIndex.forEach((parent, node) => {
+    if (
+      folded.has(parent) ||
+      empty.has(parent) ||
+      (closed.has(parent) && fold[node] === parent)
+    ) {
+      folded.add(node);
+    }
+  });
+  return folded;
+}
+
+// @p snapshot without a place for what is folded away. Chrome gives it none either, until something
+// on the page measures it: from then on it is told as though it were on show. @p axTree is Chrome's
+// tree of the page, or of as many of its documents as there is one for; of the others, a closed
+// <details> is taken to hide what it holds. A document keeps as `uncut` what it had, so that this can
+// be done over once there is a tree.
+export function withoutFolds(snapshot, axTree = null) {
+  const { documents, strings } = snapshot || {};
+  if (!Array.isArray(documents) || !Array.isArray(strings)) {
+    return snapshot;
+  }
+  let told = null;
+  const isTold = (id) => {
+    told ||= new Set(
+      ((axTree && axTree.nodes) || []).map((node) => node.backendDOMNodeId),
+    );
+    return told.has(id);
+  };
+  return {
+    ...snapshot,
+    documents: documents.map((doc) => {
+      if (!doc || !doc.layout) {
+        return doc;
+      }
+      const { uncut = doc.layout, ...rest } = doc;
+      const folded = foldedNodes(doc, strings, isTold);
+      const { nodeIndex = [], bounds = [], styles = [] } = uncut;
+      if (!nodeIndex.some((node) => folded.has(node))) {
+        return { ...rest, layout: uncut };
+      }
+      const kept = (_entry, i) => !folded.has(nodeIndex[i]);
+      return {
+        ...rest,
+        uncut,
+        layout: {
+          nodeIndex: nodeIndex.filter(kept),
+          bounds: bounds.filter(kept),
+          styles: styles.filter(kept),
+        },
+      };
+    }),
+  };
+}
+
+// The frames of @p snapshot whose documents have parts that Chrome puts off drawing until they are
+// scrolled near. Whether it does so now is for the page to say: a part that is put off can have boxes
+// in a capture all the same.
+export function framesWithParts(snapshot) {
+  const docs = (snapshot && snapshot.documents) || [];
+  const strings = (snapshot && snapshot.strings) || [];
+  const auto = strings.indexOf("auto");
+  if (auto < 0) {
+    return [];
+  }
+  return docs
+    .filter((doc) =>
+      ((doc && doc.layout && doc.layout.styles) || []).some(
+        (style) => style && style[STYLE_DRAWN] === auto,
+      ),
+    )
+    .map((doc) => String(strings[doc.frameId] || ""))
+    .filter((frameId) => frameId !== "");
 }
 
 // The documents a capture holds besides its first, each after the one it is in:
@@ -428,6 +558,8 @@ const STYLE_IMAGE = SNAPSHOT_STYLES.indexOf("background-image");
 const STYLE_CLIP_PATH = SNAPSHOT_STYLES.indexOf("clip-path");
 const STYLE_OVERFLOW = SNAPSHOT_STYLES.indexOf("overflow-y");
 const STYLE_SCHEME = SNAPSHOT_STYLES.indexOf("color-scheme");
+const STYLE_DRAWN = SNAPSHOT_STYLES.indexOf("content-visibility");
+const STYLE_DISPLAY = SNAPSHOT_STYLES.indexOf("display");
 
 const DOM_TEXT_NODE = 3;
 const CLIPPED_AWAY =
@@ -498,7 +630,8 @@ function hidesItsText(style, strings, box) {
     CLIPPED_AWAY.test(strings[style[STYLE_CLIP_PATH]] || "") ||
     (box !== null &&
       (box[2] <= 1 || box[3] <= 1) &&
-      strings[style[STYLE_OVERFLOW]] !== "visible")
+      strings[style[STYLE_OVERFLOW]] !== "visible" &&
+      strings[style[STYLE_CLIP_PATH]] !== DRAWN_FOR_READING)
   );
 }
 
@@ -523,8 +656,10 @@ function showsOverPaint({ i, box, ink }, painters, parents) {
 // ancestor decides -- hidden already; clipping or scrolling, where a box above or left of the
 // page is scrolled away rather than parked; the color behind -- and one pass up counts. @p canvas
 // is the color behind the whole document, null when that is not known, and @p unseenFrame says that
-// nobody can see the frame it is in. An <iframe> nobody can see is added for what it holds.
-function addInvisibleNodes(doc, strings, out, canvas, unseenFrame) {
+// nobody can see the frame it is in. An <iframe> nobody can see is added for what it holds. The
+// texts in the color of their background go into @p doubts, when there is one: whether something
+// else is painted behind them only the whole document tells.
+function addInvisibleNodes(doc, strings, out, canvas, unseenFrame, doubts) {
   const nodes = (doc && doc.nodes) || {};
   const layout = (doc && doc.layout) || {};
   const ids = nodes.backendNodeId || [];
@@ -625,6 +760,7 @@ function addInvisibleNodes(doc, strings, out, canvas, unseenFrame) {
     }
   }
   for (const text of camouflaged) {
+    doubts?.add(ids[text.i]);
     if (!showsOverPaint(text, painters, parents)) {
       unseen[text.i] = 1;
     }
@@ -643,16 +779,18 @@ function addInvisibleNodes(doc, strings, out, canvas, unseenFrame) {
 
 // @p framed says that the first document is a frame's too, not the page itself. A frame that paints
 // no background shows what the page around it has there.
-export function buildInvisibleSet(snapshot, framed = false) {
+export function buildInvisibleSet(snapshot, framed = false, doubts = null) {
   const out = new Set();
   const strings = (snapshot && snapshot.strings) || [];
   const docs = (snapshot && snapshot.documents) || [];
   if (docs.length > 0) {
-    addInvisibleNodes(docs[0], strings, out, framed ? null : PAGE_WHITE, false);
+    const canvas = framed ? null : PAGE_WHITE;
+    addInvisibleNodes(docs[0], strings, out, canvas, false, doubts);
   }
   // Each after the one it is in, so what hides its frame is known.
   for (const { at, owner, shown } of heldDocuments(snapshot)) {
-    addInvisibleNodes(docs[at], strings, out, null, !shown || out.has(owner));
+    const unseen = !shown || out.has(owner);
+    addInvisibleNodes(docs[at], strings, out, null, unseen, doubts);
   }
   return out;
 }
@@ -848,6 +986,29 @@ export function markOffscreen(nodes, placed, rect) {
   }
 }
 
+// Mark the elements that take up so much of the window that they are what the page stands on, not a
+// thing on it: at least as tall as nearly all of it, and half of it in all. A page built by a
+// framework listens for clicks on one such element, and the first words of the page are not its name.
+const GROUND_HEIGHT = 0.9;
+const GROUND_AREA = 0.5;
+const MIN_GROUND_PX = 400;
+
+export function coversWindow(box, rect) {
+  return (
+    Boolean(box && rect) &&
+    box.height >= Math.max(MIN_GROUND_PX, GROUND_HEIGHT * rect.height) &&
+    box.width * box.height >= GROUND_AREA * rect.width * rect.height
+  );
+}
+
+export function markGround(nodes, rect) {
+  for (const rec of nodes) {
+    if (rec.interactable && coversWindow(rec.bounds, rect)) {
+      rec.ground = true;
+    }
+  }
+}
+
 export function isEditableRole(role) {
   return role === "textbox" || role === "searchbox";
 }
@@ -951,6 +1112,16 @@ export function axApplyGeometry(node, boundsByBackend, rec) {
 export function hasUsableBox(boundsByBackend, backend) {
   const box = backend === null ? null : boundsByBackend.get(backend);
   return Boolean(box) && box.width > 0 && box.height > 0;
+}
+
+// Whether an accessibility node can be acted on for what it is, whatever the page wired to it.
+export function actsByRole(node) {
+  const role = axValue(node.role).toLowerCase();
+  return (
+    INTERACTABLE_ROLES.has(role) ||
+    (indexProps(node.properties).focusable === true &&
+      !STRUCTURAL_ROLES.has(role))
+  );
 }
 
 export function axNodeToCapture(

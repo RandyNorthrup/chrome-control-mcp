@@ -453,6 +453,11 @@ if(BUILD_TESTING)
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_browser_extension_frames.mjs"
     )
     set_tests_properties(test_browser_extension_frames PROPERTIES TIMEOUT 120)
+    add_test(NAME test_browser_extension_large
+        COMMAND "${NODE_EXECUTABLE}" --test --test-force-exit
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_browser_extension_large.mjs"
+    )
+    set_tests_properties(test_browser_extension_large PROPERTIES TIMEOUT 120)
 
     # Waits that look in frames, and commands that are given up on before they are done.
     add_test(NAME test_browser_extension_waits
