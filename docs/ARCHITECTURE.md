@@ -337,7 +337,23 @@ page that enforces Trusted Types draws them too and nothing lands in the page's 
 `pointer-events: none`, so they do not intercept page input or hit testing, and the overlay subtree
 is `aria-hidden`, so it does not contaminate the assistant-facing accessibility snapshot. When a
 tab's debugger attachment has already ended -- the user canceled Chrome's debugging bar or opened
-DevTools -- the overlay is removed through `chrome.scripting` instead.
+DevTools -- the overlay is removed through `chrome.scripting` instead. While `browser_performance` measures a
+tab, new documents get none of it, for the badge would be counted as the page's own first paint; the tab group,
+the toolbar badge and Chrome's debugging bar go on showing whose the tab is.
+
+## Speed reports
+
+`browser_performance` takes a DevTools trace (`Tracing.start`, over `chrome.debugger`), which Chrome cuts down to
+the page's own process for an extension: no browser process, and none of a frame of another site. Which frames
+the tab has and what each asked for therefore comes from the `Page` and `Network` events of the same time, which
+count from the same clock. `lib/trace_report.js` makes the report from the two, in the extension: a trace is some
+hundred times the size of what there is to say of it. Two things it does that a sum over the trace would not:
+
+- **Script time is the trace's, shared out by the samples.** V8 looks at the thread every millisecond, but on a
+  busy machine not always; a script that ran for 70 milliseconds came out at 45 and at 127 by its samples alone.
+  How long each run took is known exactly, so the samples only say which function had what share of it.
+- **What another tab does in the same process is left out**, as is what a frame does whose origin is blocked,
+  by the frame each event names.
 
 ## Repository layout
 

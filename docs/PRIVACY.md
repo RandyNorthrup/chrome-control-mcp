@@ -67,8 +67,8 @@ asked to do.
    A tab's title and its page are the page's own content, though, not the profile's identity: a tab
    of yours whose title shows your email (a mail inbox's often does) shows it to either program
    that lists or reads your tabs. Without that policy, nothing goes to it.
-4. **To files on your computer.** Recordings, PDFs and downloads are saved where the agent's call
-   or Chrome's download settings say. A screenshot goes back to the agent in the reply, except
+4. **To files on your computer.** Recordings, PDFs, performance traces and downloads are saved where the
+   agent's call or Chrome's download settings say. A screenshot goes back to the agent in the reply, except
    one taken for presentation, which is saved as a file instead.
 
 The server checks GitHub for a newer release when asked (`browser_update_check`) and downloads it

@@ -70,6 +70,8 @@ the user cannot see are marked; and the server speaks the newest MCP revision.
   with no debugging port open.
 - `profile: "saved:<name>"`: a separate browser that keeps its profile, so what was signed in to there is still
   signed in the next time. `browser_release` with `delete_saved` deletes one.
+- `browser_performance`: how fast a page loads, or answers while it is used: Core Web Vitals and what each is
+  owed to, down to the element, the request and the function, with the trace for DevTools on request.
 - `browser_route`: block a tab's requests by address, or answer them with data in the server's place.
   Documents and scripts can be blocked but never answered.
 - `browser_network` lists what frames of other sites ask for, and `browser_console` what they log and

@@ -289,6 +289,8 @@ private:
   static void fillPrintResult(const QJsonObject &payload,
                               const QJsonObject &sent_args, Incoming &incoming);
   static void fillClipboardResult(const QJsonObject &frame, Incoming &incoming);
+  static void fillPerformanceResult(const QJsonObject &frame,
+                                    Incoming &incoming);
   // Invalidate refs a command's own effect made meaningless: a navigation
   // marks its tab stale, a closed or released tab loses its refs.
   void applyCommandEffect(const QString &sent_cmd, qint64 sent_tab,

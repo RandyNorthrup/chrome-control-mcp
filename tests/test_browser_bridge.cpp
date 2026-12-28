@@ -13,6 +13,7 @@
 #include <QRegularExpression>
 #include <QSet>
 #include <QTemporaryDir>
+#include <QScopeGuard>
 #include <QtTest/QtTest>
 
 using chrome_control_mcp::browser::BrowserBridgeSession;
@@ -190,6 +191,7 @@ private slots:
   void reconcileDomEpoch_omittedEpochAfterBaselineMarksRefsStale(); // R5-G10-9
   void printReply_nonPdfDataIsRefused();                            // R5-G10-9
   void printReply_oversizePayloadIsRefused();                       // R5-G10-9
+  void performanceReply_traceGoesToAFileAndTheReportStandsWithoutIt();
   void screenshotReply_hostileMimeTypeCoercedToPng();
   void genericReply_oversizeTextIsRejected();
   void twoTabs_alternatingSnapshotsKeepIndependentRefs();
@@ -1155,6 +1157,66 @@ void BrowserBridgeTests::printReply_oversizePayloadIsRefused() {
   // Guard-isolation: the oversize error is DISTINCT from the magic-check
   // message, so this is the size cap firing, not the %PDF- guard.
   QVERIFY(!in.error.contains(QStringLiteral("not a valid PDF")));
+}
+
+void BrowserBridgeTests::
+    performanceReply_traceGoesToAFileAndTheReportStandsWithoutIt() {
+  QTemporaryDir out_dir;
+  QVERIFY(out_dir.isValid());
+  const QByteArray old_out = qgetenv("CHROME_CONTROL_MCP_OUTPUT_DIR");
+  qputenv("CHROME_CONTROL_MCP_OUTPUT_DIR", out_dir.path().toUtf8());
+  const auto restore_env = qScopeGuard([&]() {
+    if (old_out.isNull()) {
+      qunsetenv("CHROME_CONTROL_MCP_OUTPUT_DIR");
+    } else {
+      qputenv("CHROME_CONTROL_MCP_OUTPUT_DIR", old_out);
+    }
+  });
+  BrowserBridgeSession session;
+  session.onHostConnected();
+  // The report the extension made, with @p data as the trace, as it is shown.
+  const auto shown = [&session](const QString &data, bool asked) {
+    const auto out = session.beginCommand(
+        QStringLiteral("browser_performance"),
+        asked ? QJsonObject{{QStringLiteral("save_trace"), true}}
+              : QJsonObject{});
+    const auto in = session.onReply(
+        resultFrame(frameId(out), QStringLiteral("performance"),
+                    QJsonObject{{QStringLiteral("ok"), true},
+                                {QStringLiteral("over_ms"), 1200},
+                                {QStringLiteral("trace_data"), data}}));
+    return in.is_error ? QJsonObject{{QStringLiteral("error"), in.error}}
+                       : QJsonDocument::fromJson(in.text.toUtf8()).object();
+  };
+  const QString over = QStringLiteral("over_ms");
+  const QString trace = QStringLiteral("trace");
+  const QString trace_data = QStringLiteral("trace_data");
+  const QString not_saved = QStringLiteral("trace_not_saved");
+  const QByteArray packed("\x1f\x8b\x08\x00 what gzip made of it", 25);
+
+  const QJsonObject saved = shown(QString::fromLatin1(packed.toBase64()), true);
+  QCOMPARE(saved.value(over).toInt(), 1200);
+  QVERIFY(!saved.contains(trace_data));
+  QVERIFY(!saved.contains(not_saved));
+  QFile file(saved.value(trace).toString());
+  QVERIFY2(file.fileName().endsWith(QStringLiteral(".json.gz")),
+           qPrintable(file.fileName()));
+  QVERIFY(file.open(QIODevice::ReadOnly));
+  QCOMPARE(file.readAll(), packed);
+
+  // What is not a trace is not written, and the numbers are told all the same.
+  for (const QString &data :
+       {QString::fromLatin1(QByteArray("MZ not gzip").toBase64()),
+        QStringLiteral("H4sI*not base64*"),
+        QString(24 * 1024 * 1024 + 4, QLatin1Char('A'))}) {
+    const QJsonObject told = shown(data, true);
+    QCOMPARE(told.value(over).toInt(), 1200);
+    QVERIFY(!told.contains(trace));
+    QVERIFY(!told.contains(trace_data));
+    QVERIFY(told.value(not_saved).toString().contains(
+        QStringLiteral("malformed trace")));
+  }
+  QCOMPARE(QDir(out_dir.path()).entryList(QDir::Files).size(), 1);
 }
 
 void BrowserBridgeTests::reconcileDomEpoch_malformedEpochMarksRefsStale() {

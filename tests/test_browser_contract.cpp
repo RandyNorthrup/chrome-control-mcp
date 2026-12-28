@@ -121,6 +121,7 @@ private slots:
   void buildCommand_httpAuthToolBuilds();
   void buildCommand_routeTakesOnlyWhatItsActionUses();
   void buildCommand_windowToolsBuild();
+  void buildCommand_performanceTakesOnlyWhatItsActionHas();
   void catalog_advertisesBatch3Tools();
   void renderSnapshot_keepsFileInputsThePageHides();
   void renderSnapshot_keepsOnlyMarkedFileInputsWithNoBox();
@@ -529,7 +530,7 @@ void BrowserContractTests::catalog_advertisesDomFirstToolsWithStrictSchemas() {
   // advanced-input/observability/release/clipboard/find), 48 tools in all.
   // `>= 15` could not catch a tool silently dropped from or duplicated into the
   // catalog.
-  QCOMPARE(tools.size(), 51);
+  QCOMPARE(tools.size(), 52);
 
   QStringList names;
   for (const QJsonValue &value : tools) {
@@ -1615,6 +1616,33 @@ void BrowserContractTests::buildCommand_windowToolsBuild() {
   QCOMPARE(fc.command.value(QStringLiteral("window_id")).toInt(), 42);
 }
 
+void BrowserContractTests::buildCommand_performanceTakesOnlyWhatItsActionHas() {
+  const auto build = [](const QJsonObject &arguments) {
+    return buildExtensionCommand(QStringLiteral("browser_performance"),
+                                 arguments, {});
+  };
+  const QString action = QStringLiteral("action");
+  const QString keep_cache = QStringLiteral("keep_cache");
+  const QString save_trace = QStringLiteral("save_trace");
+  const QString tab_id = QStringLiteral("tab_id");
+  const ExtensionCommand load =
+      build({{keep_cache, true}, {save_trace, true}, {tab_id, 7}});
+  QVERIFY2(load.ok, qPrintable(load.error));
+  QCOMPARE(load.command.value(QStringLiteral("cmd")).toString(),
+           QStringLiteral("performance"));
+  QCOMPARE(load.command.value(tab_id).toInt(), 7);
+  QVERIFY(load.command.value(keep_cache).toBool());
+  QVERIFY(build({{action, QStringLiteral("start")}}).ok);
+  QVERIFY(build({{action, QStringLiteral("stop")}, {save_trace, true}}).ok);
+
+  QVERIFY(build({{action, QStringLiteral("reload")}})
+              .error.contains(QStringLiteral("must be")));
+  QVERIFY(build({{action, QStringLiteral("stop")}, {keep_cache, true}})
+              .error.contains(QStringLiteral("only for action \"load\"")));
+  QVERIFY(build({{action, QStringLiteral("start")}, {save_trace, true}})
+              .error.contains(QStringLiteral("save_trace is only")));
+}
+
 void BrowserContractTests::catalog_advertisesBatch3Tools() {
   const QJsonArray tools = browserToolCatalog();
   QStringList names;
@@ -1630,7 +1658,8 @@ void BrowserContractTests::catalog_advertisesBatch3Tools() {
         QStringLiteral("browser_print"), QStringLiteral("browser_permission"),
         QStringLiteral("browser_storage"), QStringLiteral("browser_cookies"),
         QStringLiteral("browser_download"), QStringLiteral("browser_http_auth"),
-        QStringLiteral("browser_route")}) {
+        QStringLiteral("browser_route"),
+        QStringLiteral("browser_performance")}) {
     QVERIFY2(names.contains(expected), qPrintable(expected));
   }
 }
@@ -1961,6 +1990,7 @@ void BrowserContractTests::catalog_tabIdOnExactlyTheTabScopedTools() {
       QStringLiteral("browser_js_click"),
       QStringLiteral("browser_emulate"),
       QStringLiteral("browser_print"),
+      QStringLiteral("browser_performance"),
       QStringLiteral("browser_storage"),
       QStringLiteral("browser_download"),
       QStringLiteral("browser_record_start"),

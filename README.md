@@ -12,7 +12,7 @@
   <a href="https://github.com/RandyNorthrup/chrome-control-mcp/stargazers"><img alt="GitHub stars" src="https://img.shields.io/github/stars/RandyNorthrup/chrome-control-mcp?style=flat&color=f59e0b&logo=github"></a>
   <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-14b8a6.svg"></a>
   <img alt="Windows, Linux, macOS" src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-2563eb.svg">
-  <img alt="58 MCP tools" src="https://img.shields.io/badge/MCP%20tools-58-ff2d95.svg">
+  <img alt="59 MCP tools" src="https://img.shields.io/badge/MCP%20tools-59-ff2d95.svg">
 </p>
 
 <p align="center">
@@ -232,11 +232,11 @@ runs the new build.
 
 ## Tools at a glance
 
-All **58 tools** have strict JSON Schemas and MCP annotations; the [tool reference](docs/TOOLS.md) documents each one.
+All **59 tools** have strict JSON Schemas and MCP annotations; the [tool reference](docs/TOOLS.md) documents each one.
 
 | Group                  | Tools                                                                                                                                                                                                                                                                                                                    |
 | ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Look and read          | `browser_snapshot` `browser_find` `browser_read` `browser_frames` `browser_screenshot` `browser_get_value` `browser_get_attribute` `browser_box` `browser_console` `browser_network` `browser_wait_for`                                                                                                                  |
+| Look and read          | `browser_snapshot` `browser_find` `browser_read` `browser_frames` `browser_screenshot` `browser_get_value` `browser_get_attribute` `browser_box` `browser_console` `browser_network` `browser_wait_for` `browser_performance`                                                                                            |
 | Act on the page        | `browser_batch` `browser_click` `browser_click_at` `browser_js_click` `browser_hover` `browser_drag` `browser_type` `browser_press_key` `browser_select` `browser_set_value` `browser_fill_form` `browser_scroll` `browser_focus` `browser_reveal` `browser_media` `browser_dialog` `browser_upload` `browser_clipboard` |
 | Navigate               | `browser_navigate` `browser_back` `browser_forward` `browser_reload`                                                                                                                                                                                                                                                     |
 | Tabs and windows       | `browser_tabs` `browser_new_tab` `browser_select_tab` `browser_close_tab` `browser_group_tabs` `browser_ungroup_tabs` `browser_windows` `browser_window` `browser_release`                                                                                                                                               |
@@ -344,10 +344,10 @@ releases leave alone. The live suites drive an isolated Chrome for Testing 159:
 
 | Check                                                                                                                         | Result                          |
 | ----------------------------------------------------------------------------------------------------------------------------- | ------------------------------- |
-| ctest suites -- MSVC, GCC and Clang, warnings as errors                                                                       | Windows 39/39, Linux 38/38      |
+| ctest suites -- MSVC, GCC and Clang, warnings as errors                                                                       | Windows 40/40, Linux 39/39      |
 | `clang-tidy`, exhaustive `cppcheck`, Semgrep, ASan + UBSan, TSan                                                              | clean                           |
-| Extension and tooling unit tests                                                                                              | 648/648                         |
-| Full live browser suite: 53 of the 58 tools; clipboard, release and updates have suites of their own                          | 213/213                         |
+| Extension and tooling unit tests                                                                                              | 667/667                         |
+| Full live browser suite: 53 of the 59 tools; clipboard, release, updates and speed reports have suites of their own           | 213/213                         |
 | Page truth: what a reply says against what the page received                                                                  | 45/45                           |
 | Frames: content, input, waits, console and network of same-site and cross-site iframes, and what the origin policy keeps back | 140/140                         |
 | Pages and servers that never answer                                                                                           | 16/16                           |

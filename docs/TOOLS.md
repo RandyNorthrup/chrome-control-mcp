@@ -1,6 +1,6 @@
 # Tool catalog
 
-The full profile advertises 58 tools: 51 browser tools, which reach Chrome through the extension,
+The full profile advertises 59 tools: 52 browser tools, which reach Chrome through the extension,
 and 7 the server answers itself -- 3 to set up the extension's native-messaging host, 3 to update the
 server, and `browser_batch`. The [read-only profile](#read-only-profile) advertises 16.
 
@@ -640,7 +640,7 @@ in a frame within frames too. Over a frame the origin policy blocks, a `note` sa
 - `browser_read`, `browser_wait_for`, hidden file input discovery, and DOM mutation tracking pierce
   open Shadow DOM roots automatically.
 
-All 58 tools publish MCP `annotations` (`title`, `readOnlyHint`, `destructiveHint`,
+All 59 tools publish MCP `annotations` (`title`, `readOnlyHint`, `destructiveHint`,
 `idempotentHint`, `openWorldHint`), emit `notifications/progress` when the client provides
 `_meta.progressToken`, and honor `notifications/cancelled`. The server speaks MCP `2026-07-28`, the
 revision without a handshake, and `2025-11-25`, `2025-06-18`, `2025-03-26` and `2024-11-05` with one.
@@ -706,6 +706,38 @@ An empty list with `dropped: 0` is silence. An empty list with `dropped` above z
 history. `browser_network` also reports `in_flight`, so an empty list is not mistaken for a page
 that asked for nothing when it is still waiting.
 
+### How fast a page is
+
+`browser_performance` loads the tab's page anew and says how that went: the times a visitor notices, and what
+each is owed to. With `action: "start"`, and `"stop"` once the page has been used, it measures that instead.
+
+| In the reply             | What it says                                                                                                                                                                   |
+| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `metrics`, `ratings`     | First byte, first and largest contentful paint, document ready, load, layout shift, blocking time and, of a page in use, interaction to next paint; and how web.dev rates them |
+| `largest_paint`          | The element, its picture, and the four parts its time is made of: first byte, until the picture was asked for, its download, until it was drawn                                |
+| `layout_shifts`          | The largest of the worst run, each with the element that moved                                                                                                                 |
+| `interactions`           | The slowest clicks, taps and keys: how long until the handlers ran, how long they took, and how long the page then took to draw                                                |
+| `main_thread`, `scripts` | What the thread was at, its longest tasks, and which script and function each is owed to                                                                                       |
+| `network`                | What held up the first paint, the slowest and the largest requests, and what each host sent                                                                                    |
+
+The numbers are Chrome's own, from the trace its DevTools draws a recording from, and only the worst five of
+each kind are named. The live suite holds them against what the page measures of itself: the paints, the
+load and an interaction agree within 10 milliseconds, and the layout shift within a thousandth.
+
+- **The cache is passed over**, as on a first visit; `keep_cache: true` measures a return. `browser_emulate`'s
+  `cpu_throttle` and `network_preset` hold while a page is measured.
+- **Nothing of ours is drawn into the page meanwhile.** The control frame would be the first thing painted on a
+  page that comes up empty: on one that shows its first words after 0.7 seconds, Chrome gave 0.1 seconds, and
+  the frame's badge as its largest paint.
+- **`save_trace: true`** writes the trace beside `browser_print`'s PDFs, for the Performance panel of DevTools.
+  It names nothing of other tabs, and is not written when a frame's origin is blocked.
+- What frames of other sites compute goes on in processes of their own, and is not in the main thread's numbers;
+  their requests are in `network`. Workers' are not.
+- A tab is measured once at a time, and Chrome takes one trace at a time in the whole browser.
+
+One measurement is one visit. Times differ from load to load, so compare several before calling a change an
+improvement.
+
 ### Blocking requests, or answering them
 
 `browser_route` puts a rule on one tab: `action: "block"` fails the requests it matches, as an ad
@@ -763,6 +795,7 @@ is the copy of it that some pages keep in the field's `value` attribute.
 
 - `browser_emulate`
 - `browser_print`
+- `browser_performance`
 - `browser_permission`
 - `browser_storage`
 - `browser_cookies`

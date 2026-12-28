@@ -40,6 +40,7 @@ constexpr int kMaxScreenshotBase64 = 16 * 1024 * 1024;
 // print returns an honest error telling the caller to narrow it with
 // page_ranges.
 constexpr int kMaxPdfBase64 = 24 * 1024 * 1024;
+constexpr int kMaxTraceBase64 = 24 * 1024 * 1024;
 
 // A generic (non-snapshot/screenshot/PDF) reply -- e.g. a browser_read of page
 // content -- flows straight into the model's text context as compact JSON. The
@@ -799,13 +800,14 @@ BrowserBridgeSession::beginCommand(const QString &tool,
   // untrusted reply frame's own claim about what it was.
   outstanding_cmd_ = command.command.value(QStringLiteral("cmd")).toString();
   // The tools whose reply is shaped by what was asked: a find, snapshot or
-  // read by their options, a screenshot or print by its purpose/filename, or
-  // a clipboard read opting into image blocks.
+  // read by their options, a screenshot or print by its purpose/filename, a
+  // clipboard read opting into image blocks, or a trace asked to be saved.
   const bool shaped = tool == QLatin1String("browser_find") ||
                       tool == QLatin1String("browser_snapshot") ||
                       tool == QLatin1String("browser_read") ||
                       tool == QLatin1String("browser_screenshot") ||
                       tool == QLatin1String("browser_print") ||
+                      tool == QLatin1String("browser_performance") ||
                       tool == QLatin1String("browser_clipboard") ||
                       arguments.value(QStringLiteral("snapshot")).toBool();
   outstanding_tool_ = shaped ? tool : QString();
@@ -942,6 +944,11 @@ qint64 BrowserBridgeSession::fillResult(const QString &sent_cmd,
           QLatin1String("read") &&
       sent_args.value(QStringLiteral("include_image")).toBool()) {
     fillClipboardResult(frame, incoming);
+    return 0;
+  }
+  if (sent_cmd == QLatin1String("performance") &&
+      sent_args.value(QStringLiteral("save_trace")).toBool()) {
+    fillPerformanceResult(frame, incoming);
     return 0;
   }
   applyCommandEffect(sent_cmd, sent_tab, frame);
@@ -1739,6 +1746,39 @@ void BrowserBridgeSession::fillClipboardResult(const QJsonObject &frame,
   QJsonObject stripped = frame;
   stripped.insert(QStringLiteral("payload"), payload);
   fillGenericResult(stripped, incoming);
+}
+
+// Write the trace a report was made from to the output folder, at a path WE
+// choose, and name that in its place. The report stands without it: a trace
+// that cannot be saved is said to be so, beside the numbers.
+void BrowserBridgeSession::fillPerformanceResult(const QJsonObject &frame,
+                                                 Incoming &incoming) {
+  QJsonObject payload = frame.value(QStringLiteral("payload")).toObject();
+  const QString data = payload.take(QStringLiteral("trace_data")).toString();
+  if (!data.isEmpty()) {
+    QString problem;
+    const auto packed =
+        data.size() > kMaxTraceBase64
+            ? QByteArray::FromBase64Result{}
+            : QByteArray::fromBase64Encoding(
+                  data.toLatin1(), QByteArray::Base64Encoding |
+                                       QByteArray::AbortOnBase64DecodingErrors);
+    // The first bytes of whatever gzip packed.
+    if (!packed || !packed.decoded.startsWith("\x1f\x8b\x08")) {
+      problem = QStringLiteral("The browser returned a malformed trace.");
+    } else if (QString path; writeUniqueOutputFile(
+                   QStringLiteral("trace-"), QStringLiteral(".json.gz"),
+                   packed.decoded, QStringLiteral("trace"), &path, &problem,
+                   QString())) {
+      payload.insert(QStringLiteral("trace"), QDir::toNativeSeparators(path));
+    }
+    if (!problem.isEmpty()) {
+      payload.insert(QStringLiteral("trace_not_saved"), problem);
+    }
+  }
+  QJsonObject shown = frame;
+  shown.insert(QStringLiteral("payload"), payload);
+  fillGenericResult(shown, incoming);
 }
 
 BrowserBridgeSession::Incoming

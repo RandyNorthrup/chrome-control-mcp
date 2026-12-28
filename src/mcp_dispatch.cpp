@@ -954,6 +954,8 @@ QJsonObject mcpToolAnnotations(const QString &tool_name) {
       {QStringLiteral("browser_reload"), {"Reload Page", false, false, true}},
       {QStringLiteral("browser_print"),
        {"Print Page to PDF", false, false, true}},
+      {QStringLiteral("browser_performance"),
+       {"Measure Page Speed", false, false, true}},
       {QStringLiteral("browser_record_start"),
        {"Start Tab Recording", false, false, false}},
       {QStringLiteral("browser_record_stop"),
