@@ -702,19 +702,26 @@ test("an action that leads to another page is answered when that page is there, 
 
 test("a server that keeps the next page waiting is said to", async () => {
   const clock = fastClock(20);
-  const { press } = await keyedPage(
-    {
-      now: (event) => {
-        event("frameRequestedNavigation");
-        event("frameStartedNavigating");
-      },
-    },
-    clock.globals,
-  );
-  const asked = clock.now();
-  assert.equal((await press()).loading, true);
-  const took = clock.now() - asked;
-  assert.ok(took >= 14000 && took < 30000, `answered after ${took} ms`);
+  const does = { now: null };
+  const { press } = await keyedPage(does, clock.globals);
+  let again = null;
+  const setOff = (event) => {
+    event("frameRequestedNavigation");
+    event("frameStartedNavigating");
+  };
+  // Once, and by a page that asks for it over and over, which starts no new wait each time.
+  for (const every of [0, 100]) {
+    does.now = (event) => {
+      setOff(event);
+      again = every > 0 ? setInterval(setOff, every, event) : null;
+    };
+    const asked = clock.now();
+    const said = await Promise.race([press(), clock.sleep(60000)]);
+    const took = clock.now() - asked;
+    clearInterval(again);
+    assert.equal(said?.loading, true, `no answer in ${took} ms`);
+    assert.ok(took >= 14000 && took < 25000, `answered after ${took} ms`);
+  }
 });
 
 test("nothing is left listening once a navigation is over, however it ended", async () => {

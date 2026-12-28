@@ -3281,13 +3281,13 @@ function noteGoing(tab, method, params) {
 // Wait for the page to be replaced when it is on its way to another, which a link, a form or a
 // script it ran has seen to. Chrome mostly keeps back what a page is asked until then, but not what
 // it was asked in the moment before the way began. Resolves to whether it is on its way still, once
-// it has been given as long as any navigation.
-async function pageReplaced(session, tab, epoch) {
+// it has been given as long as any navigation, counted from when it set off, or @p giveUp has come:
+// one that the action itself has waited for all that time is not waited for as long again.
+async function pageReplaced(session, tab, epoch, giveUp) {
   if (tab.goingFrames.size === 0 || tab.domEpoch !== epoch) {
     return false;
   }
   const main = await outermostFrame(tab, "");
-  const giveUp = Date.now() + NAV_TIMEOUT_MS;
   let waited = false;
   while (tab.domEpoch === epoch) {
     const going = tab.goingFrames.get(main);
@@ -3301,7 +3301,10 @@ async function pageReplaced(session, tab, epoch) {
       continue;
     }
     waited = true;
-    const until = going.started ? giveUp : going.since + NAV_START_MS;
+    const until = Math.min(
+      giveUp,
+      going.since + (going.started ? NAV_TIMEOUT_MS : NAV_START_MS),
+    );
     if (Date.now() >= until) {
       if (!going.started) {
         tab.goingFrames.delete(main); // it was told to stay
@@ -3343,6 +3346,7 @@ async function changesSince(session, tabId, before, frameTarget, policy) {
   if (!tab) {
     return { changes: {}, page: null }; // the action let the tab go; nothing about it is the agent's to report
   }
+  const giveUp = Date.now() + NAV_TIMEOUT_MS;
   const child = before.frameId ? tab.childSessions.get(before.frameId) : null;
   const sessionId =
     frameTarget && frameTarget.sessionId
@@ -3386,7 +3390,7 @@ async function changesSince(session, tabId, before, frameTarget, policy) {
       };
     }
   }
-  const going = await pageReplaced(session, tab, before.epoch);
+  const going = await pageReplaced(session, tab, before.epoch, giveUp);
   // A fast click that triggers a navigation can bump domEpoch just as tabInfo reads the
   // outgoing URL/title, or before the new document's <title> parses. Re-read briefly so
   // changes.url and changes.title are reported reliably alongside dom: "new document".
