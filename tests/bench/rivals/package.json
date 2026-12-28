@@ -1,0 +1,10 @@
+{
+  "name": "benchmark-rivals",
+  "private": true,
+  "description": "The browser servers this one is measured against (docs/BENCHMARK.md). Installed for a benchmark and by nothing else.",
+  "dependencies": {
+    "@playwright/mcp": "0.0.88",
+    "agent-browser": "0.45.1",
+    "chrome-devtools-mcp": "1.17.0"
+  }
+}

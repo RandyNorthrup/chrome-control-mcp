@@ -36,6 +36,19 @@ updates:
     commit-message:
       prefix: "deps(vscode)"
 
+  # What the benchmark measures against: a comparison with old versions of them would flatter us.
+  - package-ecosystem: "npm"
+    directory: "/tests/bench/rivals"
+    schedule:
+      interval: "weekly"
+    cooldown:
+      default-days: 7
+    groups:
+      rivals:
+        patterns: ["*"]
+    commit-message:
+      prefix: "deps(bench)"
+
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:

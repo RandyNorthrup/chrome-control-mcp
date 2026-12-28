@@ -236,19 +236,16 @@ What their documents say they can do is in the [feature comparison](research/bro
 
 ## Run it yourself
 
-You need Node.js 22.12 or later, [Chrome for Testing](https://googlechromelabs.github.io/chrome-for-testing/) and a [build of this server](../README.md#build-from-source). In a folder of its own, get the others:
+You need Node.js 22.12 or later, [Chrome for Testing](https://googlechromelabs.github.io/chrome-for-testing/) and a [build of this server](../README.md#build-from-source). The others come as [`tests/bench/rivals`](../tests/bench/rivals/) names them:
 
 ```shell
-npm install @playwright/mcp@0.0.88 chrome-devtools-mcp@1.17.0 agent-browser@0.45.1
-```
-
-Then, from this repository after `npm ci`:
-
-```shell
+npm ci --ignore-scripts --prefix tests/bench/rivals
 node tests/bench/run_bench.mjs --chrome=<Chrome for Testing> --executable=<this server> \
-  --rivals=<that folder> --launches=10 --runs=4 --seed=26 --out=result.json
+  --launches=10 --runs=4 --seed=26 --out=result.json
 ```
 
-All servers take about two hours. `--servers=` and `--tasks=` make it shorter, and `--report=result.json` prints the tables again. Leave the machine alone meanwhile. It starts browsers of its own, in profiles it deletes afterwards.
+All servers take about two hours. `--servers=` and `--tasks=` make it shorter, and `--report=result.json` prints the tables again, of several files together if it is given more than once. Leave the machine alone meanwhile. It starts browsers of its own, in profiles it deletes afterwards.
+
+In a fork, the _Benchmark_ workflow does the same on ten Linux and ten Windows machines of GitHub's.
 
 If a server is called in a way that does it no justice, [open an issue](https://github.com/RandyNorthrup/chrome-control-mcp/issues): the drivers are in [`drivers.mjs`](../tests/bench/drivers.mjs).

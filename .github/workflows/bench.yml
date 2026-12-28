@@ -1,0 +1,203 @@
+name: Benchmark
+
+# The benchmark of docs/BENCHMARK.md on GitHub's machines, where nothing else runs, started by hand
+# from the Actions tab. It gates nothing. The launches are spread over several machines of each kind,
+# each with its own seed: every machine runs all the servers, and their numbers are put together at
+# the end.
+on:
+  workflow_dispatch:
+    inputs:
+      servers:
+        description: "Servers, by the names in tests/bench/drivers.mjs (empty: all)"
+        default: ""
+      tasks:
+        description: "Tasks, by the names in tests/bench/tasks.mjs (empty: all)"
+        default: ""
+      launches:
+        description: "Launches of each server on each machine"
+        default: "1"
+      runs:
+        description: "Runs of each task in a launch, the first two of them not timed"
+        default: "5"
+      seed:
+        description: "Seed of the first machine; the others count on from it"
+        default: "26"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bench-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CHROME_VERSION: 159.0.8154.112
+  PUPPETEER_BROWSERS_VERSION: 3.3.3
+  # The release a change is measured against.
+  BASELINE_VERSION: 1.18.3
+  BASELINE_SHA256: df9b42159ca3b3e307849fd4944a9fd01fc6e567f94009f2c2d87e14fee5b736
+
+jobs:
+  measure:
+    name: ${{ matrix.name }} machine ${{ matrix.machine }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      # Leaves machines for the gates of whatever is pushed meanwhile.
+      max-parallel: 12
+      matrix:
+        name: [Linux, Windows]
+        machine: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+        include:
+          - name: Linux
+            os: ubuntu-latest
+            qt-arch: linux_gcc_64
+            executable: build/chrome_control_mcp
+            cmake-args: -G Ninja -DCMAKE_BUILD_TYPE=Release
+            # As in live.yml: this image has no sandbox for Chrome and no GPU. Every server's
+            # browser gets the same ones.
+            chrome-args: --chrome-arg=--no-sandbox --chrome-arg=--disable-gpu
+              --chrome-arg=--use-angle=swiftshader
+              --chrome-arg=--enable-unsafe-swiftshader
+          - name: Windows
+            os: windows-latest
+            qt-arch: win64_msvc2022_64
+            executable: build/Release/chrome_control_mcp.exe
+            cmake-args: -A x64
+            chrome-args: ""
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+
+      - uses: jurplel/install-qt-action@b344308e4483fc892e0d27b3cd1b173ebdd95f06 # v4.5.0
+        with:
+          version: "6.12.1"
+          # Qt 6.12's Windows packages need this fix, which no release of the installer has yet.
+          aqtsource: git+https://github.com/miurahr/aqtinstall@8e4ea786f8a4f9dc578516738a137dec80a0362c
+          arch: ${{ matrix.qt-arch }}
+          cache: true
+
+      - name: Build
+        shell: bash
+        env:
+          CMAKE_ARGS: ${{ matrix.cmake-args }}
+        run: |
+          read -r -a args <<< "$CMAKE_ARGS"
+          cmake -S . -B build "${args[@]}" -DBUILD_TESTING=OFF
+          cmake --build build --config Release --parallel
+
+      # The same browser for every server.
+      - name: Install Chrome for Testing
+        id: chrome
+        shell: bash
+        run: |
+          installed="$(npx -y "@puppeteer/browsers@${PUPPETEER_BROWSERS_VERSION}" install "chrome@${CHROME_VERSION}" --path "$PWD/.chrome-for-testing")"
+          {
+            echo "path<<CHROME_PATH_EOF"
+            echo "${installed#* }"
+            echo "CHROME_PATH_EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Install the other servers
+        shell: bash
+        run: npm ci --ignore-scripts --prefix tests/bench/rivals
+
+      # Windows has one registration for the user, which names the build under test, so a second
+      # build cannot take part there.
+      - name: Register the native messaging host
+        if: runner.os == 'Windows'
+        shell: bash
+        env:
+          SERVER_EXECUTABLE: ${{ matrix.executable }}
+        run: node scripts/extension.mjs install "$SERVER_EXECUTABLE"
+
+      - name: Get the last release
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          archive="chrome-control-mcp-v${BASELINE_VERSION}-linux-x64.tar.gz"
+          gh release download "v${BASELINE_VERSION}" --repo "$GITHUB_REPOSITORY" -p "$archive" -D baseline
+          echo "${BASELINE_SHA256}  baseline/${archive}" | sha256sum -c -
+          tar -xzf "baseline/${archive}" -C baseline --strip-components=1
+
+      - name: Measure
+        shell: bash
+        env:
+          CHROME_PATH: ${{ steps.chrome.outputs.path }}
+          SERVER_EXECUTABLE: ${{ matrix.executable }}
+          CHROME_ARGS: ${{ matrix.chrome-args }}
+          SERVERS: ${{ inputs.servers }}
+          TASKS: ${{ inputs.tasks }}
+          LAUNCHES: ${{ inputs.launches }}
+          RUNS: ${{ inputs.runs }}
+          SEED: ${{ inputs.seed }}
+          MACHINE: ${{ matrix.machine }}
+        run: |
+          read -r -a args <<< "$CHROME_ARGS"
+          if [ -n "$SERVERS" ]; then args+=("--servers=$SERVERS"); fi
+          if [ -n "$TASKS" ]; then args+=("--tasks=$TASKS"); fi
+          if [ -d baseline ]; then args+=("--baseline=baseline/chrome_control_mcp"); fi
+          mkdir -p bench-reports
+          node tests/bench/run_bench.mjs --chrome="$CHROME_PATH" \
+            --executable="$SERVER_EXECUTABLE" --rivals=tests/bench/rivals \
+            --launches="$LAUNCHES" --runs="$RUNS" --seed="$((SEED + MACHINE))" \
+            --out="bench-reports/$RUNNER_OS-$MACHINE.json" "${args[@]}"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bench-${{ matrix.name }}-${{ matrix.machine }}
+          path: bench-reports/*.json
+          if-no-files-found: error
+          retention-days: 30
+
+  report:
+    name: Report
+    needs: measure
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: bench-*
+          path: bench-reports
+          merge-multiple: true
+
+      - name: Put the machines' launches together
+        shell: bash
+        run: |
+          for system in Linux Windows; do
+            reports=()
+            for file in bench-reports/"$system"-*.json; do
+              if [ -f "$file" ]; then reports+=("--report=$file"); fi
+            done
+            if [ "${#reports[@]}" -gt 0 ]; then
+              {
+                echo "## $system, ${#reports[@]} machines"
+                echo
+                node tests/bench/run_bench.mjs "${reports[@]}" --out="bench-$system.json"
+              } | tee -a "$GITHUB_STEP_SUMMARY"
+            fi
+          done
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bench-all
+          path: bench-*.json
+          retention-days: 90

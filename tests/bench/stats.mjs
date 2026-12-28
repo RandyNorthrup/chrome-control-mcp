@@ -68,6 +68,28 @@ export function interval(values) {
   return [sorted[k - 1], sorted[n - k]];
 }
 
+// Several reports as one: what differs between them stays apart in `parts`, and their launches are
+// counted on, so that no two of them are taken for the same.
+export function together(reports) {
+  const parts = [];
+  const results = [];
+  const starts = [];
+  let launches = 0;
+  for (const {
+    results: some,
+    starts: begun,
+    summary: _,
+    ...about
+  } of reports) {
+    const counted = (row) => ({ ...row, launch: row.launch + launches });
+    results.push(...some.map(counted));
+    starts.push(...begun.map(counted));
+    launches += about.launches;
+    parts.push(about);
+  }
+  return { launches, parts, starts, results };
+}
+
 // One number per launch: the median over its own timed runs. @p rows are passed runs.
 function perLaunch(rows, value) {
   const byLaunch = new Map();
