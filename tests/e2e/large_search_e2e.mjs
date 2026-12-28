@@ -31,7 +31,7 @@ import {
 import { waitForExtensionAttached } from "./extension_attach.mjs";
 import { McpClient } from "./mcp_client.mjs";
 
-const EXPECTED_CHECKS = 14;
+const EXPECTED_CHECKS = 24;
 const PAGES = 12;
 const QUESTIONS = 14;
 // Of the questions, the least that must have been answered the short way: a suite in which the long way
@@ -105,6 +105,7 @@ function pageOf(seed, apart, said = []) {
   // What makes a page one that is always read whole is in few of them.
   const closed = rng.chance(0.15);
   const styled = rng.chance(0.3);
+  const mapped = rng.chance(0.1);
   // Parts that Chrome puts off drawing until they are scrolled near.
   const puts = rng.chance(0.4);
   const attributes = () => {
@@ -138,6 +139,7 @@ function pageOf(seed, apart, said = []) {
           ...["gone", "unseen", "shown", "clear", "tiny", "clip", "parked"],
           ...["contents", "upper", "hand", "tall", "turned", "sr"],
           ...(styled ? ["white", "before", "after", "item", "alt"] : []),
+          ...(styled ? ["mark", "item mark", "bare"] : []),
           ...(puts ? ["later", "later", "later", "kept"] : []),
         ])}"`,
       );
@@ -194,7 +196,8 @@ function pageOf(seed, apart, said = []) {
     }
     if (kind < 23) {
       const tag = rng.of(["ul", "ol"]);
-      return `<${tag} ${more}><li>${inside(depth, 2)}</li><li ${attributes()}>${text()}</li></${tag}>`;
+      const mark = styled && rng.chance(0.3) ? 'class="mark"' : "";
+      return `<${tag} ${more}><li ${mark}>${inside(depth, 2)}</li><li ${attributes()}>${text()}</li></${tag}>`;
     }
     if (kind < 25) {
       return `<table ${more}><caption>${text()}</caption><tr><th>${text()}</th><td ${attributes()}>${inside(depth, 2)}</td></tr></table>`;
@@ -221,6 +224,15 @@ function pageOf(seed, apart, said = []) {
       () =>
         `<details ${rng.chance(0.5) ? "open" : ""} ${more}><summary>${text()}</summary>${inside(depth, 2)}</details>`,
       () => `<details>${inside(depth, 2)}</details>`,
+      // Closed, and showing what it holds; open, and showing nothing of it.
+      () =>
+        `<details class="ever" ${rng.chance(0.5) ? 'data-measured=""' : ""}><summary>${text()}</summary>${inside(depth, 2)}</details>`,
+      () =>
+        `<details class="never" open><summary>${text()}</summary>${inside(depth, 2)}</details>`,
+      () =>
+        mapped
+          ? `<img usemap="#map${depth}" alt="${plain()}" width="60" height="60"><map name="map${depth}"><area href="#x" shape="rect" coords="0,0,30,30" alt="${plain()}"></map>`
+          : text(),
       () =>
         `<fieldset ${rng.chance(0.3) ? "disabled" : ""} ${more}><legend>${text()}</legend>${inside(depth, 2)}</fieldset>`,
       () =>
@@ -258,6 +270,8 @@ function pageOf(seed, apart, said = []) {
     .parked { position: absolute; left: -5000px } .white { color: #fff } .contents { display: contents }
     .upper { text-transform: uppercase } .hand { cursor: pointer }
     .before::before { content: "Blue " } .after::after { content: " " attr(id) " draft" }
+    .mark::marker { content: "Blue " attr(id) } .bare::marker { content: none }
+    .ever::details-content { content-visibility: visible } .never::details-content { content-visibility: hidden }
     .item { display: list-item; list-style: "42 " inside } .alt::before { content: url(/none.png) / "note" }
     .tall { height: 900px } .turned { transform: rotate(20deg) }
     .sr { position: absolute; width: 1px; height: 1px; overflow: hidden }
@@ -277,6 +291,8 @@ function pageOf(seed, apart, said = []) {
     }
     for (const e of document.querySelectorAll("[data-click]")) e.addEventListener("click", () => {});
     for (const e of document.querySelectorAll("[data-press]")) e.addEventListener("mousedown", () => {});
+    // What is folded away has a place from here on, for having been asked for it.
+    for (const e of document.querySelectorAll("details *")) e.getBoundingClientRect();
   </script></body></html>`;
 }
 
@@ -351,6 +367,35 @@ async function startSite() {
           setTimeout(() => {
             document.querySelector("button").insertAdjacentHTML("afterend", '<button data-i="late">Late arrival</button>');
           }, 1500);
+        </script>`,
+      );
+    } else if (pathname === "/folds") {
+      const rows = Array.from({ length: PARTS }, (_row, i) => row(i));
+      response.end(
+        `<!doctype html><title>Folds</title><style>
+          .ever::details-content { content-visibility: visible } .mark::marker { content: "Chapter heading " }
+        </style><body>${rows.join("\n")}<ul><li class="mark">Listed</li></ul>
+        <details class="ever"><summary>Always there</summary><button data-i="ever">Kept on show</button></details>
+        <details><summary>Closed</summary><button data-i="shut">Put away</button></details><script>
+          for (const e of document.querySelectorAll("details button")) e.getBoundingClientRect();
+          document.body.addEventListener("click", (e) => {
+            if (e.isTrusted && e.target.dataset.i) fetch("/pressed?" + e.target.dataset.i, { method: "POST" });
+          });
+        </script>`,
+      );
+    } else if (pathname === "/map") {
+      const rows = Array.from({ length: PARTS }, (_row, i) => row(i));
+      response.end(
+        `<!doctype html><title>Map</title><body>${rows.join("\n")}<p><img usemap="#plan" alt="Floor plan" width="200" height="200"
+          style="border: 3px solid; padding: 5px 30px; margin: 60px; transform: rotate(30deg)"
+          src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"></p>
+        <map name="plan"><area shape="default" href="#grounds" alt="Open grounds">
+        <area shape="rect" coords="100,100,180,180" href="#north" alt="North wing">
+        <area shape="poly" coords="10,10 90,10 90,18 18,18 18,90 10,90" href="#hall" alt="Corner hall">
+        <area shape="circle" coords="140,50,20" href="#tower" alt="Round tower"></map>${rows.slice(0, 40).join("\n")}<script>
+          for (const area of document.querySelectorAll("area")) area.addEventListener("click", (e) => {
+            if (e.isTrusted) fetch("/pressed?" + area.alt.split(" ")[1], { method: "POST" });
+          });
         </script>`,
       );
     } else if (pathname === "/parts") {
@@ -600,6 +645,76 @@ try {
     "that the page has nothing of a name is only said once it has been read whole",
     none.text,
   );
+
+  // -- what a style sheet has the last word on -------------------------------------------------------
+  await tool("browser_navigate", { url: `${site.at("app.localhost")}/folds` });
+  read = await wholeReadings();
+  const marker = await tool("browser_find", { text: "Chapter heading" });
+  check(
+    /Chapter heading/.test(marker.text.split("\n").slice(1).join()) &&
+      (await wholeReadings()) === read,
+    "a list marker that a style sheet writes is found",
+    marker.text,
+  );
+  const shown = await tool("browser_click", { target: "Kept on show" });
+  await new Promise((resolve) => {
+    setTimeout(resolve, 300);
+  });
+  check(
+    site.pressed.at(-1) === "ever" && (await wholeReadings()) === read,
+    "a button is pressed in a closed <details> that shows what it holds",
+    `${site.pressed.join()} / ${shown.text}`,
+  );
+  await onlyWhole();
+  const again = await tool("browser_click", { target: "Kept on show" });
+  await new Promise((resolve) => {
+    setTimeout(resolve, 300);
+  });
+  check(
+    site.pressed.slice(-2).join() === "ever,ever" &&
+      (await wholeReadings()) > read,
+    "also when the whole page is read for it",
+    `${site.pressed.join()} / ${again.text}`,
+  );
+  const shut = await tool("browser_find", { text: "Put away" });
+  check(
+    /^No element matches/m.test(shut.text),
+    "and one that is folded away is not there, though it has been measured",
+    shut.text,
+  );
+  await tool("browser_navigate", { url: `${site.at("app.localhost")}/map` });
+  const area = await tool("browser_find", { text: "North wing" });
+  check(
+    /link "North wing"/.test(area.text),
+    "a link in a picture is found",
+    area.text,
+  );
+  await tool("browser_reveal", { target: "Corner hall" });
+  const hall = await tool("browser_box", { target: "Corner hall" });
+  check(
+    /"laid_out":true/.test(hall.text) &&
+      /"in_viewport":true/.test(hall.text) &&
+      /"occluded":false/.test(hall.text),
+    "it can be brought into view, and where it is told",
+    hall.text,
+  );
+  // The middle of the hall is not in it, and that of the grounds is another's.
+  for (const target of [
+    "North wing",
+    "Corner hall",
+    "Round tower",
+    "Open grounds",
+  ]) {
+    const reply = await tool("browser_click", { target });
+    await new Promise((resolve) => {
+      setTimeout(resolve, 300);
+    });
+    check(
+      site.pressed.at(-1) === target.split(" ")[1],
+      `and pressed where its shape is: ${target}`,
+      `${site.pressed.join()} / ${reply.text}`,
+    );
+  }
 
   // -- the same, all but the first screen of it put off by Chrome ------------------------------------
   const url = `${site.at("app.localhost")}/parts`;

@@ -172,6 +172,8 @@ the user cannot see are marked; and the server speaks the newest MCP revision.
   `content-visibility: hidden` or at no opacity for shown, and with `visible: true` an element in one.
   `browser_read` gave the folded words like any others; it now marks them `[invisible: ...]`.
 - An element folded away was given a place on the page, where something else is.
+- A link in a picture, an `<area>` of an image map, was listed but could not be clicked, hovered, measured or
+  brought into view: it has no box, only a shape on the picture. It is now acted on where that shape is.
 - A form sent by a click or with Enter, and at times a link, was reported as having changed nothing when the
   server took its time to answer. The reply waits for the next page now, as it mostly did for a link, up to 15
   seconds, and then has `loading: true`; a link that leads to a file or to nothing is told as soon as that is known.

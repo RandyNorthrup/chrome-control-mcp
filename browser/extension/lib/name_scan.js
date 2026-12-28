@@ -374,9 +374,13 @@ export function nameScanFn(phrases, limits, within) {
         key(quotedText(told)) === ""
       );
     };
-    // The elements @p selector puts something before or after. False where that cannot be told so.
+    // The elements @p selector puts something before or after, or in the place of a list's markers.
+    // False where that cannot be told so.
     const pick = (selector, tree) => {
-      const plain = selector.replace(/::?(?:before|after)\b/gi, ":not(_)");
+      const plain = selector.replace(
+        /::?(?:before|after|marker)\b/gi,
+        ":not(_)",
+      );
       if (tree !== document || /::|:host/.test(plain)) {
         return false;
       }
@@ -402,7 +406,8 @@ export function nameScanFn(phrases, limits, within) {
         }
         // A rule without a selector is a part of a moving picture, or adds to the rule it stands in.
         const puts =
-          selector === undefined || /:(?:before|after)\b/i.test(selector);
+          selector === undefined ||
+          /:(?:before|after|marker)\b/i.test(selector);
         const content = (puts && rule.style && rule.style.content) || "";
         if (!wordless(content) && !(selector && pick(selector, tree))) {
           return false;
@@ -534,7 +539,32 @@ export function nameScanFn(phrases, limits, within) {
   ].map((name) => `[${name}]`);
   const saying = new Set();
   let dressed = null;
+  const isDressed = (node) => dressed === null || dressed.has(node);
   const ours = limits.ours.map((id) => document.getElementById(id));
+
+  // What stands before an item of a list in the way of words, or null when it is numbered.
+  const markerOf = (node, kind) => {
+    if (isDressed(node)) {
+      if (getComputedStyle(node, "::marker").content !== "normal") {
+        return generated(node, "::marker");
+      }
+    }
+    if (/^(?:none|disc|circle|square|disclosure-\w+)$/.test(kind)) {
+      return "";
+    }
+    return kind.startsWith('"') ? quotedText(kind) : null;
+  };
+  // Whether a <details> shows its summary and no more: for most, whether it is closed.
+  const isFolded = (details) => {
+    const { contentVisibility } = getComputedStyle(
+      details,
+      "::details-content",
+    );
+    if (contentVisibility === "auto") {
+      giveUp("a fold that is drawn when it is near");
+    }
+    return contentVisibility ? contentVisibility === "hidden" : !details.open;
+  };
 
   const visit = (node, parent, visible, aloud) => {
     const type = node.nodeType;
@@ -558,6 +588,9 @@ export function nameScanFn(phrases, limits, within) {
     const space = node.namespaceURI;
     if (tag === "script" || tag === "style") {
       return;
+    }
+    if (tag === "area" && space === HTML) {
+      giveUp("an image map"); // whose links Chrome has in the picture, and which have no box
     }
     const style = getComputedStyle(node);
     const { display } = style;
@@ -597,25 +630,20 @@ export function nameScanFn(phrases, limits, within) {
       references.push([at, [drawnBy(node)]]);
     }
     if (display.includes("list-item")) {
-      const marker = style.listStyleType;
-      if (marker.startsWith('"')) {
-        const said = key(quotedText(marker));
-        if (
-          words.some((word) => said && word !== said && word.includes(said))
-        ) {
+      const marker = markerOf(node, style.listStyleType);
+      if (marker === null) {
+        numberedItems.push([at, style.listStyleType]);
+      } else if (key(marker) !== "") {
+        const said = key(marker);
+        if (words.some((word) => word !== said && word.includes(said))) {
           giveUp("a list marker"); // which may go on in the text after it
         }
         hear(said, at);
         drawn.add(at);
-      } else if (!/^(?:none|disc|circle|square|disclosure-\w+)$/.test(marker)) {
-        numberedItems.push([at, marker]);
       }
     }
     const styled =
-      space === HTML &&
-      seen &&
-      (dressed === null || dressed.has(node)) &&
-      !NO_PSEUDO.has(tag);
+      space === HTML && seen && isDressed(node) && !NO_PSEUDO.has(tag);
     const put = (which) => {
       const said = generated(node, which);
       if (said) {
@@ -640,8 +668,8 @@ export function nameScanFn(phrases, limits, within) {
       for (const child of given) {
         visit(child, at, seen, inside);
       }
-    } else if (tag === "details" && space === HTML && !node.open) {
-      // What a closed one holds is not there for Chrome, but for its summary.
+    } else if (tag === "details" && space === HTML && isFolded(node)) {
+      // What it holds is not there for Chrome, but for its summary.
       const summary = [...node.children].find((e) => e.localName === "summary");
       if (summary) {
         visit(summary, at, seen, inside);

@@ -85,6 +85,8 @@ import {
   WARM_FRAMES_LEASE_MS,
 } from "./lib/constants.js";
 import {
+  areaPictureFn,
+  areaRegionFn,
   PRESENCE_OVERLAY_CSS,
   REMOVE_PRESENCE_SCRIPT,
   SCROLLER_PATH_SOURCE,
@@ -9387,10 +9389,12 @@ function allowedDocuments(snapshot, axTree, policy) {
     : { snapshot, axTree, dropped: 0 };
 }
 
-// @p axTree, a capture's, with those of the frames that share its process in their places, and what of
-// them is not there. Chrome gives their layout with the page's and their trees only when each is
-// asked for. A frame with no box to speak of is a tracker and is passed over.
-async function withHeldFrames(tabId, sessionId, snapshot, axTree) {
+// @p axTree, a capture's, with those of the frames that share its process in their places, what of
+// them is not there, and @p layout as the trees say it is shown. Chrome gives their layout with the
+// page's and their trees only when each is asked for. A frame with no box to speak of is a tracker and
+// is passed over.
+async function withHeldFrames(tabId, sessionId, layout, axTree) {
+  const snapshot = withoutFolds(layout, axTree);
   const shown = heldDocuments(snapshot).filter((held) => held.shown);
   const taken = shown.slice(0, MAX_INLINE_FRAMES);
   const omitted = shown.slice(MAX_INLINE_FRAMES);
@@ -9416,8 +9420,10 @@ async function withHeldFrames(tabId, sessionId, snapshot, axTree) {
       omitted.push(held);
     }
   });
+  const all = withFrameTrees(axTree, frames);
   return {
-    axTree: withFrameTrees(axTree, frames),
+    snapshot: frames.length > 0 ? withoutFolds(layout, all) : snapshot,
+    axTree: all,
     omitted: omitted.map((held) => held.url),
   };
 }
@@ -9426,14 +9432,26 @@ async function withHeldFrames(tabId, sessionId, snapshot, axTree) {
 // geometry read rather than costing a call of their own.
 const SNAPSHOT_PARAMS = { computedStyles: SNAPSHOT_STYLES };
 
-async function captureLayout(tabId, sessionId = undefined) {
+// With a place for what is folded away, if Chrome has one for it: see withoutFolds().
+function captureLayout(tabId, sessionId = undefined) {
+  return sendCdp(
+    tabId,
+    "DOMSnapshot.captureSnapshot",
+    SNAPSHOT_PARAMS,
+    sessionId,
+  );
+}
+
+// The same without, for where the page's tree is not read as well. It is only where a fold has a place.
+async function captureShownLayout(tabId, sessionId) {
+  const layout = withoutFolds(await captureLayout(tabId, sessionId));
+  const { documents } = layout || {};
+  if (!Array.isArray(documents) || !documents.some((doc) => doc && doc.uncut)) {
+    return layout;
+  }
   return withoutFolds(
-    await sendCdp(
-      tabId,
-      "DOMSnapshot.captureSnapshot",
-      SNAPSHOT_PARAMS,
-      sessionId,
-    ),
+    layout,
+    await sendCdp(tabId, "Accessibility.getFullAXTree", {}, sessionId),
   );
 }
 
@@ -9584,21 +9602,22 @@ async function captureOopif(session, tab, frameTarget, maxNodes, policy) {
   const startTabEpoch = tab.domEpoch;
   const startFrameEpoch = child.domEpoch;
   const read = async () => {
-    const [rawSnapshot, rawAxTree, shown, frameTree] = await Promise.all([
+    const [layout, rawAxTree, shown, frameTree] = await Promise.all([
       captureLayout(tabId, sessionId),
       sendCdp(tabId, "Accessibility.getFullAXTree", {}, sessionId),
       viewportState(tabId, sessionId),
       sendCdp(tabId, "Page.getFrameTree", {}, sessionId).catch(() => null),
     ]);
+    const rawSnapshot = withoutFolds(layout, rawAxTree);
     const allowed = allowedDocuments(rawSnapshot, rawAxTree, policy);
-    const { snapshot, dropped } = allowed;
     const held = await withHeldFrames(
       tabId,
       sessionId,
-      snapshot,
+      allowed.snapshot,
       allowed.axTree,
     );
-    return { rawSnapshot, shown, frameTree, snapshot, dropped, ...held };
+    const { dropped } = allowed;
+    return { rawSnapshot, shown, frameTree, dropped, ...held };
   };
   const { rawSnapshot, shown, frameTree, snapshot, dropped, axTree, omitted } =
     await raceWithCancel(
@@ -9681,7 +9700,7 @@ async function isHiddenFrame(tab, child) {
       return raceDeadline(
         Promise.all([
           sendCdp(tab.id, "DOM.getFrameOwner", { frameId }, sessionId),
-          captureLayout(tab.id, sessionId),
+          captureShownLayout(tab.id, sessionId),
         ]).then(
           ([{ backendNodeId }, snapshot]) =>
             !holderHasRoom(snapshot, backendNodeId) ||
@@ -10005,7 +10024,7 @@ async function captureSameProcessFrameSnapshot(
   const startFrameEpoch = child ? child.domEpoch : null;
   const read = async () => {
     const [rawSnapshot, rawAxTree, info, hidden] = await Promise.all([
-      captureLayout(tabId, sessionId),
+      captureShownLayout(tabId, sessionId),
       sendCdp(tabId, "Accessibility.getFullAXTree", { frameId }, sessionId),
       tabInfo(tabId),
       child ? isHiddenFrame(tab, child) : false,
@@ -10028,7 +10047,8 @@ async function captureSameProcessFrameSnapshot(
       allowed.snapshot,
       allowed.axTree,
     );
-    return { rawSnapshot, rawAxTree, info, hidden, url, allowed, ...held };
+    const { dropped } = allowed;
+    return { rawSnapshot, rawAxTree, info, hidden, url, dropped, ...held };
   };
   const got = await raceWithCancel(
     session,
@@ -10037,9 +10057,9 @@ async function captureSameProcessFrameSnapshot(
     "Snapshot cancelled.",
   );
   const { rawSnapshot, rawAxTree, info, hidden, url } = got;
-  const { allowed, axTree, omitted } = got;
+  const { snapshot, dropped, axTree, omitted } = got;
   const records = recordsOf(
-    allowed.snapshot,
+    snapshot,
     axTree,
     null,
     captureBudget(args),
@@ -10075,8 +10095,8 @@ async function captureSameProcessFrameSnapshot(
           omittedFrames: capFrameUrls(omitted, null).frames,
           omittedFramesTruncated: false,
         };
-  if (allowed.dropped > 0) {
-    inside.blockedFrames = (inside.blockedFrames || 0) + allowed.dropped;
+  if (dropped > 0) {
+    inside.blockedFrames = (inside.blockedFrames || 0) + dropped;
   }
   if (
     tab.domEpoch !== startEpoch ||
@@ -10116,7 +10136,7 @@ const UNSCANNABLE_MS = 10000;
 const MAX_SEARCH_PHRASES = 20;
 // What stops a search by words for any words: these are about the page.
 const ABOUT_THE_PAGE =
-  /^(?:small|names only Chrome|a date field|a player|a fold|a plug-in|a fenced|a closed part|drawings|the page did not answer)/;
+  /^(?:small|names only Chrome|a date field|a player|a fold|an image map|a plug-in|a fenced|a closed part|drawings|the page did not answer)/;
 const CLICK_EVENTS = new Set(["click", "mousedown", "mouseup", "DOMActivate"]);
 
 // Says that the whole page has to be read, and why.
@@ -10766,7 +10786,7 @@ async function captureSnapshot(session, tabId, args) {
   // Raced against session.commandGeneration so an incoming {type:"cancel"} aborts a wedged
   // massive-DOM capture promptly instead of leaving the relay waiting until timeout.
   const read = async () => {
-    const [rawSnapshot, rawAxTree, vpAndChanges, info, frameTree] =
+    const [layout, rawAxTree, vpAndChanges, info, frameTree] =
       await Promise.all([
         captureLayout(tabId),
         sendCdp(tabId, "Accessibility.getFullAXTree", {}),
@@ -10774,15 +10794,20 @@ async function captureSnapshot(session, tabId, args) {
         tabInfo(tabId),
         sendCdp(tabId, "Page.getFrameTree", {}).catch(() => null),
       ]);
+    const rawSnapshot = withoutFolds(layout, rawAxTree);
     const allowed = allowedDocuments(
       rawSnapshot,
       rawAxTree,
       commandOriginPolicy(args),
     );
-    const { snapshot, dropped } = allowed;
-    const held = await withHeldFrames(tabId, null, snapshot, allowed.axTree);
-    const got = { rawSnapshot, vpAndChanges, info, frameTree };
-    return { ...got, snapshot, dropped, ...held };
+    const { dropped } = allowed;
+    const held = await withHeldFrames(
+      tabId,
+      null,
+      allowed.snapshot,
+      allowed.axTree,
+    );
+    return { rawSnapshot, vpAndChanges, info, frameTree, dropped, ...held };
   };
   const got = await raceWithCancel(
     session,
@@ -12061,6 +12086,56 @@ function askForNode(tabId, backendNodeId) {
   });
 }
 
+// Where a link in a picture is, { quad, point }: an <area> has no box, only a shape on the picture whose
+// map it is in. Null for any other element, and for one that no click can reach. @p show, when given,
+// brings the part of the picture named by its argument on screen first.
+async function regionInPicture(tabId, objectId, show = null) {
+  if (!objectId) {
+    return null;
+  }
+  const ask = (on, fn, more) =>
+    sendCdp(tabId, "Runtime.callFunctionOn", {
+      objectId: on,
+      functionDeclaration: fn.toString(),
+      objectGroup: CDP_OBJECT_GROUP,
+      ...more,
+    }).catch(() => null);
+  const picture = await ask(objectId, areaPictureFn);
+  const pictureId = picture && picture.result && picture.result.objectId;
+  if (!pictureId) {
+    return null;
+  }
+  const answer = await ask(pictureId, areaRegionFn, {
+    arguments: [{ objectId }],
+    returnByValue: true,
+  });
+  const region = answer && answer.result && answer.result.value;
+  if (!region) {
+    return null;
+  }
+  if (show) {
+    await show({ objectId: pictureId, rect: region.rect });
+  }
+  const box = await sendCdp(tabId, "DOM.getBoxModel", { objectId: pictureId });
+  const [x, y, acrossX, acrossY, , , downX, downY] = box.model.border;
+  // The picture may be turned or stretched, and what is on it with it.
+  const at = (u, v) => [
+    x + (acrossX - x) * u + (downX - x) * v,
+    y + (acrossY - y) * u + (downY - y) * v,
+  ];
+  const { left, top, right, bottom } = region;
+  const [pointX, pointY] = at(region.x, region.y);
+  return {
+    quad: [
+      ...at(left, top),
+      ...at(right, top),
+      ...at(right, bottom),
+      ...at(left, bottom),
+    ],
+    point: { x: pointX, y: pointY },
+  };
+}
+
 // Scroll the element into view and return its content quad, centre point, viewport state, and
 // resolved objectId so callers (occlusionAt, handleType, handleSelect, handleScroll) can reuse
 // them without redundant DOM.resolveNode / viewportState round-trips.
@@ -12118,20 +12193,31 @@ async function resolveActionTarget(
     }
   }
   // Overlap DOM.getBoxModel with viewportState whenever whollyInView did not already return view.
-  const viewPromise = view ? Promise.resolve(view) : viewportState(tabId);
+  let viewPromise = view ? Promise.resolve(view) : viewportState(tabId);
   viewPromise.catch(() => {});
   let model;
+  let region = null;
   try {
     model = await (check.inView && check.box
       ? check.box
       : sendCdp(tabId, "DOM.getBoxModel", { backendNodeId }));
   } catch (error) {
-    throw new Error(
-      "The element is not laid out (hidden or gone); take a fresh snapshot.",
-      { cause: error },
-    );
+    region = await regionInPicture(tabId, check.objectId, async (picture) => {
+      assertTurn(turn);
+      await sendInput(turn, "DOM.scrollIntoViewIfNeeded", picture);
+      await settleScroll(tabId);
+      viewPromise = viewportState(tabId);
+      viewPromise.catch(() => {});
+    });
+    if (!region) {
+      throw new Error(
+        "The element is not laid out (hidden or gone); take a fresh snapshot.",
+        { cause: error },
+      );
+    }
   }
-  const quad = model && model.model && model.model.content;
+  const box = model && model.model;
+  const quad = region ? region.quad : box && box.content;
   if (!quad || quad.length < 8) {
     throw new Error("The element has no visible box; take a fresh snapshot.");
   }
@@ -12139,7 +12225,7 @@ async function resolveActionTarget(
   // pushed off screen), and its quad then sits outside what is on screen. Dispatching there
   // reports a click at a point no one can see, so it is refused.
   const currentView = await viewPromise;
-  const centre = quadCenter(quad);
+  const centre = region ? region.point : quadCenter(quad);
   const viewWidth = currentView.ok
     ? currentView.width / (currentView.scale || 1)
     : 0;
@@ -12163,7 +12249,7 @@ async function resolveActionTarget(
   }
   return {
     quad,
-    border: model.model.border || quad,
+    border: (box && box.border) || quad,
     point: centre,
     view: currentView,
     objectId: check.objectId,
@@ -12704,8 +12790,9 @@ async function reachablePoint(turn, backendNodeId) {
     first = false;
     let centre = null;
     let onlyRoot = true;
-    for (const [u, v] of samples) {
-      const point = quadPoint(quad, u, v);
+    // The first is the middle, for all but a link in a picture, whose shape may not have that in it.
+    for (const [i, [u, v]] of samples.entries()) {
+      const point = i === 0 ? target.point : quadPoint(quad, u, v);
       const occ = await occlusionAt(tabId, point.x, point.y, backendNodeId, {
         view: target.view,
         targetObj: knownObjectId,
@@ -15131,13 +15218,20 @@ async function handleGetAttribute(session, tabId, args) {
 // must surface as the errors they are: reporting laid_out:false for them tells the model the
 // element exists but is hidden, when what actually happened is that nothing could be read.
 async function boxModelQuad(tabId, backendNodeId) {
+  const place = await placeOf(tabId, backendNodeId);
+  return place && place.quad;
+}
+
+// The same with the point to act on, { quad, point }: its middle, but for a link in a picture.
+async function placeOf(tabId, backendNodeId) {
   let model;
   try {
     model = await sendCdp(tabId, "DOM.getBoxModel", { backendNodeId });
   } catch (error) {
     const m = String(error && error.message ? error.message : error);
     if (/could not compute box model/i.test(m)) {
-      return null;
+      const objectId = await resolveNodeObjectId(tabId, backendNodeId);
+      return await regionInPicture(tabId, objectId);
     }
     throw new Error(
       "The element's box could not be read (" + m + "); take a fresh snapshot.",
@@ -15145,7 +15239,7 @@ async function boxModelQuad(tabId, backendNodeId) {
     );
   }
   const quad = model && model.model && model.model.content;
-  return quad && quad.length >= 8 ? quad : null;
+  return quad && quad.length >= 8 ? { quad, point: quadCenter(quad) } : null;
 }
 
 async function readComputedStyles(tabId, backendNodeId, props) {
@@ -15202,28 +15296,28 @@ async function handleBox(session, tabId, args) {
       return prop;
     });
   }
-  const [quad, vp, metrics, styles] = await Promise.all([
-    boxModelQuad(tabId, args.backendNodeId),
+  const [place, vp, metrics, styles] = await Promise.all([
+    placeOf(tabId, args.backendNodeId),
     viewportState(tabId),
     sendCdp(tabId, "Page.getLayoutMetrics", {}).catch(() => null),
     requestedStyles
       ? readComputedStyles(tabId, args.backendNodeId, requestedStyles)
       : Promise.resolve(null),
   ]);
-  if (!quad) {
+  if (!place) {
     const unlaid = { ok: true, laid_out: false };
     if (styles) {
       unlaid.computed_styles = styles;
     }
     return unlaid;
   }
+  const { quad, point: center } = place;
   const xs = [quad[0], quad[2], quad[4], quad[6]];
   const ys = [quad[1], quad[3], quad[5], quad[7]];
   const left = Math.min.apply(null, xs),
     top = Math.min.apply(null, ys);
   const right = Math.max.apply(null, xs),
     bottom = Math.max.apply(null, ys);
-  const center = quadCenter(quad);
   // Geometry is in CSS px, but browser_click_at takes SCREENSHOT px (device px = CSS px x dpr).
   // They coincide only at dpr 1; on a 125%/150% desktop, a Retina Mac, or a zoomed page, feeding
   // the CSS center to click_at lands the click short of the target. screenshot_center (below)
@@ -15334,10 +15428,13 @@ async function handleReveal(session, tabId, args) {
       backendNodeId: args.backendNodeId,
     });
   } catch (error) {
-    throw new Error(
-      "The element is not laid out (hidden or gone); take a fresh snapshot.",
-      { cause: error },
-    );
+    // A link in a picture has no box to scroll to, and is brought into view below.
+    if (!(await boxModelQuad(tabId, args.backendNodeId).catch(() => null))) {
+      throw new Error(
+        "The element is not laid out (hidden or gone); take a fresh snapshot.",
+        { cause: error },
+      );
+    }
   }
   const target = await resolveActionTarget(turn, args.backendNodeId).catch(
     () => null,

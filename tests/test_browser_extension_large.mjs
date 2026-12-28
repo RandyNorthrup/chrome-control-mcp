@@ -436,6 +436,51 @@ test("what is folded away has no place on the page, though Chrome may give it on
   }
 });
 
+test("a closed <details> that a page has show what it holds is known by Chrome's tree", () => {
+  // <details>(<summary>(b) p(<details>(<summary> b)) p), each with its number as its backendNodeId.
+  const nested = () => {
+    const page = capture(
+      ["#document", -1],
+      ["DETAILS", 0],
+      ["SUMMARY", 1],
+      ["B", 2],
+      ["P", 1],
+      ["DETAILS", 4],
+      ["SUMMARY", 5],
+      ["B", 5],
+      ["P", 1],
+    );
+    const [{ nodes }] = page.documents;
+    nodes.backendNodeId = nodes.nodeName.map((_name, i) => 100 + i);
+    return page;
+  };
+  const tree = (...ids) => ({
+    nodes: [
+      { nodeId: "1", backendDOMNodeId: 100 },
+      ...ids.map((id) => ({ nodeId: String(id), backendDOMNodeId: id })),
+    ],
+  });
+  const shownBy = (page, axTree) =>
+    plain(lib.withoutFolds(page, axTree)).documents[0].layout.nodeIndex;
+  // Its own heading says nothing of the rest.
+  assert.deepEqual(shownBy(nested(), tree(101, 102, 103)), [0, 1, 2, 3]);
+  assert.deepEqual(shownBy(nested(), null), [0, 1, 2, 3]);
+  // One thing in it is enough. The one in it is a matter of its own.
+  const outer = [0, 1, 2, 3, 4, 5, 6, 8];
+  assert.deepEqual(shownBy(nested(), tree(108)), outer);
+  assert.deepEqual(shownBy(nested(), tree(105, 106)), outer);
+  assert.deepEqual(shownBy(nested(), tree(107)), [0, 1, 2, 3, 4, 5, 6, 7, 8]);
+
+  // What was taken for folded before there was a tree is there again with one, and nothing is left of
+  // how that was done.
+  const page = nested();
+  const cut = lib.withoutFolds(page);
+  assert.deepEqual(shownBy(cut, tree(107)), [0, 1, 2, 3, 4, 5, 6, 7, 8]);
+  assert.deepEqual(plain(lib.withoutFolds(cut, tree(107))), plain(page));
+  assert.deepEqual(shownBy(cut, tree(108)), outer);
+  assert.deepEqual(shownBy(cut, tree()), [0, 1, 2, 3]);
+});
+
 test("a document with parts that can be put off is known by their style", () => {
   const frames = (value) =>
     plain(

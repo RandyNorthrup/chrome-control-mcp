@@ -47,6 +47,7 @@ const EXPORTED = [
   "scrollEndScript",
   "CHANGE_COMMANDS",
   "whollyInViewFn",
+  "areaRegionFn",
   "viewFactor",
   "fullPageViewFactor",
   "zoomCrop",
@@ -4747,6 +4748,53 @@ test("module service worker exposes sessions and probeForServers on globalThis f
   const before = nativeCalls.length;
   worker.globalThis.probeForServers({ force: true });
   assert.ok(nativeCalls.length > before, "forced probe opens a native port");
+});
+
+test("a link in a picture is clicked where its shape is, and where no other link is", () => {
+  const map = { areas: [], querySelectorAll: () => map.areas };
+  const area = (shape, coords) => {
+    const made = {
+      getAttribute: (name) => (name === "shape" ? shape : coords),
+      closest: () => map,
+    };
+    map.areas.push(made);
+    return made;
+  };
+  const picture = { offsetWidth: 200, offsetHeight: 100 };
+  const region = (of) =>
+    JSON.parse(JSON.stringify(w.areaRegionFn.call(picture, of)));
+  const rest = area("default", null);
+  const block = area(null, "60, 80 20,40"); // its corners the wrong way round
+  const round = area("circle", "150,50,20");
+  const bent = area("poly", "0,0 90,0 90,8 8,8 8,90 0,90");
+  const under = area("rect", "20,40,60,80");
+  const beyond = area("rect", "300,10,320,30");
+  const nameless = area("rect", "");
+
+  assert.deepEqual(region(block), {
+    ...{ left: 0.1, top: 0.4, right: 0.3, bottom: 0.8, x: 0.2, y: 0.6 },
+    rect: { x: 20, y: 40, width: 40, height: 40 },
+  });
+  assert.deepEqual([region(round).x, region(round).y], [0.75, 0.5]);
+  // The middle of what is bent is not in it, and the point is no nearer its edge than it must be.
+  const { x, y } = region(bent);
+  const [px, py] = [x * 200, y * 100];
+  assert.ok(
+    (px >= 2 && px <= 6 && py <= 88) || (py >= 2 && py <= 6 && px <= 88),
+    `${px}, ${py}`,
+  );
+  // One that is said to have the rest has what no other has, wherever it stands among them.
+  const free = region(rest);
+  const inBlock = free.x > 0.1 && free.x < 0.3 && free.y > 0.4 && free.y < 0.8;
+  assert.deepEqual(
+    [free.left, free.top, free.right, free.bottom],
+    [0, 0, 1, 1],
+  );
+  assert.ok(!inBlock && Math.hypot(free.x * 200 - 150, free.y * 100 - 50) > 20);
+  // Under another, off the picture, or nowhere at all.
+  for (const none of [under, beyond, nameless]) {
+    assert.equal(region(none), null);
+  }
 });
 
 test("Batch 2: whollyInViewFn(true) returns viewport alongside inView, scrollOffsetsAndContextFn fuses offsets and room", () => {

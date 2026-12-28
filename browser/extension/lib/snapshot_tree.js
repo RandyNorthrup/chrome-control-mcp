@@ -139,10 +139,13 @@ function hasRoom(box) {
   );
 }
 
-// The nodes of @p doc that are in a closed <details> or in what content-visibility hides.
-function foldedNodes(doc, strings) {
+// The nodes of @p doc that are in a closed <details> or in what content-visibility hides. A page can
+// have a closed <details> show all it holds, and only Chrome's own tree says so: @p isTold says which
+// backendNodeIds that has, and it has nothing of what is folded away.
+function foldedNodes(doc, strings, isTold) {
   const { nodeName = [], attributes = [], parentIndex = [] } = doc.nodes || {};
-  const { nodeIndex = [], styles = [] } = doc.layout || {};
+  const { backendNodeId = [] } = doc.nodes || {};
+  const { nodeIndex = [], styles = [] } = doc.uncut || doc.layout || {};
   const details = strings.indexOf("DETAILS");
   const summary = strings.indexOf("SUMMARY");
   const open = strings.indexOf("open");
@@ -168,42 +171,72 @@ function foldedNodes(doc, strings) {
   if (closed.size === 0 && empty.size === 0) {
     return folded;
   }
-  // A parent comes before what it holds.
+  // The nearest closed <details> each node is in, or none. Its first summary is not in it. A parent
+  // comes before what it holds.
+  const fold = [];
+  const headed = new Set();
   parentIndex.forEach((parent, node) => {
-    if (folded.has(parent) || empty.has(parent)) {
-      folded.add(node);
-    } else if (closed.has(parent)) {
-      if (nodeName[node] === summary) {
-        closed.delete(parent);
-        closed.add(-1 - parent);
-      } else {
-        folded.add(node);
+    const heads =
+      closed.has(parent) && nodeName[node] === summary && !headed.has(parent);
+    if (heads) {
+      headed.add(parent);
+    }
+    fold.push(closed.has(parent) && !heads ? parent : (fold[parent] ?? -1));
+  });
+  if (closed.size > 0) {
+    backendNodeId.forEach((id, node) => {
+      if (fold[node] >= 0 && isTold(id)) {
+        for (let at = fold[node]; at >= 0; at = fold[at]) {
+          closed.delete(at);
+        }
       }
-    } else if (closed.has(-1 - parent)) {
-      folded.add(node); // after the one summary that is shown
+    });
+  }
+  parentIndex.forEach((parent, node) => {
+    if (
+      folded.has(parent) ||
+      empty.has(parent) ||
+      (closed.has(parent) && fold[node] === parent)
+    ) {
+      folded.add(node);
     }
   });
   return folded;
 }
 
 // @p snapshot without a place for what is folded away. Chrome gives it none either, until something
-// on the page measures it: from then on it is told as though it were on show.
-export function withoutFolds(snapshot) {
+// on the page measures it: from then on it is told as though it were on show. @p axTree is Chrome's
+// tree of the page, or of as many of its documents as there is one for; of the others, a closed
+// <details> is taken to hide what it holds. A document keeps as `uncut` what it had, so that this can
+// be done over once there is a tree.
+export function withoutFolds(snapshot, axTree = null) {
   const { documents, strings } = snapshot || {};
   if (!Array.isArray(documents) || !Array.isArray(strings)) {
     return snapshot;
   }
+  let told = null;
+  const isTold = (id) => {
+    told ||= new Set(
+      ((axTree && axTree.nodes) || []).map((node) => node.backendDOMNodeId),
+    );
+    return told.has(id);
+  };
   return {
     ...snapshot,
     documents: documents.map((doc) => {
-      const folded = doc && doc.layout ? foldedNodes(doc, strings) : new Set();
-      if (folded.size === 0) {
+      if (!doc || !doc.layout) {
         return doc;
       }
-      const { nodeIndex = [], bounds = [], styles = [] } = doc.layout;
+      const { uncut = doc.layout, ...rest } = doc;
+      const folded = foldedNodes(doc, strings, isTold);
+      const { nodeIndex = [], bounds = [], styles = [] } = uncut;
+      if (!nodeIndex.some((node) => folded.has(node))) {
+        return { ...rest, layout: uncut };
+      }
       const kept = (_entry, i) => !folded.has(nodeIndex[i]);
       return {
-        ...doc,
+        ...rest,
+        uncut,
         layout: {
           nodeIndex: nodeIndex.filter(kept),
           bounds: bounds.filter(kept),
