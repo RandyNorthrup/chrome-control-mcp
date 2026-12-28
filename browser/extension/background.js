@@ -918,6 +918,7 @@ function makeTabState(tabId, origin) {
     // refuses a native file dialog to a tab that is not in front, and shows one over the user's work
     // when it is, so an agent never gets a native dialog. browser_upload with no ref fills this.
     fileChooser: null,
+    choosersUnder: [], // those of other frames that it came after (see waitingChoosers)
     // The frames with a process of their own whose choosers are caught now, by debugger session.
     choosersCaughtIn: new Set(),
 
@@ -3509,10 +3510,18 @@ async function toldOfChooser(session, told, policy) {
         "browser_upload with paths (no ref needed) gives it one if the policy allows the frame.",
     };
   }
-  if (tab.fileChooser && tab.fileChooser.frameId === told.frame_id) {
-    dropFileChooser(tab);
-  }
-  return { tab_id: told.tab_id, blocked_by_policy: true };
+  dropChoosersOf(tab, told.frame_id);
+  // One the policy may have nothing against can be waiting under it, and nobody has been told.
+  return tab.fileChooser
+    ? {
+        ...(await toldOfChooser(
+          session,
+          aboutChooser(tab, tab.fileChooser),
+          policy,
+        )),
+        another_blocked_by_policy: true,
+      }
+    : { tab_id: told.tab_id, blocked_by_policy: true };
 }
 
 // Fold what the command caused into its answer, when the answer has room for it. A payload that
@@ -3585,6 +3594,9 @@ const LOOKS_IN_FRAMES = new Set([
   "screenshot",
 ]);
 
+// Commands whose files answer a caught chooser when they name no element.
+const ANSWERS_CHOOSERS = new Set(["upload", "uploadStage"]);
+
 // The frame a command is for, "" for the page: the one it names, or, for files that name no element,
 // the one whose chooser they answer. A file's later pieces go to what its first one made.
 function frameOfCommand(tab, cmd, args) {
@@ -3592,26 +3604,32 @@ function frameOfCommand(tab, cmd, args) {
   if (cmd === "uploadStage" && args.seq !== 0) {
     return "";
   }
-  if (
-    (cmd === "uploadStage" || cmd === "upload") &&
-    !Number.isInteger(args.backendNodeId)
-  ) {
+  if (ANSWERS_CHOOSERS.has(cmd) && !Number.isInteger(args.backendNodeId)) {
     return frameOfChooser(tab, named);
   }
   return named;
 }
 
-// The frame whose caught chooser files are for, when the frame the caller named, if any, is that one.
+// The frame whose caught chooser files are for: the one the caller named, or else the last that asked.
 function frameOfChooser(tab, named) {
-  const { sessionId } = tab.fileChooser || {};
-  if (sessionId && !tab.sessionToFrame.has(sessionId)) {
-    dropFileChooser(tab); // the frame that asked is gone, and its process with it
-  }
+  // Those in a process that is gone went with it.
+  keepChoosers(
+    tab,
+    waitingChoosers(tab).filter(
+      ({ sessionId }) => !sessionId || tab.sessionToFrame.has(sessionId),
+    ),
+  );
   if (!tab.fileChooser) {
     return "";
   }
   const { frameId } = tab.fileChooser;
-  if (named && named !== (frameId || tab.mainFrameId)) {
+  if (named) {
+    const asked = waitingChoosers(tab).find(
+      (chooser) => named === (chooser.frameId || tab.mainFrameId),
+    );
+    if (asked) {
+      return asked.frameId || "";
+    }
     throw new Error(
       "The file picker that is open is " +
         (frameId
@@ -3864,7 +3882,17 @@ async function dispatchCommand(session, cmd, args) {
     if (requestedFrame) {
       await ensureAttached(session, tabId);
       frameTarget = await resolveFrameTarget(session, tabId, requestedFrame);
-      await enforceFrameOriginPolicy(tab, frameTarget, args);
+      try {
+        await enforceFrameOriginPolicy(tab, frameTarget, args);
+      } catch (error) {
+        if (
+          ANSWERS_CHOOSERS.has(cmd) &&
+          !Number.isInteger(args.backendNodeId)
+        ) {
+          dropChoosersOf(tab, requestedFrame); // it keeps nobody else's from being answered
+        }
+        throw error;
+      }
       if (frameTarget.sessionId && cmd !== "uploadStage") {
         await scrollFrameOwnerIntoView(
           { tab, tabId, command },
@@ -5720,10 +5748,16 @@ async function disarmFilePickers(tab) {
 // reported on the reply of the command that caused it. `frameId` is the frame that asked, "" for
 // the page itself, and `sessionId` the debugger session it answers in.
 function noteFileChooser(session, tab, chooser) {
-  dropFileChooser(tab);
-  tab.fileChooser = Object.assign({ at: Date.now() }, chooser);
-  holdChooserInput(tab, tab.fileChooser);
-  session.chooserDuringCommand = {
+  dropChoosersOf(tab, chooser.frameId);
+  const caught = Object.assign({ at: Date.now() }, chooser);
+  const others = waitingChoosers(tab).slice(-MAX_CHOOSERS_UNDER);
+  keepChoosers(tab, [...others, caught]);
+  holdChooserInput(tab, caught);
+  session.chooserDuringCommand = aboutChooser(tab, caught);
+}
+
+function aboutChooser(tab, chooser) {
+  return {
     tab_id: tab.id,
     ...(chooser.frameId ? { frame_id: chooser.frameId } : {}),
     kind: chooser.kind,
@@ -5773,27 +5807,54 @@ function holdChooserInput(tab, chooser) {
   ).catch(() => {});
 }
 
-// The caught chooser of the frame the command is in. When another frame has opened one since the command
-// was let in there, nobody has asked yet whether that frame may be given anything.
-function chooserHere(tab) {
-  const here = tab.actingFrame ? tab.actingFrame.frameId : "";
-  const chooser = tab.fileChooser;
-  return chooser && (chooser.frameId || "") === here ? chooser : null;
+// The tab's caught choosers that wait for files, the last one last: of each frame no more than one. The
+// last is the one meant when nobody says which. The others are kept because it may be of a frame the
+// policy blocks, which must not cost the page its own by asking after it.
+function waitingChoosers(tab) {
+  return tab.fileChooser ? [...tab.choosersUnder, tab.fileChooser] : [];
 }
 
-// The tab's caught chooser is answered, or another took its place.
-function dropFileChooser(tab) {
-  const chooser = tab.fileChooser;
-  tab.fileChooser = null;
-  if (chooser && chooser.group && tab.attached) {
-    void sendCdp(
-      tab.id,
-      "Runtime.releaseObjectGroup",
-      { objectGroup: chooser.group },
-      chooser.sessionId,
-      true,
-    ).catch(() => {});
+const MAX_CHOOSERS_UNDER = 4;
+
+// Leave @p kept of them waiting, and let go of the rest.
+function keepChoosers(tab, kept) {
+  const dropped = waitingChoosers(tab).filter((one) => !kept.includes(one));
+  tab.choosersUnder = kept.slice(0, -1);
+  tab.fileChooser = kept.at(-1) || null;
+  for (const { group, sessionId } of dropped) {
+    if (group && tab.attached) {
+      void sendCdp(
+        tab.id,
+        "Runtime.releaseObjectGroup",
+        { objectGroup: group },
+        sessionId,
+        true,
+      ).catch(() => {});
+    }
   }
+}
+
+function dropChoosersOf(tab, frameId) {
+  keepChoosers(
+    tab,
+    waitingChoosers(tab).filter(
+      (one) => (one.frameId || "") !== (frameId || ""),
+    ),
+  );
+}
+
+// @p chooser has its files. Those that came before it are nobody's concern any more.
+function chooserAnswered(tab, chooser) {
+  const waiting = waitingChoosers(tab);
+  keepChoosers(tab, waiting.slice(waiting.indexOf(chooser) + 1));
+}
+
+// The caught chooser of the frame the command is in, which is the one that was asked whether it may be
+// given anything.
+function chooserHere(tab) {
+  const here = tab.actingFrame ? tab.actingFrame.frameId : "";
+  const own = waitingChoosers(tab).find((one) => (one.frameId || "") === here);
+  return own || null;
 }
 
 // What one clipboard may hold. Text and markup are each bounded on their own; files share the
@@ -7762,6 +7823,7 @@ function releaseTabState(session, state, { went = false } = {}) {
   state.authAttempted.clear();
   state.lastFetchError = null; // nor does an interception failure from a page we no longer drive
   state.fileChooser = null; // a caught picker was the detached page's
+  state.choosersUnder = [];
   state.pickersArmed = false; // the interception ended with the attachment
   state.choosersCaughtIn.clear();
   state.lastPresenceGen = -1;
@@ -8439,8 +8501,8 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
   }
   if (method === "Page.frameNavigated" || method === "Page.frameDetached") {
     const gone = params && (params.frame ? params.frame.id : params.frameId);
-    if (gone && tab.fileChooser && tab.fileChooser.frameId === gone) {
-      dropFileChooser(tab); // what the frame asked for went with its document
+    if (gone) {
+      dropChoosersOf(tab, gone); // what the frame asked for went with its document
     }
   }
   if (method.startsWith("Runtime.executionContext")) {
@@ -8743,6 +8805,7 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
     }
     // A file input the old document asked to fill is gone with it.
     tab.fileChooser = null;
+    tab.choosersUnder = [];
     // The new document draws its own frame as it is created (enableSessionDomains). Re-drawing
     // from here raced it, landing in the old document or before the new one could take it.
     return;
@@ -15766,8 +15829,8 @@ async function handleUpload(session, tabId, args) {
       (value && value.error) || "The file could not be assigned.",
     );
   }
-  if (chooser && tab.fileChooser === chooser) {
-    dropFileChooser(tab); // answered; the page has its files
+  if (chooser) {
+    chooserAnswered(tab, chooser);
   }
   const reply = {
     ok: true,
@@ -15841,7 +15904,7 @@ async function answerFilePicker(turn, chooser, payload, stages, byPath) {
   };
   // Not before: one that is given up on till then leaves the page its picker.
   assertTurn(turn);
-  turn.tab.fileChooser = null;
+  chooserAnswered(turn.tab, chooser);
   const result = await sendInput(turn, "Runtime.callFunctionOn", {
     objectId,
     functionDeclaration: withHelpers(answerFn, [deliveredFiles]),

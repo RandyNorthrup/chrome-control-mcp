@@ -19,8 +19,9 @@ import {
 } from "./constants.js";
 
 export const NAME_SCAN_LIMITS = {
-  // A page of fewer elements is read whole in less time than this saves.
-  minElements: 1500,
+  // From this many elements on it is worth asking: a page of 185 is searched in half the time a reading
+  // of it takes, one of 1,200 in a sixth, and asking in vain costs 5 ms.
+  minElements: 150,
   // How many places may hold the words before reading the whole page is the shorter way.
   places: 40,
   // How many elements may have a name that only Chrome can tell.

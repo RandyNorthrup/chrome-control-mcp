@@ -123,6 +123,9 @@ the user cannot see are marked; and the server speaks the newest MCP revision.
 - A file picker that a frame of another site opened was not caught: Chrome canceled it, or in the tab in
   front showed its own dialog, which an agent can neither see nor answer. `browser_upload` by `ref` failed in such a frame, and
   `showOpenFilePicker` in every frame, and in a page that a click had led to less than two seconds before.
+- A frame that asked for a file after the page had, or after another frame, took away the picker of the one
+  before it, even a frame the origin policy blocks. Each keeps its own now, and `browser_upload` with a
+  `frame_id` answers that frame's.
 - When the user ended control within about two seconds of an agent's click, or went back to a page such a click
   had led away from, the page's next `showOpenFilePicker` was never answered.
 - `browser_upload` could fail with `No node with given id found` after a click that opened a file picker. A

@@ -42,7 +42,7 @@ const LEAST_SHORT = 0.2;
 const FEW_PLACES = 3;
 const goesByNames = (seed) => seed % 3 === 0;
 // Enough for the extension to call the page large, and nothing to look at.
-const FILLER = 1600;
+const FILLER = 160;
 const ROWS = 4000;
 
 // A generator of numbers from a seed (mulberry32), so that a page can be made again.
