@@ -4723,6 +4723,19 @@ async function commandTabId(session, args) {
 // outlives the session's tab: after that tab closes, a listing or a new tab still belongs in the
 // window the session was working in.
 async function sessionWindow(session) {
+  const windowId = await sessionWindowIfAny(session);
+  if (windowId === null) {
+    throw new Error(
+      "No active tab: the browser has no window open. browser_new_tab opens one.",
+    );
+  }
+  return windowId;
+}
+
+// The same, or null when the browser has no window at all. Chrome runs on without one on macOS
+// once the last is closed, in the background elsewhere, and as the separate browser the server
+// starts, until its first tab is opened.
+async function sessionWindowIfAny(session) {
   if (session.currentTabId !== null && session.tabs.has(session.currentTabId)) {
     const current = await chrome.tabs
       .get(session.currentTabId)
@@ -4770,10 +4783,9 @@ async function sessionWindow(session) {
     }
   }
   const lastFocused = await chrome.windows.getLastFocused().catch(() => null);
-  if (lastFocused && typeof lastFocused.id === "number") {
-    return lastFocused.id;
-  }
-  throw new Error("No active tab.");
+  return lastFocused && typeof lastFocused.id === "number"
+    ? lastFocused.id
+    : null;
 }
 
 // -- Telling the agent's tabs from the user's ---------------------------------
@@ -18008,10 +18020,14 @@ async function handleListTabs(session, args) {
   const allWindows = Boolean(args && args.all_windows === true);
   const filterAgent =
     args && typeof args.agent === "string" ? args.agent.trim() : "";
-  const windowId = allWindows ? null : await sessionWindow(session);
+  const windowId = allWindows ? null : await sessionWindowIfAny(session);
+  const noWindow = !allWindows && windowId === null;
   const groupTitles = new Map();
-  const [visible, windowGroups] = await Promise.all([
-    allWindows
+  const listed = () => {
+    if (noWindow) {
+      return [];
+    }
+    return allWindows
       ? chrome.tabs
           .query({})
           .then((all) =>
@@ -18019,8 +18035,13 @@ async function handleListTabs(session, args) {
               .filter((t) => !heldByOtherHost(session, t.id))
               .sort((a, b) => a.windowId - b.windowId || a.index - b.index),
           )
-      : visibleTabs(session, windowId),
-    chrome.tabGroups && typeof chrome.tabGroups.query === "function"
+      : visibleTabs(session, windowId);
+  };
+  const [visible, windowGroups] = await Promise.all([
+    listed(),
+    !noWindow &&
+    chrome.tabGroups &&
+    typeof chrome.tabGroups.query === "function"
       ? chrome.tabGroups.query(allWindows ? {} : { windowId }).catch(() => [])
       : Promise.resolve([]),
   ]);
@@ -18387,7 +18408,7 @@ async function handleNewTab(session, args) {
   // With no url it opens on about:blank rather than Chrome's new-tab page: the debugger may not
   // attach to the new-tab page, so a tab opened there could be neither marked as the assistant's
   // nor driven until it had been navigated somewhere else first.
-  const windowId = await sessionWindow(session);
+  const windowId = await sessionWindowIfAny(session);
   const watch = url ? watchNavigations() : null;
   try {
     return await openTab(session, args, { url, windowId, waitUntil, watch });
@@ -18398,12 +18419,22 @@ async function handleNewTab(session, args) {
   }
 }
 
+// A tab at @p url: in the background of window @p windowId, or, in a browser that has no window
+// (null), in one of its own, opened without taking the user's focus.
+async function createTab(windowId, url) {
+  if (windowId !== null) {
+    return await chrome.tabs.create({ windowId, active: false, url });
+  }
+  const opened = await chrome.windows.create({ focused: false, url });
+  const [tab] = (opened && opened.tabs) || [];
+  if (!tab) {
+    throw new Error("Chrome opened no window for the tab.");
+  }
+  return tab;
+}
+
 async function openTab(session, args, { url, windowId, waitUntil, watch }) {
-  const tab = await chrome.tabs.create({
-    windowId,
-    active: false,
-    url: url || "about:blank",
-  });
+  const tab = await createTab(windowId, url || "about:blank");
   // Held as one the session opened -- so it is closed when the session is done with it -- in the
   // group of the agent that asked for it.
   holdTab(session, tab, "opened", agentArg(args));

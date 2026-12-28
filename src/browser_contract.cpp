@@ -2908,10 +2908,10 @@ QJsonObject tabIdProperty(const QString &description) {
 // units in some validators, which only ever makes them stricter than ours.
 // The Chrome profile a call opens its tab or window in, or reads cookies and
 // sets permissions in.
-QJsonObject profileProperty(const QString &what) {
+QJsonObject profileProperty(const QString &what, const QString &more = {}) {
   QJsonObject property = stringProperty(
-      QStringLiteral("Chrome profile name/email to %1 (default: last used).")
-          .arg(what));
+      QStringLiteral("Chrome profile name/email to %1 (default: last used)%2.")
+          .arg(what, more));
   property.insert(QStringLiteral("minLength"), 1);
   property.insert(QStringLiteral("maxLength"),
                   static_cast<int>(kMaxProfileArgChars));
@@ -2920,8 +2920,7 @@ QJsonObject profileProperty(const QString &what) {
 
 QJsonObject agentProperty() {
   QJsonObject property = stringProperty(QStringLiteral(
-      "Short agent name (e.g. \"research\"); same-name tabs share one tab "
-      "group."));
+      "Agent name, e.g. \"research\"; its tabs share one tab group."));
   property.insert(QStringLiteral("minLength"), 1);
   property.insert(QStringLiteral("maxLength"),
                   static_cast<int>(kMaxAgentNameChars));
@@ -3598,8 +3597,8 @@ void appendTabTools(QJsonArray &tools) {
   tools.append(toolEntry(
       QStringLiteral("browser_new_tab"),
       QStringLiteral(
-          "Open a new background tab and return its tab_id (pass tab_id on "
-          "subsequent calls)."),
+          "Open a background tab and return its tab_id, to pass on later "
+          "calls."),
       toolSchema(
           QJsonObject{
               {QStringLiteral("url"), bareProperty(QStringLiteral("string"))},
@@ -3610,7 +3609,10 @@ void appendTabTools(QJsonArray &tools) {
                                QStringLiteral("commit")})},
               {QStringLiteral("agent"), agentProperty()},
               {QStringLiteral("profile"),
-               profileProperty(QStringLiteral("open the tab in"))}},
+               profileProperty(
+                   QStringLiteral("open the tab in"),
+                   QStringLiteral("; \"clean\": a separate empty browser, "
+                                  "deleted on release"))}},
           {})));
   tools.append(toolEntry(
       QStringLiteral("browser_close_tab"),

@@ -192,10 +192,14 @@ struct BridgeConnectionInfo {
 /// directory shares; a relay from another, still-running Chrome is refused.
 /// One whose Chrome has exited (@p alive says no) does not count: after a
 /// restart the old relays can take a moment to be noticed gone, and the new
-/// Chrome is admitted at once rather than refused for that moment. Pure, so the
-/// rule is testable without a browser.
+/// Chrome is admitted at once rather than refused for that moment. The browsers
+/// in @p own, which this server started, stand apart: they are admitted beside
+/// the user's, and do not count as another Chrome to it. Should two browsers
+/// give a tab the same number, BrowserControl notices and closes its own. Pure,
+/// so the rule is testable without a browser.
 [[nodiscard]] QString
 otherBrowserRefusal(quint64 incoming, const QList<quint64> &serving,
+                    const QSet<quint64> &own,
                     const std::function<bool(quint64)> &alive);
 
 /// Why a relay of version @p relay_version from Chrome process @p incoming is
@@ -305,6 +309,23 @@ public:
 
   /// Every connection being served, oldest first.
   [[nodiscard]] QList<BridgeConnectionInfo> connections() const;
+
+  /// Publish this server's rendezvous record in @p directory as well: the one
+  /// a browser started by this server has its relays look in.
+  [[nodiscard]] bool publishIn(const QString &directory, QString *error) const;
+
+  /// Chrome process @p browser_pid is one this server started. Its relays are
+  /// admitted beside the user's browser, and never keep the user's out.
+  void expectBrowser(quint64 browser_pid);
+
+  /// That browser is closing: its connections are gone from now on, without
+  /// waiting for the idle check to find that out.
+  void forgetBrowser(quint64 browser_pid);
+
+  /// Block up to @p timeout for a verified relay of Chrome process
+  /// @p browser_pid. False when none came or the server stopped.
+  [[nodiscard]] bool waitForBrowser(quint64 browser_pid,
+                                    std::chrono::milliseconds timeout) const;
 
   /// Send one command frame to the newest connection and block for the
   /// correlated reply -- with one profile, to the connection. Call from a
@@ -467,6 +488,8 @@ private:
   quint64 next_connection_id_{0};
   // Every connection with a thread, admitted or not yet, oldest first.
   std::vector<ConnectionPtr> connections_;
+  // The Chrome processes this server started itself. Under mutex_.
+  QSet<quint64> own_browsers_;
 };
 
 } // namespace chrome_control_mcp

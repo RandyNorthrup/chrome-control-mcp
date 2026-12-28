@@ -96,6 +96,7 @@ set(CCMCP_CORE_SOURCES
     src/browser_extension_installer.cpp
     src/browser_policy.cpp
     src/browser_uploads.cpp
+    src/clean_browser.cpp
     src/install_layout.cpp
     src/native_messaging.cpp
     src/updater.cpp
@@ -111,10 +112,12 @@ if(WIN32)
     set(CCMCP_BRIDGE_PIPE_SOURCE src/browser_bridge_pipe.cpp)
     set(CCMCP_BRIDGE_RELAY_SOURCE src/browser_bridge_relay.cpp)
     set(CCMCP_PROCESS_IDENTITY_SOURCE src/windows_process_identity.cpp)
+    set(CCMCP_CLEAN_BROWSER_SOURCE src/clean_browser_win.cpp)
 else()
     set(CCMCP_BRIDGE_PIPE_SOURCE src/browser_bridge_pipe_posix.cpp)
     set(CCMCP_BRIDGE_RELAY_SOURCE src/browser_bridge_relay_posix.cpp)
     set(CCMCP_PROCESS_IDENTITY_SOURCE src/posix_process_identity.cpp)
+    set(CCMCP_CLEAN_BROWSER_SOURCE src/clean_browser_posix.cpp)
 endif()
 # The relay's stdio, frame decode, handshake and pump are identical on every
 # platform; only connecting and watching the endpoint are not. The common half
@@ -133,6 +136,7 @@ list(APPEND CCMCP_CORE_SOURCES
     ${CCMCP_BRIDGE_PIPE_SOURCES}
     ${CCMCP_BRIDGE_RELAY_SOURCES}
     ${CCMCP_PROCESS_IDENTITY_SOURCE}
+    ${CCMCP_CLEAN_BROWSER_SOURCE}
 )
 
 add_library(chrome_control_mcp_core STATIC ${CCMCP_CORE_SOURCES})

@@ -483,7 +483,11 @@ int runHelp() {
       "  CHROME_CONTROL_MCP_AUDIT_LOG=<path to JSONL audit log>\n"
       "  CHROME_CONTROL_MCP_UPLOAD_ROOTS=<allowed upload directories>\n"
       "  CHROME_CONTROL_MCP_OUTPUT_DIR=<directory for PDFs / presentation "
-      "PNGs>";
+      "PNGs>\n"
+      "  CHROME_CONTROL_MCP_CLEAN_BROWSER=visible|headless|off\n"
+      "  CHROME_CONTROL_MCP_CLEAN_BROWSER_PATH=<browser to start for profile "
+      "\"clean\">\n"
+      "  CHROME_CONTROL_MCP_CLEAN_BROWSER_ARGS=<more of its command line>";
   return writeLine(text) ? 0 : 1;
 }
 
@@ -816,6 +820,11 @@ int runMcpProcess(int argc, char *const *argv) {
   const auto browser = std::make_shared<chrome_control_mcp::BrowserControl>();
   if (policy.origin_policy.active()) {
     browser->setOriginPolicy(policy.origin_policy.toWireJson());
+  }
+  // A read-only server starts nothing.
+  if (!policy.read_only_profile) {
+    browser->setCleanBrowserSettings(
+        chrome_control_mcp::CleanBrowserSettings::fromEnvironment());
   }
   QString browser_error;
   if (!browser->start(&browser_error)) {

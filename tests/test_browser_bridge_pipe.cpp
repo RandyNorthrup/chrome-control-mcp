@@ -1607,18 +1607,24 @@ void BrowserBridgePipeTests::otherBrowser_isRefusedOnlyWhileItsChromeRuns() {
   const auto alive = [](quint64) { return true; };
   const auto exited = [](quint64) { return false; };
   // Unknown (the ancestor check is off), or the same Chrome: admitted.
-  QVERIFY(otherBrowserRefusal(0, {100}, alive).isEmpty());
-  QVERIFY(otherBrowserRefusal(100, {100, 100}, alive).isEmpty());
-  QVERIFY(otherBrowserRefusal(100, {0}, alive).isEmpty());
-  QVERIFY(otherBrowserRefusal(100, {}, alive).isEmpty());
+  QVERIFY(otherBrowserRefusal(0, {100}, {}, alive).isEmpty());
+  QVERIFY(otherBrowserRefusal(100, {100, 100}, {}, alive).isEmpty());
+  QVERIFY(otherBrowserRefusal(100, {0}, {}, alive).isEmpty());
+  QVERIFY(otherBrowserRefusal(100, {}, {}, alive).isEmpty());
   // Another Chrome, still running: refused, naming it.
-  const QString refused = otherBrowserRefusal(200, {100}, alive);
+  const QString refused = otherBrowserRefusal(200, {100}, {}, alive);
   QVERIFY2(refused.contains(QStringLiteral("100")) &&
                refused.contains(QStringLiteral("one Chrome at a time")),
            qPrintable(refused));
   // Another Chrome that has exited -- a restart whose old relays are not yet
   // noticed gone: admitted at once.
-  QVERIFY(otherBrowserRefusal(200, {100}, exited).isEmpty());
+  QVERIFY(otherBrowserRefusal(200, {100}, {}, exited).isEmpty());
+  // One this server started is admitted beside the user's, and is not another
+  // Chrome to the user's; a third is still refused beside the user's.
+  QVERIFY(otherBrowserRefusal(300, {100}, {300}, alive).isEmpty());
+  QVERIFY(otherBrowserRefusal(100, {300}, {300}, alive).isEmpty());
+  QVERIFY(otherBrowserRefusal(300, {100, 400}, {300, 400}, alive).isEmpty());
+  QVERIFY(!otherBrowserRefusal(200, {300, 100}, {300}, alive).isEmpty());
 }
 
 void BrowserBridgePipeTests::olderRelay_isServedOnlyAloneFromItsChrome() {

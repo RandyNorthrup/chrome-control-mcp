@@ -1,0 +1,599 @@
+// Copyright (c) 2026 Randy Northrup. All rights reserved.
+// SPDX-License-Identifier: MIT
+
+// What a separate browser is on every platform: which browser, its folder, its
+// command line, and the two things said over its debugging pipe. Starting and
+// ending the process is in clean_browser_posix.cpp and clean_browser_win.cpp.
+
+#include "chrome_control_mcp/clean_browser.h"
+
+#include "chrome_control_mcp/browser_bridge_security.h"
+#include "chrome_control_mcp/browser_extension_installer.h"
+#include "chrome_control_mcp/error_out.h"
+
+#ifdef Q_OS_WIN
+#include "chrome_control_mcp/windows_process_identity.h"
+#else
+#include "chrome_control_mcp/posix_process_identity.h"
+#endif
+
+#include <QCoreApplication>
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QJsonDocument>
+#include <QLatin1StringView>
+#include <QProcessEnvironment>
+#include <QRandomGenerator>
+#include <QRegularExpression>
+#include <QStandardPaths>
+
+#include <algorithm>
+#include <limits>
+#include <thread>
+#include <utility>
+
+namespace chrome_control_mcp {
+namespace {
+
+using Clock = std::chrono::steady_clock;
+using std::chrono::milliseconds;
+
+constexpr QLatin1StringView kClean{"clean"};
+constexpr QLatin1StringView kFolderPrefix{"clean-"};
+
+// How long the browser gets to close by itself before it is ended.
+constexpr milliseconds kCloseGrace{3'000};
+// How long the last of its processes may go on writing to the profile.
+constexpr milliseconds kRemoveGrace{3'000};
+constexpr milliseconds kRemovePoll{100};
+// How often a wait on the pipe looks at whether the call was canceled.
+constexpr milliseconds kReadSlice{100};
+// How much of the browser's error output an error message quotes.
+constexpr qint64 kLastWordsBytes = 4'096;
+constexpr qsizetype kLastWordsChars = 300;
+// One answer over the pipe is a few hundred bytes. Far above that, it is not
+// an answer.
+constexpr qsizetype kMaxAnswerBytes = qsizetype{4} * 1024 * 1024;
+
+QString imageOf(quint64 pid) {
+#ifdef Q_OS_WIN
+  return pid <= std::numeric_limits<quint32>::max()
+             ? processImage(static_cast<quint32>(pid))
+             : QString();
+#else
+  return pid <= static_cast<quint64>(std::numeric_limits<pid_t>::max())
+             ? processImage(static_cast<pid_t>(pid))
+             : QString();
+#endif
+}
+
+bool runsThisProgram(qint64 pid) {
+  if (pid <= 0) {
+    return false;
+  }
+#ifdef Q_OS_WIN
+  return pid <= std::numeric_limits<quint32>::max() &&
+         isOwnExecutable(static_cast<quint32>(pid));
+#else
+  return pid <= std::numeric_limits<pid_t>::max() &&
+         isOwnExecutable(static_cast<pid_t>(pid));
+#endif
+}
+
+// Where browsers are installed, the likeliest first. On Linux these are the
+// programs themselves: the commands on the path are scripts that start them.
+QStringList installedBrowsers() {
+#ifdef Q_OS_WIN
+  const QStringList inside{
+      QStringLiteral("Google/Chrome/Application/chrome.exe"),
+      QStringLiteral("Microsoft/Edge/Application/msedge.exe"),
+      QStringLiteral("BraveSoftware/Brave-Browser/Application/brave.exe"),
+      QStringLiteral("Chromium/Application/chrome.exe")};
+  const QStringList roots{qEnvironmentVariable("ProgramFiles"),
+                          qEnvironmentVariable("ProgramFiles(x86)"),
+                          qEnvironmentVariable("LOCALAPPDATA")};
+#elif defined(Q_OS_MACOS)
+  const QStringList inside{
+      QStringLiteral("Google Chrome.app/Contents/MacOS/Google Chrome"),
+      QStringLiteral("Microsoft Edge.app/Contents/MacOS/Microsoft Edge"),
+      QStringLiteral("Brave Browser.app/Contents/MacOS/Brave Browser"),
+      QStringLiteral("Chromium.app/Contents/MacOS/Chromium")};
+  const QStringList roots{
+      QStringLiteral("/Applications"),
+      QDir(QDir::homePath()).filePath(QStringLiteral("Applications"))};
+#else
+  const QStringList inside{QStringLiteral("opt/google/chrome/chrome"),
+                           QStringLiteral("opt/microsoft/msedge/msedge"),
+                           QStringLiteral("opt/brave.com/brave/brave"),
+                           QStringLiteral("usr/lib/chromium/chromium"),
+                           QStringLiteral("usr/lib64/chromium/chromium")};
+  const QStringList roots{QStringLiteral("/")};
+#endif
+  QStringList all;
+  for (const QString &program : inside) {
+    for (const QString &root : roots) {
+      if (!root.isEmpty()) {
+        all.append(QDir(root).filePath(program));
+      }
+    }
+  }
+  return all;
+}
+
+bool isProgram(const QString &path) {
+  const QFileInfo info(path);
+  return info.isFile() && info.isExecutable();
+}
+
+// The browser's first settings: what would otherwise put a question in front
+// of a page an agent is working on, and developer mode, without which Chrome
+// keeps an unpacked extension switched off.
+QByteArray firstPreferences() {
+  const QJsonObject preferences{
+      {QStringLiteral("credentials_enable_service"), false},
+      {QStringLiteral("profile"),
+       QJsonObject{{QStringLiteral("password_manager_enabled"), false}}},
+      {QStringLiteral("autofill"),
+       QJsonObject{{QStringLiteral("credit_card_enabled"), false},
+                   {QStringLiteral("profile_enabled"), false}}},
+      {QStringLiteral("extensions"),
+       QJsonObject{{QStringLiteral("ui"),
+                    QJsonObject{{QStringLiteral("developer_mode"), true}}}}}};
+  return QJsonDocument(preferences).toJson(QJsonDocument::Compact);
+}
+
+bool writeNewFile(const QString &path, const QByteArray &bytes,
+                  QString *error) {
+  QFile file(path);
+  if (!file.open(QIODevice::WriteOnly | QIODevice::NewOnly) ||
+      file.write(bytes) != bytes.size() || !file.flush()) {
+    setError(
+        error,
+        QStringLiteral("Cannot write %1: %2").arg(path, file.errorString()));
+    return false;
+  }
+  return true;
+}
+
+bool makePrivateFolder(const QString &path, QString *error) {
+  // QDir::mkdir's permissions apply on every platform but Windows, where the
+  // user's cache directory already admits only the user.
+  if (QDir().mkdir(path, QFileDevice::ReadOwner | QFileDevice::WriteOwner |
+                             QFileDevice::ExeOwner)) {
+    return true;
+  }
+  setError(error, QStringLiteral("Cannot create the folder %1").arg(path));
+  return false;
+}
+
+bool removeFolder(const QString &path) {
+  const auto deadline = Clock::now() + kRemoveGrace;
+  for (;;) {
+    QDir folder(path);
+    if (!folder.exists() || folder.removeRecursively()) {
+      return true;
+    }
+    if (Clock::now() >= deadline) {
+      return false;
+    }
+    std::this_thread::sleep_for(kRemovePoll);
+  }
+}
+
+// The process a separate browser's folder is named for, or 0.
+qint64 folderOwner(const QString &name) {
+  static const QRegularExpression kName(QRegularExpression::anchoredPattern(
+      QStringLiteral("clean-([0-9]{1,10})-[0-9a-f]{16}")));
+  const QRegularExpressionMatch match = kName.match(name);
+  return match.hasMatch() ? match.captured(1).toLongLong() : 0;
+}
+
+#ifdef Q_OS_WIN
+// Windows keeps one native-messaging registration for the user, which the
+// separate browser reads like any other, so the relay it starts is whatever
+// that names. Empty when that is this program.
+QString windowsRegistrationProblem(const QString &program,
+                                   const QString &host_executable) {
+  const QString image = QFileInfo(program).fileName().toLower();
+  const BrowserChannel channel =
+      image == QLatin1String("msedge.exe")  ? BrowserChannel::Edge
+      : image == QLatin1String("brave.exe") ? BrowserChannel::Brave
+                                            : BrowserChannel::Chrome;
+  QString registered;
+  for (const BrowserChannel each : {channel, BrowserChannel::Chrome}) {
+    registered = BrowserExtensionInstaller(
+                     configForBrowserChannel(each, false, host_executable))
+                     .registeredHostExecutable();
+    if (!registered.isEmpty()) {
+      break;
+    }
+  }
+  if (registered.isEmpty()) {
+    return QStringLiteral("This server is not registered with the browser yet: "
+                          "call browser_extension_install first.");
+  }
+  return nativeHostRegistrationNote(registered, host_executable);
+}
+#endif
+
+} // namespace
+
+CleanProfile cleanProfileFrom(const QString &profile) {
+  const QString wanted = profile.trimmed().toLower();
+  if (wanted == kClean) {
+    return {.asked = true, .name = wanted, .error = {}};
+  }
+  if (!wanted.startsWith(QStringLiteral("clean:"))) {
+    return {};
+  }
+  static const QRegularExpression kName(QRegularExpression::anchoredPattern(
+      QStringLiteral("clean:[a-z0-9_-]{1,20}")));
+  if (!kName.match(wanted).hasMatch()) {
+    return {.asked = true,
+            .name = {},
+            .error = QStringLiteral(
+                "A separate browser is named \"clean\" or \"clean:<name>\", "
+                "with 1 to 20 letters, digits, \"-\" or \"_\" as its name.")};
+  }
+  return {.asked = true, .name = wanted, .error = {}};
+}
+
+CleanBrowserSettings CleanBrowserSettings::parse(const QString &mode,
+                                                 const QString &program,
+                                                 const QString &arguments,
+                                                 bool has_display) {
+  CleanBrowserSettings settings;
+  const QString asked = mode.trimmed().toLower();
+  if (asked.isEmpty()) {
+    settings.window = has_display ? Window::Visible : Window::Headless;
+  } else if (asked == QLatin1String("visible")) {
+    settings.window = Window::Visible;
+  } else if (asked == QLatin1String("headless")) {
+    settings.window = Window::Headless;
+  } else if (asked == QLatin1String("off")) {
+    settings.why_off =
+        QStringLiteral("Separate browsers are turned off on this server "
+                       "(CHROME_CONTROL_MCP_CLEAN_BROWSER=off).");
+  } else {
+    settings.why_off = QStringLiteral(
+        "Separate browsers are off: CHROME_CONTROL_MCP_CLEAN_BROWSER must be "
+        "visible, headless or off.");
+  }
+  settings.program = program.trimmed();
+  settings.arguments =
+      arguments.simplified().split(QLatin1Char(' '), Qt::SkipEmptyParts);
+  return settings;
+}
+
+CleanBrowserSettings CleanBrowserSettings::fromEnvironment() {
+#ifdef Q_OS_LINUX
+  const bool has_display = !qEnvironmentVariableIsEmpty("DISPLAY") ||
+                           !qEnvironmentVariableIsEmpty("WAYLAND_DISPLAY");
+#else
+  const bool has_display = true;
+#endif
+  return parse(qEnvironmentVariable("CHROME_CONTROL_MCP_CLEAN_BROWSER"),
+               qEnvironmentVariable("CHROME_CONTROL_MCP_CLEAN_BROWSER_PATH"),
+               qEnvironmentVariable("CHROME_CONTROL_MCP_CLEAN_BROWSER_ARGS"),
+               has_display);
+}
+
+QString cleanBrowserProgram(const CleanBrowserSettings &settings,
+                            quint64 user_browser_pid, QString *error) {
+  if (!settings.program.isEmpty()) {
+    if (QDir::isAbsolutePath(settings.program) && isProgram(settings.program)) {
+      return QDir::cleanPath(settings.program);
+    }
+    setError(error,
+             QStringLiteral("CHROME_CONTROL_MCP_CLEAN_BROWSER_PATH does not "
+                            "name a program by its full path: %1")
+                 .arg(settings.program));
+    return {};
+  }
+  const QString running =
+      user_browser_pid != 0 ? imageOf(user_browser_pid) : QString();
+  if (!running.isEmpty() && isProgram(running)) {
+    return running;
+  }
+  const QStringList installed = installedBrowsers();
+  const auto found =
+      std::find_if(installed.cbegin(), installed.cend(), &isProgram);
+  if (found != installed.cend()) {
+    return QDir::cleanPath(*found);
+  }
+  setError(error, QStringLiteral(
+                      "No Chrome, Edge, Brave or Chromium was found on "
+                      "this computer. CHROME_CONTROL_MCP_CLEAN_BROWSER_PATH "
+                      "can name one."));
+  return {};
+}
+
+QString cleanBrowserFolderBase() {
+  const QString cache =
+      QStandardPaths::writableLocation(QStandardPaths::GenericCacheLocation);
+  return cache.isEmpty() ? QString()
+                         : QDir::cleanPath(QDir(cache).filePath(
+                               QStringLiteral("ChromeControlMCP")));
+}
+
+int sweepCleanBrowserFolders(const QString &base) {
+  if (base.isEmpty()) {
+    return 0;
+  }
+  const QDir folder(base);
+  int removed = 0;
+  // Links are left out: a folder of ours is never one, and removing what a
+  // link points at would reach outside this directory.
+  const QStringList names = folder.entryList(
+      {kFolderPrefix + QStringLiteral("*")},
+      QDir::Dirs | QDir::NoDotAndDotDot | QDir::NoSymLinks | QDir::Hidden);
+  for (const QString &name : names) {
+    const qint64 owner = folderOwner(name);
+    if (owner == 0 || owner == QCoreApplication::applicationPid() ||
+        runsThisProgram(owner)) {
+      continue;
+    }
+    if (QDir(folder.filePath(name)).removeRecursively()) {
+      ++removed;
+    }
+  }
+  return removed;
+}
+
+CleanBrowser::CleanBrowser(Plan plan) : plan_(std::move(plan)) {}
+
+CleanBrowser::~CleanBrowser() { close(); }
+
+bool CleanBrowser::prepare(QString *error) {
+  if (plan_.folder_base.isEmpty() || !QDir().mkpath(plan_.folder_base)) {
+    setError(error, QStringLiteral("There is no folder to keep a separate "
+                                   "browser's profile in."));
+    return false;
+  }
+  if (!QFileInfo(
+           QDir(plan_.extension_path).filePath(QStringLiteral("manifest.json")))
+           .isFile()) {
+    setError(error, QStringLiteral("The extension is not beside this server: "
+                                   "%1 has no manifest.json.")
+                        .arg(plan_.extension_path));
+    return false;
+  }
+#ifdef Q_OS_WIN
+  const QString problem =
+      windowsRegistrationProblem(plan_.program, plan_.host_executable);
+  if (!problem.isEmpty()) {
+    setError(error, problem);
+    return false;
+  }
+#endif
+  const QString folder =
+      QDir(plan_.folder_base)
+          .filePath(QStringLiteral("%1%2-%3")
+                        .arg(kFolderPrefix)
+                        .arg(QCoreApplication::applicationPid())
+                        .arg(QRandomGenerator::system()->generate64(), 16, 16,
+                             QLatin1Char('0')));
+  if (!makePrivateFolder(folder, error)) {
+    return false;
+  }
+  folder_ = folder;
+  const QDir in(folder_);
+  if (!makePrivateFolder(in.filePath(QStringLiteral("run")), error) ||
+      !makePrivateFolder(in.filePath(QStringLiteral("profile")), error) ||
+      !makePrivateFolder(in.filePath(QStringLiteral("profile/Default")),
+                         error) ||
+      !writeNewFile(in.filePath(QStringLiteral("profile/Default/Preferences")),
+                    firstPreferences(), error)) {
+    return false;
+  }
+#ifndef Q_OS_WIN
+  // Chrome reads the registration of a user data directory of its own from
+  // inside it, so this browser's names this server and the user's is untouched.
+  BrowserExtensionInstaller installer(ExtensionInstallConfig{
+      .extension_path = plan_.extension_path,
+      .data_dir = folder_,
+      .host_exe_path = plan_.host_executable,
+      .native_host_key_path = {},
+      .native_host_manifest_dir =
+          in.filePath(QStringLiteral("profile/NativeMessagingHosts")),
+      .system_wide = false});
+  const ExtensionInstallResult registered = installer.install();
+  if (!registered.ok) {
+    setError(error, registered.detail);
+    return false;
+  }
+#endif
+  return true;
+}
+
+QString CleanBrowser::runtimeDirectory() const {
+  return folder_.isEmpty() ? QString()
+                           : QDir(folder_).filePath(QStringLiteral("run"));
+}
+
+QStringList CleanBrowser::commandLine(const Plan &plan, const QString &folder) {
+  QStringList arguments{
+      QStringLiteral("--user-data-dir=%1")
+          .arg(QDir::toNativeSeparators(
+              QDir(folder).filePath(QStringLiteral("profile")))),
+      // A pair of pipes handed to the browser, and no port anyone could
+      // connect to. Older versions want the second switch before they load an
+      // extension over it.
+      QStringLiteral("--remote-debugging-pipe"),
+      QStringLiteral("--enable-unsafe-extension-debugging"),
+      QStringLiteral("--no-first-run"),
+      QStringLiteral("--no-default-browser-check"),
+      QStringLiteral("--disable-search-engine-choice-screen"),
+      // The first tab opened brings the window it is in. A window from the
+      // start would show an empty tab in front of it, and take the user's
+      // focus.
+      QStringLiteral("--no-startup-window"),
+      // Each new profile would fetch its own copy of every component.
+      QStringLiteral("--disable-component-update"),
+#ifdef Q_OS_WIN
+      // Chrome started by an elevated server otherwise starts itself again
+      // without the pipe.
+      QStringLiteral("--do-not-de-elevate"),
+#elif defined(Q_OS_MACOS)
+      // No question about the user's keychain: there is nothing to keep.
+      QStringLiteral("--use-mock-keychain"),
+#else
+      QStringLiteral("--password-store=basic"),
+#endif
+  };
+  if (plan.headless) {
+    arguments << QStringLiteral("--headless=new")
+              << QStringLiteral("--window-size=1280,800");
+  }
+  return arguments << plan.arguments;
+}
+
+bool CleanBrowser::launch(const Cancelled &cancelled, QString *error) {
+  QProcessEnvironment environment = QProcessEnvironment::systemEnvironment();
+  environment.insert(QString::fromLatin1(kBrowserBridgeRuntimeDirVariable),
+                     QDir::toNativeSeparators(runtimeDirectory()));
+  process_ = BrowserProcess::start(
+      {.program = plan_.program,
+       .arguments = commandLine(plan_, folder_),
+       .environment = environment.toStringList(),
+       .log_path = QDir(folder_).filePath(QStringLiteral("browser.log"))},
+      error);
+  if (!process_) {
+    return false;
+  }
+  QString why;
+  if (!call(QStringLiteral("Browser.getVersion"), {}, plan_.start_timeout,
+            cancelled, nullptr, &why)) {
+    const QString words = lastWords();
+    setError(error,
+             QStringLiteral("The browser %1 did not start: %2%3")
+                 .arg(QDir::toNativeSeparators(plan_.program), why,
+                      words.isEmpty() ? QString()
+                                      : QStringLiteral(" It said: ") + words));
+    return false;
+  }
+  return true;
+}
+
+bool CleanBrowser::loadExtension(const Cancelled &cancelled, QString *error) {
+  QJsonObject result;
+  QString why;
+  if (!call(QStringLiteral("Extensions.loadUnpacked"),
+            {{QStringLiteral("path"),
+              QDir::toNativeSeparators(plan_.extension_path)}},
+            plan_.start_timeout, cancelled, &result, &why)) {
+    setError(error,
+             QStringLiteral("The separate browser did not load the extension: "
+                            "%1. An administrator's policy can forbid it, and "
+                            "Chrome before 137 cannot do it.")
+                 .arg(why));
+    return false;
+  }
+  const QString id = result.value(QStringLiteral("id")).toString();
+  if (id != plan_.extension_id) {
+    setError(error, QStringLiteral("The separate browser loaded the extension "
+                                   "as %1, which is not this server's.")
+                        .arg(id.isEmpty() ? QStringLiteral("nothing") : id));
+    return false;
+  }
+  return true;
+}
+
+quint64 CleanBrowser::pid() const { return process_ ? process_->pid() : 0; }
+
+bool CleanBrowser::running() { return process_ && process_->running(); }
+
+QString CleanBrowser::lastWords() const {
+  QFile log(QDir(folder_).filePath(QStringLiteral("browser.log")));
+  if (folder_.isEmpty() || !log.open(QIODevice::ReadOnly)) {
+    return {};
+  }
+  if (log.size() > kLastWordsBytes) {
+    (void)log.seek(log.size() - kLastWordsBytes);
+  }
+  const QStringList lines = QString::fromLocal8Bit(log.read(kLastWordsBytes))
+                                .split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+  // Chrome marks what stopped it; without a mark, the last line stands.
+  const auto fatal =
+      std::find_if(lines.crbegin(), lines.crend(), [](const QString &line) {
+        return line.contains(QLatin1String("FATAL")) ||
+               line.contains(QLatin1String("ERROR"));
+      });
+  const QString said = fatal != lines.crend() ? *fatal
+                       : lines.isEmpty()      ? QString()
+                                              : lines.last();
+  return said.simplified().left(kLastWordsChars);
+}
+
+void CleanBrowser::close() {
+  if (process_) {
+    if (process_->running() &&
+        !(process_->write(
+              QByteArrayLiteral("{\"id\":0,\"method\":\"Browser.close\"}") +
+              '\0') &&
+          process_->waitForExit(kCloseGrace))) {
+      process_->end();
+    }
+    process_.reset();
+  }
+  if (!folder_.isEmpty()) {
+    // What cannot be removed now, the next server's sweep removes.
+    (void)removeFolder(folder_);
+    folder_.clear();
+  }
+}
+
+bool CleanBrowser::call(const QString &method, const QJsonObject &params,
+                        milliseconds timeout, const Cancelled &cancelled,
+                        QJsonObject *result, QString *error) {
+  const auto deadline = Clock::now() + timeout;
+  const int id = ++last_call_;
+  const QJsonObject message{{QStringLiteral("id"), id},
+                            {QStringLiteral("method"), method},
+                            {QStringLiteral("params"), params}};
+  if (!process_ ||
+      !process_->write(QJsonDocument(message).toJson(QJsonDocument::Compact) +
+                       '\0')) {
+    setError(error, QStringLiteral("it closed its debugging pipe."));
+    return false;
+  }
+  for (;;) {
+    const qsizetype end = unread_.indexOf('\0');
+    if (end >= 0) {
+      const QJsonObject answer =
+          QJsonDocument::fromJson(unread_.first(end)).object();
+      unread_.remove(0, end + 1);
+      if (answer.value(QStringLiteral("id")).toInt() != id) {
+        continue; // an event, or the answer to a call given up on
+      }
+      const QJsonObject refused =
+          answer.value(QStringLiteral("error")).toObject();
+      if (!refused.isEmpty()) {
+        setError(error, refused.value(QStringLiteral("message")).toString());
+        return false;
+      }
+      if (result != nullptr) {
+        *result = answer.value(QStringLiteral("result")).toObject();
+      }
+      return true;
+    }
+    if (cancelled && cancelled()) {
+      setError(error, QStringLiteral("Request cancelled."));
+      return false;
+    }
+    const auto left = std::chrono::ceil<milliseconds>(deadline - Clock::now());
+    if (left.count() <= 0) {
+      setError(error, QStringLiteral("it did not answer within %1 s.")
+                          .arg(timeout.count() / 1000));
+      return false;
+    }
+    if (unread_.size() > kMaxAnswerBytes ||
+        !process_->read(&unread_, std::min(left, kReadSlice))) {
+      setError(error, QStringLiteral("it closed its debugging pipe."));
+      return false;
+    }
+  }
+}
+
+} // namespace chrome_control_mcp

@@ -6,6 +6,7 @@
 #include "chrome_control_mcp/browser_bridge.h"
 #include "chrome_control_mcp/browser_bridge_pipe.h"
 #include "chrome_control_mcp/browser_uploads.h"
+#include "chrome_control_mcp/clean_browser.h"
 #include "chrome_control_mcp/mcp_tools.h"
 
 #include <QJsonArray>
@@ -107,6 +108,12 @@ public:
     session_.setOriginPolicy(policy);
   }
 
+  /// What the person running the server decided about separate browsers. They
+  /// are off until this says otherwise.
+  void setCleanBrowserSettings(CleanBrowserSettings settings) {
+    clean_settings_ = std::move(settings);
+  }
+
   /// Override kRelayAttachWait. Production never calls this; a test that
   /// expects a refusal shortens it so the refusal does not cost the full wait,
   /// and a test that attaches a relay mid-wait can bound how long it gives it.
@@ -178,6 +185,9 @@ private:
     /// to let it.
     std::optional<bool> opens_files{};
     bool upload_tip_due{true};
+    /// For a separate browser this server started, its name; empty for a
+    /// profile of the user's.
+    QString clean{};
   };
 
   /// Reconcile with the pipe's connections: new ones are recorded, and a
@@ -204,6 +214,30 @@ private:
   /// The profile whose window the user last focused: one focused now, else
   /// the most recently focused, else the oldest connection.
   [[nodiscard]] quint64 lastFocusedConnection();
+  /// Have the separate browser @p wanted names running and connected, starting
+  /// it when it is not. False with @p error set when it cannot be.
+  [[nodiscard]] bool openCleanBrowser(const CleanProfile &wanted,
+                                      QString *error);
+  /// Start one, up to its extension being connected.
+  [[nodiscard]] std::unique_ptr<CleanBrowser>
+  startCleanBrowser(const QString &name, QString *error);
+  /// The name of the separate browser that is process @p browser_pid, or empty.
+  [[nodiscard]] QString cleanBrowserNamed(quint64 browser_pid) const;
+  /// The connection of the separate browser @p name, or 0.
+  [[nodiscard]] quint64 cleanConnection(const QString &name) const;
+  /// Close a separate browser and delete its profile.
+  void closeCleanBrowser(const QString &name);
+  /// After the release @p arguments asked for: close connection @p id's browser
+  /// when it is a separate one and @p reply says no agent holds a tab of it any
+  /// more. What was closed is added to @p note.
+  void closeReleasedBrowser(quint64 id, const QJsonObject &arguments,
+                            const QJsonObject &reply, QString &note);
+  /// Whether @p tab_id, which a reply of @p id names, is already the number of
+  /// a tab in another browser. The numbers are drawn at random by each, so
+  /// this all but never happens; when it does, neither tab can be told from
+  /// the other by its number, and the separate browser is closed.
+  [[nodiscard]] bool numberIsTaken(quint64 id, qint64 tab_id) const;
+
   /// Ask connection @p id which profile it is (profileState); refreshes its
   /// name. Empty when it cannot say (an extension older than profiles).
   [[nodiscard]] QJsonObject askProfile(quint64 id);
@@ -300,6 +334,12 @@ private:
   /// Distinguishes one call's files from another's in the extension's buffer.
   quint64 upload_counter_{0};
   CallOptions active_call_options_;
+  CleanBrowserSettings clean_settings_;
+  /// The separate browsers this server started, by name.
+  std::map<QString, std::unique_ptr<CleanBrowser>> clean_;
+  /// The separate browser found to share a tab number with another, closed
+  /// once the command that showed it is over.
+  QString clashing_browser_;
   bool started_{false};
   /// When this server last published its rendezvous record (start()), and
   /// when a tool call last found a relay attached. The relay can drop between

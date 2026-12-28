@@ -23,6 +23,9 @@ import {
 } from "./browser_model.mjs";
 import { settle } from "./extension_harness.mjs";
 
+// A value the worker made, in the shape this realm's assertions compare.
+const plain = (value) => JSON.parse(JSON.stringify(value));
+
 const EXPORTED = [
   "dispatchCommand",
   "handleCommand",
@@ -1294,4 +1297,52 @@ test("a command unwinding after port disconnect preserves goneTabIds for reconne
     [gone.id],
     "goneTabIds survived the dropped reply and reached the reconnected relay",
   );
+});
+
+// -- A browser with no window -------------------------------------------------
+//
+// Chrome goes on running after its last window closes on macOS, in the background elsewhere, and
+// as the separate browser the server starts. Opening a tab there failed with "No active tab.", and
+// so did listing them, so an agent could only have the user open a window first.
+
+const windowless = () =>
+  attachedBrowser("100", {
+    overrides: {
+      "windows.getLastFocused": () =>
+        Promise.reject(new Error("No last-focused window")),
+    },
+  });
+
+test("a tab opened in a browser without a window gets one, and the next joins it", async () => {
+  const b = await windowless();
+
+  const first = await command(b.port, "newTab", {});
+  assert.equal(first.type, "result", JSON.stringify(first));
+  // Its own window, opened without taking the user's focus from what they are doing.
+  assert.deepEqual(plain(b.calls.windowsCreated), [
+    { focused: false, url: "about:blank" },
+  ]);
+  const held = b.tabs.get(first.payload.tab_id);
+  assert.ok(held, "the reply names the tab that was opened");
+  assert.ok(held.groupId >= 0, "and it is in the assistant's group");
+
+  const second = await command(b.port, "newTab", {});
+  assert.equal(second.type, "result", JSON.stringify(second));
+  assert.equal(b.calls.windowsCreated.length, 1, "one window is enough");
+  assert.equal(b.tabs.get(second.payload.tab_id).windowId, held.windowId);
+  assert.equal(b.tabs.get(second.payload.tab_id).active, false);
+});
+
+test("a browser without a window lists no tabs, and says what opens one", async () => {
+  const b = await windowless();
+
+  const listing = await command(b.port, "listTabs", {});
+  assert.equal(listing.type, "result", JSON.stringify(listing));
+  assert.deepEqual(plain(listing.payload.tabs), []);
+  assert.equal(listing.payload.count, 0);
+  assert.deepEqual(plain(listing.payload.your_tabs), []);
+
+  const byIndex = await command(b.port, "selectTab", { index: 0 });
+  assert.equal(byIndex.type, "error");
+  assert.match(byIndex.error, /no window open.*browser_new_tab opens one/);
 });
