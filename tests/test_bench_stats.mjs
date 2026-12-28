@@ -16,6 +16,7 @@ import {
   median,
   percentile,
   summarize,
+  together,
 } from "./bench/stats.mjs";
 
 const times = (list) => new Map(list.map((value, launch) => [launch, value]));
@@ -161,6 +162,51 @@ test("a real difference is found, in the right direction, inside each block", ()
   assert.equal(faster.verdict, "faster");
   assert.equal(faster.ms, -12);
   assert.deepEqual(faster.ms95, [-12, -12]);
+});
+
+test("what several machines measured is compared machine by machine", () => {
+  // Each is far faster or slower than the last, and on each of them "theirs" takes 5 ms more.
+  const reports = [100, 900, 250, 600, 1500, 80].map((ms, seed) => ({
+    host: `machine ${seed}`,
+    seed,
+    launches: 2,
+    summary: { text: "" },
+    starts: [0, 1].map((launch) => ({ server: "ours", launch, ms })),
+    results: [0, 1].flatMap((launch) =>
+      ["ours", "theirs"].map((server) => ({
+        launch,
+        server,
+        task: "easy",
+        timed: true,
+        outcome: "passed",
+        actMs: ms + launch + (server === "theirs" ? 5 : 0),
+        toolMs: ms,
+        calls: 1,
+        replyBytes: 1,
+      })),
+    ),
+  }));
+  const all = together(reports);
+  assert.equal(all.launches, 12);
+  assert.deepEqual(
+    all.parts.map(({ host, seed }) => [host, seed]),
+    reports.map(({ host, seed }) => [host, seed]),
+  );
+  assert.deepEqual(
+    all.starts.map(({ launch }) => launch),
+    Array.from({ length: 12 }, (_, launch) => launch),
+  );
+  const { table } = summarize(all.results, {
+    servers: ["ours", "theirs"],
+    tasks: ["easy"],
+  });
+  assert.equal(table.easy.ours.launches, 12);
+  assert.deepEqual(table.easy.theirs.versusFirst, {
+    launches: 12,
+    ms: 5,
+    ms95: [5, 5],
+    verdict: "slower",
+  });
 });
 
 test("only tasks every server passed every time are added up", () => {

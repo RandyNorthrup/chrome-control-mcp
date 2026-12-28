@@ -6,11 +6,12 @@
 // not show.
 //
 // Usage: node tests/bench/run_bench.mjs --chrome=<Chrome for Testing> --executable=<our server>
-//   --rivals=<folder with the rivals' node_modules> [--servers=a,b] [--tasks=a,b] [--launches=10]
+//   [--rivals=<folder with the rivals' node_modules>] [--servers=a,b] [--tasks=a,b] [--launches=10]
 //   [--runs=4] [--seed=1] [--baseline=<another build of our server>] [--chrome-arg=<flag>]...
 //   [--out=<file.json>]
-//    or: node tests/bench/run_bench.mjs --report=<file.json> [--servers=a,b] [--tasks=a,b]
-//        prints the table of an earlier run again, against the first server named; drives nothing.
+//    or: node tests/bench/run_bench.mjs --report=<file.json>... [--servers=a,b] [--tasks=a,b]
+//        prints the table of an earlier run again, or of several put together, against the first
+//        server named; drives nothing. With --out, that is written too.
 //
 // Work is done in blocks. In each, every server is started once, in an order drawn from the seed,
 // with a browser of its own; it runs every task --runs times, in an order drawn anew each time, and
@@ -29,7 +30,7 @@ import path from "node:path";
 import { startBenchSite } from "./bench_site.mjs";
 import { DRIVERS, Unsupported } from "./drivers.mjs";
 import { runLaunch, shuffled } from "./schedule.mjs";
-import { generator, summarize } from "./stats.mjs";
+import { generator, together, summarize } from "./stats.mjs";
 import { NO_OPEN, PAGE_OF, TASKS } from "./tasks.mjs";
 
 const all = (name) =>
@@ -78,8 +79,26 @@ async function main() {
   const seed = Number(option("seed", "1"));
   const launches = Number(option("launches", "10"));
   const runs = Number(option("runs", "4"));
-  const servers = option("servers", Object.keys(DRIVERS).join(",")).split(",");
-  const tasks = option("tasks", Object.keys(TASKS).join(",")).split(",");
+  const earlier = all("report").length
+    ? together(
+        await Promise.all(
+          all("report").map(async (file) =>
+            JSON.parse(await readFile(file, "utf8")),
+          ),
+        ),
+      )
+    : null;
+  // All there are, but for another build of ours when none is named, or all that were measured.
+  const every = Object.keys(DRIVERS).filter((name) =>
+    earlier
+      ? earlier.results.some(({ server }) => server === name)
+      : option("baseline") || name !== "chrome-control-baseline",
+  );
+  const measured = Object.keys(TASKS).filter(
+    (name) => !earlier || earlier.results.some(({ task }) => task === name),
+  );
+  const servers = option("servers", every.join(",")).split(",");
+  const tasks = option("tasks", measured.join(",")).split(",");
   for (const [kind, names, known] of [
     ["task", tasks, TASKS],
     ["server", servers, DRIVERS],
@@ -89,19 +108,24 @@ async function main() {
       throw new Error(`no such ${kind}: ${wrong}`);
     }
   }
-  if (option("report")) {
-    const { results, starts } = JSON.parse(
-      await readFile(option("report"), "utf8"),
-    );
-    const { text } = summarize(results, { servers, tasks, starts });
-    process.stdout.write(`${text}\n`);
+  const out = option("out");
+  if (earlier) {
+    const { results, starts } = earlier;
+    const summary = summarize(results, { servers, tasks, starts });
+    if (out) {
+      await writeFile(
+        out,
+        `${JSON.stringify({ ...earlier, summary }, null, 1)}\n`,
+      );
+    }
+    process.stdout.write(`${summary.text}\n`);
     return;
   }
   const options = {
     chrome: option("chrome"),
     executable: path.resolve(option("executable", "build/chrome_control_mcp")),
     baseline: option("baseline"),
-    rivals: option("rivals"),
+    rivals: path.resolve(option("rivals", "tests/bench/rivals")),
     chromeArgs: all("chrome-arg"),
   };
   const directory = await mkdtemp(path.join(os.tmpdir(), "bench-"));
@@ -173,7 +197,6 @@ async function main() {
     starts,
     results,
   };
-  const out = option("out");
   if (out) {
     await writeFile(out, `${JSON.stringify(report, null, 1)}\n`);
   }
