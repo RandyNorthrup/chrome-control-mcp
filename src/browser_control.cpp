@@ -947,23 +947,23 @@ ToolResult BrowserControl::exchangeOnce(
           reporter(elapsed, std::nullopt, msg);
         };
   }
-  const BrowserBridgePipeServer::Exchange exchange =
+  const BrowserBridgePipeServer::Exchange answered =
       id != 0
           ? pipe_.sendCommandAwaitReply(id, outgoing.frame,
                                         std::move(progress_cb))
           : pipe_.sendCommandAwaitReply(outgoing.frame, std::move(progress_cb));
-  if (!exchange.ok) {
+  if (!answered.ok) {
     // The transport failed (no relay, or a deadline/reset). Retire the
     // outstanding op so a late-arriving reply for it can never be mis-paired to
     // the next call.
     session_.retireOutstanding();
-    return {.text = exchange.error,
+    return {.text = answered.error,
             .is_error = true,
             .image_base64 = {},
             .image_mime = {}};
   }
   const browser::BrowserBridgeSession::Incoming incoming =
-      session_.onReply(exchange.reply);
+      session_.onReply(answered.reply);
   if (!incoming.matched) {
     // Retire the still-outstanding op so a mismatched reply cannot permanently
     // wedge the session in "already in progress".
@@ -975,10 +975,10 @@ ToolResult BrowserControl::exchangeOnce(
             .image_mime = {}};
   }
   if (id != 0) {
-    learnFromReply(id, exchange.reply);
+    learnFromReply(id, answered.reply);
   }
   if (reply_payload != nullptr) {
-    *reply_payload = exchange.reply.value(QStringLiteral("payload")).toObject();
+    *reply_payload = answered.reply.value(QStringLiteral("payload")).toObject();
   }
   if (incoming.is_error) {
     return {.text = incoming.error,

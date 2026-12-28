@@ -1095,7 +1095,7 @@ test("what the wheel meets in a shadow root is seen there", () => {
 function scrollWorker(
   hitAnswers,
   scrollers = [["BODY/DIV[0]#scroll-region", 0, 600]],
-  { whollyVisible = false } = {},
+  { whollyVisible = false, moving = null } = {},
 ) {
   const calls = [];
   const hits = hitAnswers.slice();
@@ -1150,7 +1150,9 @@ function scrollWorker(
       // which is what a scroll that moves nothing produces. Matched before the offset reads
       // because the scrollend script carries scrollOffsetsFn's source inside it.
       if (expression.includes("new Promise")) {
-        return Promise.resolve({ result: { value: null } });
+        return moving
+          ? moving(expression)
+          : Promise.resolve({ result: { value: null } });
       }
       // scrollOffsetsAndContextFn: the offsets before the wheel, what it lands on, and the travel
       // left under it.
@@ -1230,6 +1232,62 @@ test("nothing moved with room left is waited out, not called rest", async () => 
     offsetReads > 2,
     `the reply was built without waiting for the page (${offsetReads} offset reads)`,
   );
+});
+
+// A macOS runner took 2.2 s over the animation of one wheel. The reply went out at 2 s: `settled`
+// false and half a pixel short of where the page then stopped. The page's own listener was still
+// waiting for the end, so the reply waits for it too.
+test("a wheel's scroll still on its way is waited out for as long as the page listens", async () => {
+  const offsetsAt = (y) => [
+    ["visual-viewport", 0, 0],
+    ["page", 0, y],
+  ];
+  const scroll = async (end) => {
+    const slow = scrollWorker(
+      [
+        {
+          hit: "DIV#scroll-region",
+          target: "DIV#scroll-region",
+          onTarget: true,
+        },
+      ],
+      [["BODY/DIV[0]#scroll-region", 0, 600]],
+      {
+        moving: (expression) => {
+          if (expression.includes("scrollend")) {
+            return end();
+          }
+          // The wait that gives up first: the page has moved most of the way.
+          const value = expression.includes("settled:false")
+            ? { settled: false, offsets: offsetsAt(179) }
+            : null;
+          return Promise.resolve({ result: { value } });
+        },
+      },
+    );
+    const session = slow.worker.makeSession();
+    holdAttached(session, 1);
+    session.tabs.get(1).lastSnapshotEpoch = session.tabs.get(1).domEpoch;
+    return crossRealm(
+      await slow.worker.handleScroll(session, 1, {
+        backendNodeId: 7,
+        direction: "down",
+        amount: 180,
+      }),
+    );
+  };
+  const laterWith = (value) => () =>
+    new Promise((resolve) => {
+      setTimeout(() => resolve({ result: { value } }), 40);
+    });
+
+  const arrived = await scroll(laterWith(offsetsAt(180)));
+  assert.equal(arrived.settled, true, JSON.stringify(arrived));
+  assert.deepEqual(arrived.scrolled, { x: 0, y: 180 });
+
+  // One that never came to rest while the page listened is not called settled.
+  const never = await scroll(laterWith(null));
+  assert.equal(never.settled, false, JSON.stringify(never));
 });
 
 test("nothing moved with nowhere to go is answered at once", async () => {

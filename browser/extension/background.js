@@ -63,6 +63,7 @@ import {
   SCROLLBAR_FADE_MS,
   SCROLLBAR_POLL_MS,
   SCROLL_EDGE_TIMEOUT_MS,
+  SCROLL_END_PAGE_TIMEOUT_MS,
   SCROLL_END_TIMEOUT_MS,
   SCROLL_SETTLE_POLLS,
   SCROLL_SETTLE_STEP_MS,
@@ -16766,7 +16767,15 @@ async function turnWheel(turn, point, local, before, context, wheel) {
   // Matched name by name, as scrollDistance and the in-page watcher are: the chain under the point
   // changes composition as content moves, and an entry appearing or leaving is not movement.
   const moved = scrollMovedFn(before, after);
-  if (!settled && !moved && room > 0) {
+  if (!settled && moved) {
+    // On its way, and not there yet: a machine that draws slowly can take longer over the animation
+    // of one wheel than the wait above (2.2 s on a macOS runner, half a pixel from its end). The
+    // page listens for that end until SCROLL_END_PAGE_TIMEOUT_MS, so it is the page that says so. One
+    // still moving then is told as unsettled.
+    const rest = await raceDeadline(ended, SCROLL_END_PAGE_TIMEOUT_MS);
+    settled = Array.isArray(rest.value);
+    after = settled ? rest.value : await scrollOffsets(tabId, local.x, local.y);
+  } else if (!settled && room > 0) {
     // Nothing moved, and there WAS somewhere to go that way -- so this is not an edge. Either the
     // wheel has not been acted on yet (a big delta on a heavily zoomed page is animated) or it
     // never reached the scroller. Waiting tells those apart, where reporting rest here told the
@@ -16777,10 +16786,10 @@ async function turnWheel(turn, point, local, before, context, wheel) {
     // below, so the distance follows whatever actually happened.
     after = await awaitScrollStart(tabId, local.x, local.y, before);
     settled = true;
-  } else if (!settled) {
+  } else {
     // Nothing moved and nowhere to go: an edge already reached, which IS rest, and `scrolled` and
     // `room` together say so.
-    settled = !moved;
+    settled = true;
   }
   const reply = {
     ok: true,

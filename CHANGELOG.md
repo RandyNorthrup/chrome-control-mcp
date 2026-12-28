@@ -96,6 +96,12 @@ the user cannot see are marked; and the server speaks the newest MCP revision.
   other: a click takes five round trips to the page and not eight. A screenshot wakes a tab in the
   background while it asks how large the page is, and of a window behind another it no longer waits a third of
   a second for a frame that may not come.
+- On a page of 150 elements or more, `browser_find` and `target` ask the page which elements can have the
+  words and read those, not the whole page. On GitHub's Linux machines a search of 485 elements went from 51 to
+  75 milliseconds down to 15 to 20, one of 1,205 from 126 to 172 down to 23 to 31, and one of 3,005 from 313 to
+  402 down to 37 to 45. One the page cannot settle that way reads all of it as before, 3 to 11 milliseconds later.
+- Chrome builds no accessibility tree while a page loads, only when something is read from it. A page of
+  12,000 elements loaded in 459 milliseconds and not 943.
 - Built with Qt 6.12.1, and the Linux archives carry only the ICU libraries Qt loads.
 
 ### Fixed
@@ -179,6 +185,8 @@ the user cannot see are marked; and the server speaks the newest MCP revision.
 - Copying a whole page took the text of the badge drawn on it as well.
 - The frame, badge and pointer were pink for every agent, whatever the color of its tab group, and a page's
   own styles could hide them. Each has its group's color now, and no style of a page's outranks theirs.
+- A scroll with the wheel that took a slow machine more than two seconds was reported before it had ended. The
+  reply waits for the page to say that it has, for up to 5 seconds.
 - A scroll with the wheel over an iframe reported 0 and room left, whether the iframe had moved or what is
   around it. The reply says what moved, with the `frame_id` or as `page_scrolled`.
 - A command that was canceled in the middle could still do the rest of what it was sent for, clicks,
