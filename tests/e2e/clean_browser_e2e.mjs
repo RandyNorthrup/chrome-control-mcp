@@ -293,7 +293,7 @@ async function main() {
         profiles.length === 2 &&
         separate.length === 1 &&
         separate[0].name === "clean" &&
-        left(pid).folders.length === 1 &&
+        left(pid).folders.length === 2 && // it and its lock
         left(pid).processes.length > 0,
       "a separate browser opens beside the user's",
       JSON.stringify({ clean, theirs, profiles, left: left(pid) }),
@@ -413,7 +413,7 @@ async function main() {
     const one = left(pid);
     check(
       /"clean" is closed and its profile deleted/.test(said) &&
-        one.folders.length === 1,
+        one.folders.length === 2, // it and its lock
       "releasing the tabs of one closes that one",
       `${said} ${JSON.stringify(one.folders)}`,
     );

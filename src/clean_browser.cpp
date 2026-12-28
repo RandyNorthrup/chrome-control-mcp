@@ -24,9 +24,11 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QLatin1StringView>
+#include <QLockFile>
 #include <QProcessEnvironment>
 #include <QRandomGenerator>
 #include <QRegularExpression>
+#include <QSet>
 #include <QStandardPaths>
 
 #include <algorithm>
@@ -42,6 +44,7 @@ using std::chrono::milliseconds;
 
 constexpr QLatin1StringView kClean{"clean"};
 constexpr QLatin1StringView kFolderPrefix{"clean-"};
+constexpr QLatin1StringView kLockSuffix{".lock"};
 
 // How long the browser gets to close by itself before it is ended.
 constexpr milliseconds kCloseGrace{3'000};
@@ -75,19 +78,6 @@ QString imageOf(quint64 pid) {
   return pid <= static_cast<quint64>(std::numeric_limits<pid_t>::max())
              ? processImage(static_cast<pid_t>(pid))
              : QString();
-#endif
-}
-
-bool runsThisProgram(qint64 pid) {
-  if (pid <= 0) {
-    return false;
-  }
-#ifdef Q_OS_WIN
-  return pid <= std::numeric_limits<quint32>::max() &&
-         isOwnExecutable(static_cast<quint32>(pid));
-#else
-  return pid <= std::numeric_limits<pid_t>::max() &&
-         isOwnExecutable(static_cast<pid_t>(pid));
 #endif
 }
 
@@ -191,12 +181,19 @@ bool removeFolder(const QString &path) {
   }
 }
 
-// The process a separate browser's folder is named for, or 0.
-qint64 folderOwner(const QString &name) {
+bool isFolderName(const QString &name) {
   static const QRegularExpression kName(QRegularExpression::anchoredPattern(
-      QStringLiteral("clean-([0-9]{1,10})-[0-9a-f]{16}")));
-  const QRegularExpressionMatch match = kName.match(name);
-  return match.hasMatch() ? match.captured(1).toLongLong() : 0;
+      QStringLiteral("clean-[0-9]{1,10}-[0-9a-f]{16}")));
+  return kName.match(name).hasMatch();
+}
+
+// Lock the file beside @p folder that its server holds for as long as it runs,
+// or null while another does. Whichever version of this program that server is
+// makes no difference, nor does what else got its process number since.
+std::unique_ptr<QLockFile> lockFolder(const QString &folder) {
+  auto lock = std::make_unique<QLockFile>(folder + kLockSuffix);
+  lock->setStaleLockTime(milliseconds::zero()); // however old it is
+  return lock->tryLock() ? std::move(lock) : nullptr;
 }
 
 #ifdef Q_OS_WIN
@@ -342,16 +339,23 @@ int sweepCleanBrowserFolders(const QString &base) {
   int removed = 0;
   // Links are left out: a folder of ours is never one, and removing what a
   // link points at would reach outside this directory.
-  const QStringList names = folder.entryList(
+  const QStringList folders = folder.entryList(
       {kFolderPrefix + QStringLiteral("*")},
       QDir::Dirs | QDir::NoDotAndDotDot | QDir::NoSymLinks | QDir::Hidden);
-  for (const QString &name : names) {
-    const qint64 owner = folderOwner(name);
-    if (owner == 0 || owner == QCoreApplication::applicationPid() ||
-        runsThisProgram(owner)) {
+  QSet<QString> names(folders.cbegin(), folders.cend());
+  // A server can also have ended when there was a lock and no folder.
+  for (const QString &lock :
+       folder.entryList({kFolderPrefix + QStringLiteral("*") + kLockSuffix},
+                        QDir::Files | QDir::NoSymLinks | QDir::Hidden)) {
+    names.insert(lock.chopped(kLockSuffix.size()));
+  }
+  for (const QString &name : std::as_const(names)) {
+    if (!isFolderName(name)) {
       continue;
     }
-    if (QDir(folder.filePath(name)).removeRecursively()) {
+    const std::unique_ptr<QLockFile> lock = lockFolder(folder.filePath(name));
+    if (lock && folders.contains(name) &&
+        QDir(folder.filePath(name)).removeRecursively()) {
       ++removed;
     }
   }
@@ -391,6 +395,12 @@ bool CleanBrowser::prepare(QString *error) {
                         .arg(QCoreApplication::applicationPid())
                         .arg(QRandomGenerator::system()->generate64(), 16, 16,
                              QLatin1Char('0')));
+  lock_ = lockFolder(folder);
+  if (!lock_) {
+    setError(error, QStringLiteral("Cannot create the file %1").arg(folder) +
+                        kLockSuffix);
+    return false;
+  }
   if (!makePrivateFolder(folder, error)) {
     return false;
   }
@@ -635,6 +645,7 @@ void CleanBrowser::end() {
     // What cannot be removed now, the next server's sweep removes.
     (void)removeFolder(folder_);
     folder_.clear();
+    lock_.reset();
   }
 }
 

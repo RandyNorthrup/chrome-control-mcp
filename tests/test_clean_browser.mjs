@@ -11,7 +11,14 @@
 
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  rmSync,
+} from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { after, before, test } from "node:test";
@@ -23,9 +30,11 @@ const windows = process.platform === "win32";
 const executable = process.env.CHROME_CONTROL_MCP_TEST_EXECUTABLE || "";
 const browser = process.env.CHROME_CONTROL_MCP_FAKE_BROWSER || "";
 const built = existsSync(executable) && existsSync(browser);
-const skip = built
-  ? false
-  : "CHROME_CONTROL_MCP_TEST_EXECUTABLE and CHROME_CONTROL_MCP_FAKE_BROWSER name no built programs";
+const skip =
+  executable && browser
+    ? false
+    : "CHROME_CONTROL_MCP_TEST_EXECUTABLE and CHROME_CONTROL_MCP_FAKE_BROWSER name no programs";
+assert.ok(built || skip, `${executable} and ${browser} are built`);
 
 // Not macOS's own folder for such files: a socket's path has room for 103 characters.
 const temporary = windows ? os.tmpdir() : "/tmp";
@@ -56,14 +65,28 @@ function alive(pid) {
   }
 }
 
-// The folders of separate browsers there are, of the server @p pid or of any.
-const folders = (pid = "") =>
+// What is left of the separate browsers of the server @p pid, or of any.
+const left = (pid = "") =>
   existsSync(data)
     ? readdirSync(data).filter((name) => name.startsWith(`clean-${pid}`))
     : [];
 
+// The folders among that. Each has a lock beside it.
+const folders = (pid) => left(pid).filter((name) => !name.endsWith(".lock"));
+
+// Whether the one folder of the server @p pid is whole. Windows keeps the files a browser has open, and
+// no others, from whoever would delete them.
+function whole(pid) {
+  const [folder, ...more] = folders(pid).map((name) => path.join(data, name));
+  return (
+    more.length === 0 &&
+    readdirSync(path.join(folder, "run")).length === 1 &&
+    existsSync(path.join(folder, "profile", "Default", "Preferences"))
+  );
+}
+
 // A server of this test's own, with the browser switches @p fake.
-async function server(fake = "", more = {}) {
+async function server(fake = "", more = {}, program = executable) {
   const env = {
     ...process.env,
     CHROME_CONTROL_MCP_RUNTIME_DIR: path.join(root, "run"),
@@ -76,7 +99,7 @@ async function server(fake = "", more = {}) {
     CHROME_CONTROL_MCP_NATIVE_HOST_DIR: path.join(root, "hosts"),
     ...more,
   };
-  const client = new McpClient(executable, env);
+  const client = new McpClient(program, env);
   started.add(client);
   await client.request("initialize", {
     protocolVersion: "2025-11-25",
@@ -108,7 +131,7 @@ async function refused(client, args, pattern) {
 }
 
 // The user's browser, connected to whichever server runs in the runtime directory.
-function userBrowser(firstTab) {
+function userBrowser(firstTab, ...more) {
   const child = spawn(
     browser,
     [
@@ -116,6 +139,7 @@ function userBrowser(firstTab) {
       `--fake-host=${executable}`,
       `--fake-extension=${path.join(path.dirname(executable), "extension")}`,
       `--fake-first-tab=${firstTab}`,
+      ...more,
     ],
     {
       env: {
@@ -273,7 +297,26 @@ test("up to four at once, each with a name and a browser of its own", async (t) 
     assert.ok(all.includes(`"${name}" is closed`), all);
   }
   assert.equal([...pids].filter(alive).length, 0);
-  assert.deepEqual(folders(pidOf(client)), []);
+  assert.deepEqual(left(pidOf(client)), []);
+  await client.close();
+});
+
+test("one that ended leaves its place to another", async (t) => {
+  if (skip) {
+    t.skip(skip);
+    return;
+  }
+  const client = await server();
+  const tabs = [];
+  for (const profile of ["clean", "clean:b", "clean:c", "clean:d"]) {
+    tabs.push(await client.json("browser_new_tab", { profile }));
+  }
+  process.kill(tabs[2].browser_pid, "SIGKILL");
+  // Its folder goes once its end was seen, and nothing is called until then.
+  await until("its end is seen", () => folders(pidOf(client)).length === 3);
+  const fifth = await client.json("browser_new_tab", { profile: "clean:e" });
+  assert.equal(fifth.profile, "clean:e");
+  await refused(client, { profile: "clean:c" }, /4 separate browsers are open/);
   await client.close();
 });
 
@@ -352,17 +395,20 @@ test("it goes with its last tab, whoever closes that", async (t) => {
   await client.close();
 
   // The user closes its window, and no agent asks for anything after that.
-  const left = await server("--fake-closed-after=100");
-  const tab = await left.json("browser_new_tab", { profile: "clean" });
+  const deserted = await server("--fake-closed-after=100");
+  const tab = await deserted.json("browser_new_tab", { profile: "clean" });
   await until("the browser ended", () => !alive(tab.browser_pid));
-  await until("its folder is gone", () => folders(pidOf(left)).length === 0);
+  await until(
+    "its folder is gone",
+    () => folders(pidOf(deserted)).length === 0,
+  );
   await until(
     "it is no longer listed",
-    async () => (await profilesOf(left)).length === 0,
+    async () => (await profilesOf(deserted)).length === 0,
   );
-  const next = await left.tool("browser_new_tab", { profile: "clean" });
+  const next = await deserted.tool("browser_new_tab", { profile: "clean" });
   assert.match(next.result.content[1].text, /its tabs and sign-ins are gone/);
-  await left.close();
+  await deserted.close();
 
   // Chrome can go on counting a closed tab for a moment, and take long to open the first.
   const lingers = await server("--fake-lingers=50 --fake-slow-tab=5000");
@@ -509,11 +555,44 @@ test("it ends with a server that was killed, and the next server cleans up", asy
   await until("the browser ended", () => !alive(tab.browser_pid));
   assert.equal(folders(pid).length, 1, "nobody was left to delete it");
   const next = await server();
-  assert.deepEqual(folders(pid), []);
-  assert.equal(folders(pidOf(beside)).length, 1);
+  assert.deepEqual(left(pid), []);
+  assert.ok(whole(pidOf(beside)));
   assert.ok(alive(theirs.browser_pid));
   await next.close();
   await beside.close();
+});
+
+test("a server of another version leaves alone what is in use", async (t) => {
+  if (skip) {
+    t.skip(skip);
+    return;
+  }
+  const older = await server();
+  const tab = await older.json("browser_new_tab", { profile: "clean" });
+  const gone = await server();
+  await gone.json("browser_new_tab", { profile: "clean" });
+  gone.child.kill("SIGKILL");
+  await until("it ended", () => !alive(pidOf(gone)));
+
+  // An update puts the new version in a folder of its own, beside the one that runs.
+  const update = path.join(root, "update");
+  mkdirSync(update);
+  const program = path.join(update, path.basename(executable));
+  copyFileSync(executable, program);
+  const newer = await server(
+    "",
+    {
+      PATH: `${path.dirname(executable)}${path.delimiter}${process.env.PATH}`,
+    },
+    program,
+  );
+  assert.deepEqual(left(pidOf(gone)), []);
+  assert.ok(whole(pidOf(older)));
+  assert.ok(alive(tab.browser_pid));
+  assert.match(await release(older), /"clean" is closed/);
+  assert.deepEqual(left(pidOf(older)), []);
+  await newer.close();
+  await older.close();
 });
 
 test("a tab with the number of another browser's is never acted on", async (t) => {
@@ -529,12 +608,38 @@ test("a tab with the number of another browser's is never acted on", async (t) =
   await refused(
     client,
     { profile: "clean" },
-    /"clean" gave a tab the number of a tab in another browser/,
+    /"clean" gave a tab or a window the number of one in another browser/,
   );
   assert.deepEqual(folders(pidOf(client)), []);
   assert.ok(alive(users.pid));
   const released = await client.json("browser_release", { tab_id: 700 });
   assert.equal(released.tabs_still_held, 0, "theirs is still reached by it");
+  await client.close();
+  users.kill("SIGKILL");
+});
+
+test("nor is a window", async (t) => {
+  if (skip) {
+    t.skip(skip);
+    return;
+  }
+  const client = await server("--fake-window=900");
+  const users = userBrowser(700, "--fake-window=900");
+  await connected(client);
+  const own = await client.json("browser_new_tab", { profile: "clean" });
+  const listed = await client.tool("browser_windows");
+  assert.equal(listed.isError, true, listed.text);
+  assert.match(
+    listed.text,
+    /"clean" gave a tab or a window the number of one in another browser/,
+  );
+  assert.equal(alive(own.browser_pid), false);
+  assert.ok(alive(users.pid));
+  const { windows: theirs } = await client.json("browser_windows");
+  assert.deepEqual(
+    theirs.map((each) => each.window_id),
+    [900],
+  );
   await client.close();
   users.kill("SIGKILL");
 });

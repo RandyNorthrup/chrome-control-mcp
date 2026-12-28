@@ -5,6 +5,7 @@
 
 #include <QByteArray>
 #include <QJsonObject>
+#include <QLockFile>
 #include <QString>
 #include <QStringList>
 #include <QtGlobal>
@@ -96,8 +97,8 @@ struct CleanBrowserSettings {
 [[nodiscard]] QString cleanBrowserFolderBase();
 
 /// Remove from @p base the folders of servers that are gone, returning how many
-/// were. A folder is named for the process that made it; one whose process is
-/// still running this program is left alone.
+/// were. A server holds a lock beside each of its folders for as long as it
+/// runs; one that is held is left alone, whichever version its server is.
 int sweepCleanBrowserFolders(const QString &base);
 
 /// A browser process with its debugging pipe. The operating system's half of
@@ -229,6 +230,7 @@ private:
 
   const Plan plan_;
   QString folder_;
+  std::unique_ptr<QLockFile> lock_; // says to other servers that it is in use
   quint64 pid_{0};
   // Held for whatever is done with the process or said over its pipe, which
   // the calling thread and the watching one both do.

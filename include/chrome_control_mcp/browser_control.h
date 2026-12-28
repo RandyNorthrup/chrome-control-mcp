@@ -241,11 +241,14 @@ private:
   void closeEmptiedBrowser(quint64 id, QString &note);
   /// closeCleanBrowser(), said in @p note.
   void closeSeparateBrowser(const QString &name, QString &note);
-  /// Whether @p tab_id, which a reply of @p id names, is already the number of
-  /// a tab in another browser. The numbers are drawn at random by each, so
-  /// this all but never happens; when it does, neither tab can be told from
-  /// the other by its number, and the separate browser is closed.
-  [[nodiscard]] bool numberIsTaken(quint64 id, qint64 tab_id) const;
+  /// Forget the separate browsers that ended by themselves: one whose window
+  /// the user closed, or that crashed.
+  void forgetEndedBrowsers();
+  /// Note in @p owners, tab_owner_ or window_owner_, that @p number is in
+  /// connection @p id. When another browser has one of that number, neither can
+  /// be told from the other by it, and clashing_browser_ is set. Each browser
+  /// draws its numbers at random, so this all but never happens.
+  void noteOwner(QHash<qint64, quint64> &owners, qint64 number, quint64 id);
 
   /// Ask connection @p id which profile it is (profileState); refreshes its
   /// name. Empty when it cannot say (an extension older than profiles).
@@ -349,8 +352,8 @@ private:
   /// Names of separate browsers that ended by themselves, until an agent asks
   /// for one again and is told so.
   QSet<QString> lost_browsers_;
-  /// The separate browser found to share a tab number with another, closed
-  /// once the command that showed it is over.
+  /// The separate browser found to share a tab's or a window's number with
+  /// another, closed once the command that showed it is over.
   QString clashing_browser_;
   bool started_{false};
   /// When this server last published its rendezvous record (start()), and

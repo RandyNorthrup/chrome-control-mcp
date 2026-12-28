@@ -218,7 +218,9 @@ extension, a relay the browser starts, the same checks on both sides. What diffe
   A thread asks it for its tabs, and one that has none twice in a row is closed.
 
 The folder is in `CHROME_CONTROL_MCP_DATA_DIR` where that is set, else in `ChromeControlMCP` in the
-user's cache directory, and is named for the server's process: `clean-<pid>-<random>`.
+user's cache directory, and is named for the server's process: `clean-<pid>-<random>`. The server holds
+a lock beside it, `clean-<pid>-<random>.lock`, for as long as it runs. That is how the next server knows
+a folder left behind from one in use, also by a server of another version.
 
 ## Extension preparation
 

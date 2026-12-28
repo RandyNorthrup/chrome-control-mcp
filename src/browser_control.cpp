@@ -202,16 +202,7 @@ bool BrowserControl::handles(const QString &name) {
 // thread immediately before each tool call, so the session never acts on a
 // connection it has not accounted for.
 void BrowserControl::syncConnections() {
-  // A separate browser whose window the user closed is done with.
-  for (auto it = clean_.begin(); it != clean_.end();) {
-    if (it->second->running()) {
-      ++it;
-      continue;
-    }
-    pipe_.forgetBrowser(it->second->pid());
-    lost_browsers_.insert(it->first);
-    it = clean_.erase(it);
-  }
+  forgetEndedBrowsers();
   const QList<BridgeConnectionInfo> live = pipe_.connections();
   // A separate browser says nothing about whether the user's is on its way.
   if (std::any_of(live.cbegin(), live.cend(),
@@ -273,6 +264,18 @@ void BrowserControl::syncConnections() {
   }
 }
 
+void BrowserControl::forgetEndedBrowsers() {
+  for (auto it = clean_.begin(); it != clean_.end();) {
+    if (it->second->running()) {
+      ++it;
+      continue;
+    }
+    pipe_.forgetBrowser(it->second->pid());
+    lost_browsers_.insert(it->first);
+    it = clean_.erase(it);
+  }
+}
+
 bool BrowserControl::relayPlausiblyAttaching() const {
   const Clock::time_point now = Clock::now();
   const auto recent = [now](const std::optional<Clock::time_point> &when) {
@@ -326,10 +329,10 @@ ToolResult BrowserControl::invoke(const QString &name,
     session_.forgetTabs(session_.trackedTabs());
     return errorResult(
         QStringLiteral(
-            "The separate browser \"%1\" gave a tab the number of a tab in "
-            "another browser, so no call could tell the two apart. It was "
-            "closed and its profile deleted: open a new one, and take new "
-            "snapshots of your other tabs before using their refs.")
+            "The separate browser \"%1\" gave a tab or a window the number "
+            "of one in another browser, so no call could tell the two apart. "
+            "It was closed and its profile deleted: open a new one, and take "
+            "new snapshots of your other tabs before using their refs.")
             .arg(clashing));
   }
   if (result.is_error && result.text.contains(kProtocolMismatchMarker)) {
@@ -477,6 +480,7 @@ bool BrowserControl::openCleanBrowser(const CleanProfile &wanted,
                         .arg(wanted.name));
     return false;
   }
+  forgetEndedBrowsers(); // they take up no place
   if (clean_.size() >= static_cast<std::size_t>(kMaxCleanBrowsers)) {
     QStringList names;
     for (const auto &[name, browser] : clean_) {
@@ -619,15 +623,19 @@ void BrowserControl::closeSeparateBrowser(const QString &name, QString &note) {
   closeCleanBrowser(name);
 }
 
-bool BrowserControl::numberIsTaken(quint64 id, qint64 tab_id) const {
-  const auto owner = tab_owner_.constFind(tab_id);
-  if (owner == tab_owner_.cend() || owner.value() == id) {
-    return false;
-  }
+void BrowserControl::noteOwner(QHash<qint64, quint64> &owners, qint64 number,
+                               quint64 id) {
+  const auto owner = owners.constFind(number);
   const auto asked = known_.find(id);
-  const auto holder = known_.find(owner.value());
-  return asked != known_.end() && holder != known_.end() &&
-         asked->second.clean != holder->second.clean;
+  const auto holder =
+      owner != owners.cend() ? known_.find(owner.value()) : known_.end();
+  if (asked == known_.end() || holder == known_.end() ||
+      asked->second.clean == holder->second.clean) {
+    owners.insert(number, id);
+    return;
+  }
+  clashing_browser_ = asked->second.clean.isEmpty() ? holder->second.clean
+                                                    : asked->second.clean;
 }
 
 QJsonObject BrowserControl::askProfile(quint64 id) {
@@ -819,13 +827,10 @@ void BrowserControl::learnFromReply(quint64 id, const QJsonObject &reply) {
   }
   qint64 parsed = 0;
   const auto ownTab = [this, id](qint64 tab_id) {
-    if (!numberIsTaken(id, tab_id)) {
-      tab_owner_.insert(tab_id, id);
-      return;
-    }
-    const QString mine = known_.at(id).clean;
-    clashing_browser_ =
-        mine.isEmpty() ? known_.at(tab_owner_.value(tab_id)).clean : mine;
+    noteOwner(tab_owner_, tab_id, id);
+  };
+  const auto ownWindow = [this, id](qint64 window_id) {
+    noteOwner(window_owner_, window_id, id);
   };
   if (browser::tabIdFromJson(reply.value(QStringLiteral("tabId")), &parsed)) {
     ownTab(parsed);
@@ -837,7 +842,7 @@ void BrowserControl::learnFromReply(quint64 id, const QJsonObject &reply) {
   }
   if (browser::tabIdFromJson(payload.value(QStringLiteral("window_id")),
                              &parsed)) {
-    window_owner_.insert(parsed, id);
+    ownWindow(parsed);
   }
   for (const QString &list :
        {QStringLiteral("tabs"), QStringLiteral("your_tabs"),
@@ -852,14 +857,14 @@ void BrowserControl::learnFromReply(quint64 id, const QJsonObject &reply) {
       }
       if (browser::tabIdFromJson(tab.value(QStringLiteral("window_id")),
                                  &parsed)) {
-        window_owner_.insert(parsed, id);
+        ownWindow(parsed);
       }
     }
   }
   for (const auto &entry : payload.value(QStringLiteral("windows")).toArray()) {
     if (browser::tabIdFromJson(
             entry.toObject().value(QStringLiteral("window_id")), &parsed)) {
-      window_owner_.insert(parsed, id);
+      ownWindow(parsed);
     }
   }
   // Evict tabs the reply reports as gone or closed so stale routing entries do

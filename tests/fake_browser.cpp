@@ -15,6 +15,7 @@
 //                           (--fake-host=<program>) started at once for the
 //                           extension in --fake-extension=<folder>
 //   --fake-first-tab=<n>    the number of its first tab
+//   --fake-window=<n>       the number of its window
 //   --fake-mute             never answers on its debugging pipe
 //   --fake-dies             says why it cannot run, and ends
 //   --fake-refuses          does not load the extension
@@ -207,6 +208,10 @@ public:
         valueOf(QStringLiteral("--fake-first-tab=")).toLongLong(nullptr, 10);
     if (next_tab_ <= 0) {
       next_tab_ = QCoreApplication::applicationPid() * kTabsEach;
+    }
+    window_ = valueOf(QStringLiteral("--fake-window=")).toLongLong();
+    if (window_ <= 0) {
+      window_ = QCoreApplication::applicationPid();
     }
   }
 
@@ -447,6 +452,10 @@ private:
                      static_cast<qint64>(offered_));
     } else if (command == QLatin1String("listTabs")) {
       payload.insert(QStringLiteral("tabs"), tabList());
+    } else if (command == QLatin1String("listWindows")) {
+      payload.insert(
+          QStringLiteral("windows"),
+          QJsonArray{QJsonObject{{QStringLiteral("window_id"), window_}}});
     } else if (command == QLatin1String("closeTab")) {
       const qint64 tab = frame.value(QStringLiteral("tab_id")).toInteger();
       tabs_.erase(tab);
@@ -538,6 +547,7 @@ private:
   std::map<qint64, QString> tabs_; // held, and by which agent
   std::set<qint64> open_;
   qint64 next_tab_{0};
+  qint64 window_{0};
   qsizetype offered_{0};
 };
 
