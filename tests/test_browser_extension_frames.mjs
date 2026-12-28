@@ -2160,6 +2160,8 @@ async function wheelOver(root, over, room, args = {}, meanwhile = () => {}) {
               : offsetsOf(id).map(([name, ...rest]) => [
                   name === "page" && id === "MAIN" ? "top" : name,
                   ...rest,
+                  0,
+                  room[name === "DIV" ? id + " div" : id] || 0,
                 ]);
           return { result: { value } };
         }
@@ -2192,7 +2194,8 @@ async function wheelOver(root, over, room, args = {}, meanwhile = () => {}) {
               }
             }
             const by = Math.min(room[doc] || 0, params.deltaY);
-            // At once, or over the milliseconds `hooks.glide` says, by the clock as Chrome does it.
+            // At once, or over the milliseconds `hooks.glide` says, by the clock as Chrome does it. A
+            // busy machine begins `hooks.starts` later.
             const from = at[doc] || 0;
             const began = Date.now();
             const move = () => {
@@ -2204,7 +2207,11 @@ async function wheelOver(root, over, room, args = {}, meanwhile = () => {}) {
                 setTimeout(move, 20);
               }
             };
-            move();
+            if (hooks.starts) {
+              setTimeout(move, hooks.starts);
+            } else {
+              move();
+            }
           }
           return undefined;
         default:
@@ -2303,6 +2310,18 @@ test("a wheel a frame has no use for is told of whatever around it took it", asy
     glides,
   );
   assert.equal(Math.round(page_scrolled.y), 100);
+  // Also when that begins late. A wheel nothing takes is not waited for where there is nowhere to go.
+  await sideBySide([{}, { frame_id: "NEAR" }], async (args) => {
+    const over = { MAIN: "NEAR" };
+    const how = JSON.stringify(args);
+    const late = await wheelOver(root(), over, inDiv, args, ({ hooks }) => {
+      hooks.starts = 300;
+    });
+    assert.deepEqual([late.scrolled.y, late.page_scrolled], [0, by], how);
+    const none = await wheelOver(root(), over, { "MAIN div": 0 }, args);
+    assert.deepEqual([none.scrolled.y, none.page_scrolled], [0, undefined]);
+    assert.ok(none.took < 500, `${how}: ${none.took} ms`);
+  });
   // The frame around a frame.
   assert.deepEqual(
     told(

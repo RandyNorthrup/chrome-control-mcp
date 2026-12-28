@@ -207,7 +207,9 @@ async function startSites() {
           const look = () => {
             const at = badge();
             loose ||= Boolean(at) && at.getClientRects().length > 0 && getComputedStyle(at).position !== "fixed";
-            if (performance.now() < 500) return requestAnimationFrame(look);
+            // A tab opened at this page is attached to once it is there, and is given frames only then.
+            const opened = !/\\d/.test(location.search);
+            if (performance.now() < (opened && !at ? 5000 : 500)) return requestAnimationFrame(look);
             const good = Boolean(at) && at.getClientRects().length > 0 && !loose;
             const color = at ? at.dataset.ccmColor + " " + getComputedStyle(at).borderTopColor : "";
             fetch("/event?" + new URLSearchParams({kind: "drawn", good, loose, color}), { method: "POST" });
@@ -580,7 +582,7 @@ async function main() {
         agent,
       });
     }
-    for (let wait = 0; wait < 100; wait += 1) {
+    for (let wait = 0; wait < 240; wait += 1) {
       if ((await sites.event("drawn")).length >= DRAWN_PAGES + 2) {
         break;
       }
