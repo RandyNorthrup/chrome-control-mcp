@@ -11,7 +11,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import vm from "node:vm";
 
-import { loadWorker } from "./extension_harness.mjs";
+import { loadWorker, workerSource } from "./extension_harness.mjs";
 import { open, plain, treeOf } from "./frames_model.mjs";
 
 const lib = loadWorker([
@@ -121,9 +121,18 @@ test("a control is only told of with as much of its text as it is called by", ()
   assert.equal(lacks([{ ...control, ground: true }, text("Save")]), false);
 });
 
+// Whether Chrome gives a node no place in the tree, though it tells what is in it.
+const placeless = ({ role }) => role.value === "none";
+
 // A page of @p elements elements with one button, whose page and Chrome answer a search by words.
-// @p facts changes what the page says of itself.
-async function large({ elements = 5000, facts = {}, counted = 7, says } = {}) {
+// @p facts changes what the page says of itself, and @p drawn what Chrome does of what is in it.
+async function large({
+  elements = 5000,
+  facts = {},
+  counted = 7,
+  says,
+  drawn = (nodes) => nodes,
+} = {}) {
   const scans = [];
   const b = await open(
     { id: "MAIN", url: "https://large.test/", says: says || "Main" },
@@ -173,10 +182,23 @@ async function large({ elements = 5000, facts = {}, counted = 7, says } = {}) {
             return { searchId: "s", resultCount: counted };
           case "Accessibility.getPartialAXTree":
             return {
-              nodes: treeOf(docs[0]).nodes.filter(
+              nodes: drawn(treeOf(docs[0]).nodes).filter(
                 (node) => node.backendDOMNodeId === params.backendNodeId,
               ),
             };
+          case "Accessibility.queryAXTree": {
+            const nodes = drawn(treeOf(docs[0]).nodes);
+            const under = (node) => [
+              node,
+              ...node.childIds.flatMap((id) =>
+                nodes.filter(({ nodeId }) => nodeId === id).flatMap(under),
+              ),
+            ];
+            const from = nodes.filter(
+              (node) => node.backendDOMNodeId === params.backendNodeId,
+            );
+            return { nodes: from.some(placeless) ? [] : from.flatMap(under) };
+          }
           case "DOM.resolveNode":
             return { object: { objectId: "node" } };
           case "DOMDebugger.getEventListeners":
@@ -264,6 +286,66 @@ test("a page that cannot vouch for a search by words is read whole for it", asyn
     b.docs[0].changes += 1;
     assert.equal((await b.search()).scans.length, again, what);
   }
+});
+
+test("what Chrome draws in an element is learned from whichever node has it", async () => {
+  const drawn = (role, has) => (nodes) => {
+    const [page, button, ...rest] = nodes;
+    const part = {
+      ...button,
+      role: { value: "generic" },
+      name: { value: "" },
+      nodeId: "90",
+      backendDOMNodeId: 990,
+      childIds: ["91"],
+    };
+    const text = { ...part, nodeId: "91", backendDOMNodeId: 991, childIds: [] };
+    return [
+      { ...page, childIds: [...page.childIds, "90"] },
+      { ...button, role: { value: role }, childIds: ["90"] },
+      ...rest,
+      ...(has ? [part, text] : []),
+    ];
+  };
+  const asks = async (role, has) => {
+    const b = await large({ drawn: drawn(role, has) });
+    const { whole } = await b.search();
+    const { document, button } = b.docs[0].numbers;
+    const names = new Map([
+      [document, "page"],
+      [button, "button"],
+    ]);
+    const asked = b.calls.cdp
+      .filter(({ method }) => method === "Accessibility.queryAXTree")
+      .map(({ params }) => names.get(params.backendNodeId));
+    return { whole, asked };
+  };
+  assert.deepEqual(await asks("button", true), {
+    whole: false,
+    asked: ["page", "button"],
+  });
+  // One with no place in the tree is described by what holds it.
+  assert.deepEqual(await asks("none", true), {
+    whole: false,
+    asked: ["page", "button"],
+  });
+  // What nobody can tell of is not left out in silence.
+  for (const role of ["button", "none"]) {
+    assert.equal((await asks(role, false)).whole, true, role);
+  }
+});
+
+// Enabled, it makes Chrome keep the tree while pages load, and these fail without it.
+test("no page pays for its accessibility tree before it is asked for", async () => {
+  assert.doesNotMatch(
+    workerSource,
+    /Accessibility\.(?:enable|getRootAXNode|getChildAXNodes|getAXNodeAndAncestors)/,
+  );
+  const b = await large();
+  assert.ok(b.calls.cdp.some(({ method }) => method === "DOM.enable"));
+  assert.ok(
+    !b.calls.cdp.some(({ method }) => method === "Accessibility.enable"),
+  );
 });
 
 // -- what a page has not drawn ----------------------------------------------------------------------

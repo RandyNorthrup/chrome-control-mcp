@@ -6776,7 +6776,6 @@ async function enableChildFrameDomains(tabId, sessionId) {
   const changesShim = domChangesScript();
   await Promise.all([
     sendCdp(tabId, "DOM.enable", {}, sessionId).catch(() => {}),
-    sendCdp(tabId, "Accessibility.enable", {}, sessionId).catch(() => {}),
     sendCdp(tabId, "Page.enable", {}, sessionId).catch(() => {}),
     sendCdp(tabId, "Runtime.enable", {}, sessionId).catch(() => {}),
     sendCdp(tabId, "Network.enable", {}, sessionId).catch(() => {}),
@@ -7498,13 +7497,18 @@ async function scrollFrameOwnerIntoView(turn, frameId) {
   }
 }
 
-// The domains a controlled tab cannot run without. getFullAXTree needs DOM + Accessibility;
+// The domains a controlled tab cannot run without. DOM is what elements are known and reached by;
 // Page backs getFrameTree, the javascriptDialogOpening auto-answer (without it a confirm() PAUSES
 // the tab and every later command blocks to the transport deadline), and the navigation events
 // that raise domEpoch -- the sole signal that retires a stale ref. Network backs the in-flight
 // tracking browser_wait_for reads for network_idle. A domain that failed to enable is a safety
 // mechanism silently switched off, so it takes the whole attach down rather than leaving a tab
 // that looks controlled and is not. enable is idempotent.
+//
+// Accessibility is not one of them, and must not become one: with it enabled Chrome keeps a page's
+// accessibility tree while the page loads and whenever it changes, which doubles the time a page of
+// ten thousand elements takes to load. Asked for a tree without that, it makes one then and keeps it
+// for the document. So nothing here may use the few of its commands that do need it enabled.
 async function enableSessionDomains(session, state) {
   const tabId = state.id;
   state.networkInstrumented = false;
@@ -7515,7 +7519,6 @@ async function enableSessionDomains(session, state) {
   // diagnostics (blocked mixed-content, CSP violations, failed subresources). Both are read-only.
   await Promise.all([
     sendCdp(tabId, "DOM.enable"),
-    sendCdp(tabId, "Accessibility.enable"),
     sendCdp(tabId, "Page.enable"),
     sendCdp(tabId, "Network.enable"),
     sendCdp(tabId, "Runtime.enable"),
@@ -9926,10 +9929,8 @@ const SCAN_GROUP = "chrome_control_mcp_scan";
 // Part of a page this large is not worth describing to know what one element shows.
 // How much of the text a control shows the server knows it by (kMaxNameChars).
 const SHOWN_TEXT_CHARS = 120;
-// How many times the scan is asked for more of what it found, and how deep Chrome's own parts of a
-// control are followed.
+// How many times the scan is asked for more of what it found.
 const MAX_SCAN_ROUNDS = 6;
-const MAX_INNER_LEVELS = 8;
 // How long a page that cannot be searched this way is not tried again, unless it is another one.
 const UNSCANNABLE_MS = 10000;
 const MAX_SEARCH_PHRASES = 20;
@@ -10111,8 +10112,9 @@ async function gatherNamed(tab, contextId, phrases, first, rect) {
     }
     const chains = await Promise.all(
       [...orphans.values()].map((backendNodeId) =>
-        sendCdp(tabId, "Accessibility.getAXNodeAndAncestors", {
+        sendCdp(tabId, "Accessibility.getPartialAXTree", {
           backendNodeId,
+          fetchRelatives: true, // what holds it, up to the page
         }),
       ),
     );
@@ -10164,28 +10166,44 @@ async function gatherNamed(tab, contextId, phrases, first, rect) {
   };
   // What is inside a control Chrome draws has no node of the page's, and text of its own.
   const learnInner = async () => {
-    let level = facts.found
-      .filter((fact) => fact.f && fact.at === undefined)
-      .map((fact) => nodeOf.get(facts.ids[facts.found.indexOf(fact)]));
-    for (let depth = 0; depth < MAX_INNER_LEVELS; depth += 1) {
-      const lacking = level.filter(
-        (node) =>
-          node &&
-          !WITH_PARTS_OF_ITS_OWN.has(axValue(node.role)) &&
-          (node.childIds || []).some((id) => !nodes.has(id)),
-      );
-      if (lacking.length === 0) {
-        return;
+    const inner = (node) =>
+      WITH_PARTS_OF_ITS_OWN.has(axValue(node.role)) ? [] : node.childIds || [];
+    const lacks = (node) => inner(node).some((id) => !nodes.has(id));
+    // All that is in it. Chrome says nothing of what is in an element that has no place of its own in
+    // the tree, like one with role="none", but does of what is in the element that holds it.
+    const asked = new Map();
+    const ask = (node) => {
+      const { nodeId, parentId, backendDOMNodeId: backendNodeId } = node;
+      if (!asked.has(nodeId)) {
+        asked.set(
+          nodeId,
+          sendCdp(tabId, "Accessibility.queryAXTree", { backendNodeId }).then(
+            (tree) =>
+              tree.nodes.length === 0 && nodes.has(parentId)
+                ? ask(nodes.get(parentId))
+                : new Map(tree.nodes.map((told) => [told.nodeId, told])),
+          ),
+        );
       }
-      const inner = await Promise.all(
-        lacking.map(({ nodeId }) =>
-          sendCdp(tabId, "Accessibility.getChildAXNodes", { id: nodeId }),
-        ),
-      );
-      level = inner.flatMap((got) => got.nodes);
-      level.forEach(place);
-    }
-    throw new ReadWhole("a control too deep");
+      return asked.get(nodeId);
+    };
+    const learn = async (node, before) => {
+      const unknown = inner(node).filter((id) => !nodes.has(id));
+      const told = unknown.every((id) => before.has(id))
+        ? before
+        : await ask(node);
+      if (!unknown.every((id) => told.has(id))) {
+        throw new ReadWhole("a control that changed");
+      }
+      unknown.map((id) => told.get(id)).forEach(place);
+      await Promise.all(inner(node).map((id) => learn(nodes.get(id), told)));
+    };
+    await Promise.all(
+      facts.found
+        .map((fact, i) => fact.f && nodeOf.get(facts.ids[fact.at ?? i]))
+        .filter((node) => node && lacks(node))
+        .map((node) => learn(node, new Map())),
+    );
   };
   const isControl = (i) => {
     const node = nodeOf.get(facts.ids[i]);
