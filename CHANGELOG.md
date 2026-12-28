@@ -68,6 +68,8 @@ the user cannot see are marked; and the server speaks the newest MCP revision.
   nothing of the user's in it, that the server starts, drives like the user's own and deletes when its last tab
   is closed. `clean:<name>` keeps up to four apart. It is the browser already installed, started
   with no debugging port open.
+- `profile: "saved:<name>"`: a separate browser that keeps its profile, so what was signed in to there is still
+  signed in the next time. `browser_release` with `delete_saved` deletes one.
 - `browser_route`: block a tab's requests by address, or answer them with data in the server's place.
   Documents and scripts can be blocked but never answered.
 - `browser_network` lists what frames of other sites ask for, and `browser_console` what they log and

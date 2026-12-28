@@ -40,6 +40,10 @@ choose, which tabs each agent holds, and its own update and pause state. It read
 administrator can give it through Chrome's policy, `sakHostEnabled`, which says whether it may
 connect to S.A.K. Utility.
 
+The server keeps, on your computer too, the browser profiles that were asked for as `saved:<name>`: separate
+browsers that stay signed in, apart from your own. Each stays until it is deleted, which any agent can be
+asked to do.
+
 ## Where it goes
 
 1. **To the program that asked, on the same computer.** Chrome passes the extension's messages

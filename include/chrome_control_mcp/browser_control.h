@@ -239,6 +239,10 @@ private:
   /// when it is a separate one and has no other. What was closed is added to
   /// @p note.
   void closeEmptiedBrowser(quint64 id, QString &note);
+  /// Why separate browsers are off, when they are.
+  [[nodiscard]] QString cleanBrowsersOff() const;
+  /// browser_release's delete_saved: delete what is kept of a saved browser.
+  [[nodiscard]] ToolResult deleteSaved(const QJsonObject &arguments);
   /// closeCleanBrowser(), said in @p note.
   void closeSeparateBrowser(const QString &name, QString &note);
   /// Forget the separate browsers that ended by themselves: one whose window

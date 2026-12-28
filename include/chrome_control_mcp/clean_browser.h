@@ -38,6 +38,10 @@
 /// is started with a rendezvous directory of its own, so no other server on the
 /// computer is ever offered the browser.
 ///
+/// One named "saved:..." keeps its profile, and with it what was signed in to
+/// there, for the next time a server opens it. Everything else about it is the
+/// same, and one server has it at a time.
+///
 /// Chrome started this way goes on running, unseen, once its last window is
 /// closed. CleanBrowser looks after that: a browser without a tab is closed
 /// within a few seconds, whoever closed the last one, and its profile deleted.
@@ -53,14 +57,26 @@ inline constexpr int kMaxCleanBrowsers = 4;
 
 /// What a call's `profile` says about separate browsers.
 struct CleanProfile {
-  bool asked{false}; ///< It names one ("clean", or anything after "clean:").
+  bool asked{false}; ///< It names one: "clean", "clean:..." or "saved:...".
   QString name;      ///< Its name as agents see it, lowercase: "clean:shop".
   QString error;     ///< Why the name cannot be used, when it cannot.
 };
 
-/// Read @p profile. Anything but "clean" and "clean:..." names a profile of the
-/// user's and is left alone (asked == false). Pure.
+/// Read @p profile. Anything but "clean", "clean:..." and "saved:..." names a
+/// profile of the user's and is left alone (asked == false). Pure.
 [[nodiscard]] CleanProfile cleanProfileFrom(const QString &profile);
+
+/// Whether the profile of the separate browser @p name is kept. Pure.
+[[nodiscard]] bool isSavedBrowser(const QString &name);
+/// Where what is kept of the saved browser @p name is, or would be: the profile
+/// and a note of the program it belongs to. Empty when the user has no place
+/// for it, and for a browser whose profile is not kept.
+[[nodiscard]] QString savedBrowserFolder(const QString &name);
+/// The names of the saved browsers there are, "saved:..." each.
+[[nodiscard]] QStringList savedBrowserNames();
+/// Delete the saved browser @p name, which no server may have open. False with
+/// @p error set when that cannot be done.
+[[nodiscard]] bool deleteSavedBrowser(const QString &name, QString *error);
 
 /// What the person running the server decided about separate browsers.
 struct CleanBrowserSettings {
@@ -84,10 +100,12 @@ struct CleanBrowserSettings {
   [[nodiscard]] static CleanBrowserSettings fromEnvironment();
 };
 
-/// The browser to start: the one @p settings names, else the one the user is
-/// running now (@p user_browser_pid, 0 for none), else the first installed one.
-/// Empty with @p error set when there is none.
+/// The browser to start for the one called @p name: the one @p settings names,
+/// else the one its kept profile is of, else the one the user is running now
+/// (@p user_browser_pid, 0 for none), else the first installed one. Empty with
+/// @p error set when there is none, or when the one of a kept profile is gone.
 [[nodiscard]] QString cleanBrowserProgram(const CleanBrowserSettings &settings,
+                                          const QString &name,
                                           quint64 user_browser_pid,
                                           QString *error);
 
@@ -165,6 +183,9 @@ public:
     QString extension_id;    ///< The id Chrome must give it.
     QString host_executable; ///< What its native-messaging host is to be.
     QString folder_base;     ///< cleanBrowserFolderBase().
+    /// savedBrowserFolder(), where its profile is kept. Empty for one whose
+    /// profile is deleted with it.
+    QString saved_in;
     std::chrono::milliseconds start_timeout{30'000};
     /// How often to look whether it has a tab left. Twice without one in a row
     /// is the end of it.
@@ -198,6 +219,8 @@ public:
   void hadTab() { had_tab_ = true; }
 
   [[nodiscard]] const QString &name() const { return plan_.name; }
+  /// Whether nothing was ever kept of it: an empty profile, saved or not.
+  [[nodiscard]] bool isNew() const { return new_; }
   [[nodiscard]] quint64 pid() const { return pid_; }
   /// Whether it is there to be used. One being closed is not.
   [[nodiscard]] bool running();
@@ -212,9 +235,15 @@ public:
 
   /// The browser's command line, without the program. Pure.
   [[nodiscard]] static QStringList commandLine(const Plan &plan,
-                                               const QString &folder);
+                                               const QString &profile);
 
 private:
+  [[nodiscard]] QString profileDirectory() const;
+  // Make the empty profile.
+  [[nodiscard]] bool makeProfile(QString *error) const;
+  // Take the profile that is kept for this server, making it the first time.
+  [[nodiscard]] bool takeSaved(QString *error);
+
   // These three are called with mutex_ held.
   [[nodiscard]] bool call(const QString &method, const QJsonObject &params,
                           std::chrono::milliseconds timeout,
@@ -230,7 +259,10 @@ private:
 
   const Plan plan_;
   QString folder_;
-  std::unique_ptr<QLockFile> lock_; // says to other servers that it is in use
+  // These say to other servers that it is in use, and the profile kept.
+  std::unique_ptr<QLockFile> lock_;
+  std::unique_ptr<QLockFile> saved_lock_;
+  bool new_{true};
   quint64 pid_{0};
   // Held for whatever is done with the process or said over its pipe, which
   // the calling thread and the watching one both do.

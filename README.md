@@ -111,7 +111,9 @@ reach.
 **An empty browser of its own.** With `profile: "clean"` an agent's tab opens in a separate browser on an
 empty profile: none of your sign-ins, cookies or tabs, and nothing it does reaches yours. The server
 starts the browser you already have, drives it with the same tools, and deletes the profile when the last
-tab is closed. `clean:<name>` keeps several apart, for two accounts of one site at once.
+tab is closed. `clean:<name>` keeps several apart, for two accounts of one site at once. With
+`saved:<name>` the profile is kept: sign in there once, and agents find it signed in from then on, still
+apart from your own browser.
 `CHROME_CONTROL_MCP_CLEAN_BROWSER` makes it `headless` or turns it `off`
 ([docs/TOOLS.md](docs/TOOLS.md#a-separate-empty-browser)).
 
@@ -351,7 +353,7 @@ releases leave alone. The live suites drive an isolated Chrome for Testing 159:
 | Pages and servers that never answer                                                                                           | 16/16                           |
 | Request rules; elements named in words and batches                                                                            | 24/24, 13/13                    |
 | Multi-agent: two servers, two agents behind one of them                                                                       | 25/25                           |
-| Separate browsers: what they send a server, who can use them, and what is left of them                                        | 17/17                           |
+| Separate browsers: what they send a server, who can use them, and what is left of them                                        | 22/22                           |
 | Per-agent clipboard: a sentinel on the user's clipboard survives every agent copy, cut and paste                              | 24/24                           |
 | Extension version: same version; an older one (told, reloads itself once, no loop); the Web Store's key                       | 9/9, 12/12, 9/9                 |
 | (1.8.0) Real-world run in an everyday Chrome profile: real sites, real uploads, popups, Trusted Types pages, cleanup          | 23/23                           |

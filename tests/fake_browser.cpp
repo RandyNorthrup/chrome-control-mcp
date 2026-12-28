@@ -28,6 +28,8 @@
 //   --fake-no-tab           cannot open one
 //   --fake-slow-tab=<n>     takes n ms to open one
 //   --fake-lingers=<n>      still counts a closed tab for n ms
+//   --fake-in-use           ends at its first start on a profile, as Chrome
+//                           does while another browser has that
 
 #include "chrome_control_mcp/native_messaging.h"
 
@@ -47,7 +49,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <map>
+#include <memory>
+#include <mutex>
 #include <set>
+#include <string>
 #include <thread>
 
 #ifdef Q_OS_WIN
@@ -69,6 +74,7 @@ namespace {
 constexpr qint64 kTabsEach = 100;
 constexpr int kIdCharacters = 32;
 constexpr int kRelayEndMs = 2'000;
+constexpr int kCollectMs = 2;
 
 // -- the debugging pipe ------------------------------------------------------
 
@@ -232,26 +238,38 @@ public:
       return false;
     }
     // Reads for as long as the process lives: a blocked read of a pipe cannot
-    // be ended from here, so the process ends without waiting for it.
-    std::thread([this, end = pipe_.reads] {
+    // be ended from here, so the process ends without waiting for it. What it
+    // read is collected, not sent as a Qt event: the thread sanitizer does not
+    // see the locks inside a Qt that was built without it, and now and then
+    // takes such an event for a race.
+    std::thread([inbox = inbox_, end = pipe_.reads] {
       for (;;) {
         const QByteArray bytes = readSome(end);
-        QMetaObject::invokeMethod(
-            this,
-            [this, bytes] {
-              if (bytes.isEmpty()) {
-                quit();
-              } else {
-                heard(bytes);
-              }
-            },
-            Qt::QueuedConnection);
-        if (bytes.isEmpty()) {
+        const std::scoped_lock lock(inbox->mutex);
+        inbox->bytes.append(bytes.constData(),
+                            static_cast<std::size_t>(bytes.size()));
+        inbox->over = bytes.isEmpty();
+        if (inbox->over) {
           return;
         }
       }
     }).detach();
+    QObject::connect(&collect_, &QTimer::timeout, this, [this] { collect(); });
+    collect_.start(kCollectMs);
     return true;
+  }
+
+  // How many times a browser was started on this one's profile, this time
+  // included: what is left of the last says whether it was kept.
+  int countStarts() {
+    QFile count(QDir(valueOf(QStringLiteral("--user-data-dir=")))
+                    .filePath(QStringLiteral("starts")));
+    if (!count.open(QIODevice::ReadWrite)) {
+      return 0;
+    }
+    starts_ = static_cast<int>(count.readAll().size()) + 1;
+    (void)count.write("x");
+    return starts_;
   }
 
   // Ends the relay, as Chrome does with the hosts it started.
@@ -284,6 +302,24 @@ private:
   void quit() {
     if (!has(QStringLiteral("--fake-stays"))) {
       QCoreApplication::quit();
+    }
+  }
+
+  // What the server wrote since this last looked.
+  void collect() {
+    std::string bytes;
+    bool over = false;
+    {
+      const std::scoped_lock lock(inbox_->mutex);
+      bytes.swap(inbox_->bytes);
+      over = inbox_->over;
+    }
+    if (!bytes.empty()) {
+      heard(QByteArray(bytes.data(), static_cast<qsizetype>(bytes.size())));
+    }
+    if (over) {
+      collect_.stop();
+      quit();
     }
   }
 
@@ -450,6 +486,9 @@ private:
                      QCoreApplication::applicationPid());
       payload.insert(QStringLiteral("servers_offered"),
                      static_cast<qint64>(offered_));
+      payload.insert(QStringLiteral("starts_on_profile"), starts_);
+      payload.insert(QStringLiteral("switches"),
+                     QJsonArray::fromStringList(arguments_));
     } else if (command == QLatin1String("listTabs")) {
       payload.insert(QStringLiteral("tabs"), tabList());
     } else if (command == QLatin1String("listWindows")) {
@@ -539,8 +578,17 @@ private:
                     static_cast<qint64>(tabs_.size()));
   }
 
+  // Between the thread that reads the debugging pipe and this one.
+  struct Inbox {
+    std::mutex mutex;
+    std::string bytes;
+    bool over{false};
+  };
+
   QStringList arguments_;
   DebuggingPipe pipe_;
+  std::shared_ptr<Inbox> inbox_{std::make_shared<Inbox>()};
+  QTimer collect_;
   QByteArray unread_;
   QProcess relay_;
   QByteArray frames_;
@@ -548,6 +596,7 @@ private:
   std::set<qint64> open_;
   qint64 next_tab_{0};
   qint64 window_{0};
+  int starts_{0};
   qsizetype offered_{0};
 };
 
@@ -567,6 +616,11 @@ int main(int argc, char *argv[]) {
   if (!browser.begin()) {
     std::fputs("[1:1:ERROR:fake.cc(1)] no debugging pipe\n", stderr);
     return 1;
+  }
+  if (!arguments.contains(QStringLiteral("--fake-user")) &&
+      browser.countStarts() == 1 &&
+      arguments.contains(QStringLiteral("--fake-in-use"))) {
+    return 0;
   }
   const int code = QCoreApplication::exec();
   browser.finish();

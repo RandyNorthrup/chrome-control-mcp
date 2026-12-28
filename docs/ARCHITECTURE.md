@@ -222,6 +222,12 @@ user's cache directory, and is named for the server's process: `clean-<pid>-<ran
 a lock beside it, `clean-<pid>-<random>.lock`, for as long as it runs. That is how the next server knows
 a folder left behind from one in use, also by a server of another version.
 
+A `saved:<name>` browser has the same folder for its run and its log, and its profile elsewhere:
+`saved-browsers/saved-<name>` in the data directory, with a lock of its own beside it and a note of the program
+it was made in, which another browser could not read the cookies for. `--restore-last-session` has Chrome keep
+the cookies that would end with it; having no window at the start, it brings back no tab. When its server was
+killed, the next may find the browser still writing its last, and starts it again until that is over.
+
 ## Extension preparation
 
 `browser_extension_install` verifies the staged extension files and executable, then installs only

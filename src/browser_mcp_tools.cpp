@@ -314,10 +314,10 @@ QJsonArray toolCatalog() {
       toolEntry(
           QStringLiteral("browser_extension_install"),
           QStringLiteral(
-              "Register the native-messaging host and return the unpacked "
-              "extension folder. Tell the user to load it once manually in "
-              "chrome://extensions (Developer mode -> Load unpacked); never "
-              "try to automate loading it.")),
+              "Register the native-messaging host and return the extension "
+              "folder. Tell the user to load it once in chrome://extensions "
+              "(Developer mode -> Load unpacked); never try to automate "
+              "that.")),
       toolEntry(
           QStringLiteral("browser_extension_uninstall"),
           QStringLiteral("Remove native-messaging host registration (unpacked "

@@ -2140,9 +2140,10 @@ void BrowserContractTests::catalog_releaseIsAdvertisedWithItsArguments() {
   QVERIFY(schema.value(QStringLiteral("required")).toArray().isEmpty());
   const QJsonObject properties =
       schema.value(QStringLiteral("properties")).toObject();
-  QCOMPARE(properties.keys(),
-           (QStringList{QStringLiteral("agent"), QStringLiteral("keep_open"),
-                        QStringLiteral("tab_id")}));
+  QCOMPARE(
+      properties.keys(),
+      (QStringList{QStringLiteral("agent"), QStringLiteral("delete_saved"),
+                   QStringLiteral("keep_open"), QStringLiteral("tab_id")}));
   QCOMPARE(properties.value(QStringLiteral("keep_open"))
                .toObject()
                .value(QStringLiteral("type"))

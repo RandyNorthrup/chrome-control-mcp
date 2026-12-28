@@ -119,6 +119,20 @@ with its `tab_id` go to it.
 - A profile of the user's that is itself called `clean` is reached by its account email, or by giving it
   another name on the extension's options page.
 
+`profile: "saved:<name>"` is the same with one difference: its profile is kept. What was signed in to
+there, by the agent or by the user in its window, is signed in the next time that name is opened, by
+whichever server, and also where the site's cookie lasts only until the browser closes. The tabs of the
+last time do not come back.
+
+- The first call that names one makes it, and its reply says that it is new and empty.
+- One server has it open at a time. In another, a call that names it is refused until it is closed.
+- `browser_release` with `delete_saved: "saved:<name>"`, and nothing else, deletes one that is not open.
+  `browser_extension_status` lists what there is as `saved_browsers`.
+- It stays with the browser it was made in, also when the user is running another one later. When that
+  one is gone from the computer, a call that names it is refused, and what is kept is left alone.
+- What is kept is a whole browser profile, sign-ins included, in a folder only the user can enter
+  ([SECURITY.md](SECURITY.md#separate-browsers) has where).
+
 On Windows the server has to be registered first (`browser_extension_install`); the extension itself
 needs no loading into it anywhere. These environment variables of the server decide the rest:
 
