@@ -31,7 +31,7 @@ import {
 import { waitForExtensionAttached } from "./extension_attach.mjs";
 import { McpClient } from "./mcp_client.mjs";
 
-const EXPECTED_CHECKS = 24;
+const EXPECTED_CHECKS = 25;
 const PAGES = 12;
 const QUESTIONS = 14;
 // Of the questions, the least that must have been answered the short way: a suite in which the long way
@@ -375,9 +375,11 @@ async function startSite() {
         `<!doctype html><title>Folds</title><style>
           .ever::details-content { content-visibility: visible } .mark::marker { content: "Chapter heading " }
         </style><body>${rows.join("\n")}<ul><li class="mark">Listed</li></ul>
-        <details class="ever"><summary>Always there</summary><button data-i="ever">Kept on show</button></details>
-        <details><summary>Closed</summary><button data-i="shut">Put away</button></details><script>
-          for (const e of document.querySelectorAll("details button")) e.getBoundingClientRect();
+        <details class="ever"><summary>Always there</summary><button data-i="ever">Kept on show</button>
+          <iframe srcdoc="<button>Kept within</button>" width="200" height="60"></iframe></details>
+        <details><summary>Closed</summary><button data-i="shut">Put away</button>
+          <iframe srcdoc="<button>Put within</button>" width="200" height="60"></iframe></details><script>
+          for (const e of document.querySelectorAll("details *")) e.getBoundingClientRect();
           document.body.addEventListener("click", (e) => {
             if (e.isTrusted && e.target.dataset.i) fetch("/pressed?" + e.target.dataset.i, { method: "POST" });
           });
@@ -386,7 +388,7 @@ async function startSite() {
     } else if (pathname === "/map") {
       const rows = Array.from({ length: PARTS }, (_row, i) => row(i));
       response.end(
-        `<!doctype html><title>Map</title><body>${rows.join("\n")}<p><img usemap="#plan" alt="Floor plan" width="200" height="200"
+        `<!doctype html><title>Map</title><body><button>North wing tour</button>${rows.join("\n")}<p><img usemap="#plan" alt="Floor plan" width="200" height="200"
           style="border: 3px solid; padding: 5px 30px; margin: 60px; transform: rotate(30deg)"
           src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"></p>
         <map name="plan"><area shape="default" href="#grounds" alt="Open grounds">
@@ -676,17 +678,26 @@ try {
     "also when the whole page is read for it",
     `${site.pressed.join()} / ${again.text}`,
   );
-  const shut = await tool("browser_find", { text: "Put away" });
+  const within = await tool("browser_find", { text: "Kept within" });
   check(
-    /^No element matches/m.test(shut.text),
-    "and one that is folded away is not there, though it has been measured",
+    /button "Kept within"/.test(within.text),
+    "what is in a frame in it is found",
+    within.text,
+  );
+  const shut = await tool("browser_find", {
+    queries: ["Put away", "Put within"],
+  });
+  check(
+    !/button "Put/.test(shut.text),
+    "and what is folded away is not there, though it has been measured",
     shut.text,
   );
   await tool("browser_navigate", { url: `${site.at("app.localhost")}/map` });
   const area = await tool("browser_find", { text: "North wing" });
   check(
-    /link "North wing"/.test(area.text),
-    "a link in a picture is found",
+    /link "North wing"/.test(area.text) &&
+      /button "North wing tour"/.test(area.text),
+    "a link in a picture is found, also where something else has its words",
     area.text,
   );
   await tool("browser_reveal", { target: "Corner hall" });
