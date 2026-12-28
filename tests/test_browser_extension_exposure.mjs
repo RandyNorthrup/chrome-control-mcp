@@ -165,13 +165,33 @@ test("looking at the page does not spend an armed dialog answer; the action does
   });
   assert.equal(armed.type, "result", JSON.stringify(armed));
   assert.ok(state.pendingDialogPolicy, "armed");
-  for (const look of ["snapshot", "network", "console", "listFrames"]) {
-    await command(b.port, look, { tab_id: tab.id });
-    assert.ok(state.pendingDialogPolicy, `${look} left it armed`);
+  // Nor does one that only sets up what comes.
+  for (const [cmd, args] of [
+    ["snapshot"],
+    ["network"],
+    ["console"],
+    ["listFrames"],
+    ["audit", { only: "issues" }],
+    ["performance", { action: "stop" }],
+    ["route", { action: "list" }],
+    ["emulate", { width: 500, height: 400 }],
+  ]) {
+    await command(b.port, cmd, { tab_id: tab.id, ...args });
+    assert.ok(state.pendingDialogPolicy, `${cmd} left it armed`);
     assert.equal(state.dialogArmActive, false);
   }
-  await command(b.port, "pressKey", { tab_id: tab.id, keys: "a" });
-  assert.equal(state.pendingDialogPolicy, null, "the key press spent it");
+  for (const [cmd, args] of [
+    ["pressKey", { keys: "a" }],
+    // These would load the page, and are told that it is being measured already.
+    ["performance", { action: "load" }],
+    ["performance", {}],
+  ]) {
+    await command(b.port, "dialog", { tab_id: tab.id, action: "accept" });
+    assert.ok(state.pendingDialogPolicy, "armed");
+    state.trace = cmd === "performance" ? {} : null;
+    await command(b.port, cmd, { tab_id: tab.id, ...args });
+    assert.equal(state.pendingDialogPolicy, null, `${cmd} spent it`);
+  }
 });
 
 // -- sign-in secrets --------------------------------------------------------------------------------

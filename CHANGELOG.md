@@ -76,6 +76,9 @@ the user cannot see are marked; and the server speaks the newest MCP revision.
   shadow roots too, what search engines and good practice ask of it, and Chrome's own issues, with the elements.
 - `browser_console` has what a page logged and threw before the session attached to its tab, as when
   `browser_new_tab` opened it.
+- `browser_network` has what a page asked for before the session attached to its tab, and
+  `browser_wait_for` finds a `response_url` among it: the page itself and its first files were missing whenever
+  the server was quick.
 - `browser_route`: block a tab's requests by address, or answer them with data in the server's place.
   Documents and scripts can be blocked but never answered.
 - `browser_network` lists what frames of other sites ask for, and `browser_console` what they log and
@@ -100,6 +103,10 @@ the user cannot see are marked; and the server speaks the newest MCP revision.
 - `browser_wait_for` with `text` alone looks in every frame shown in the page that the origin policy
   allows, not in the page's own document alone, and `changes` counts what changed in them.
 - The extension needs Chrome 125 or later. Cross-site frames never worked below it.
+- What `browser_dialog` was told to answer waits for the action it is meant for: `browser_route`,
+  `browser_emulate`, `browser_http_auth`, `browser_print` and `browser_record_start` no longer use it up.
+- The times in `browser_network` are Chrome's own, not those at which its events came to be heard of, which on a
+  busy computer was a second and more later.
 - `browser_upload` has Chrome open the files itself where it lets the extension: with "Allow access to file
   URLs" on, and no `CHROME_CONTROL_MCP_UPLOAD_ROOTS` set. 40 MB took 0.13 seconds and not 11, and 300 MiB a
   tenth of a second and not a minute and a half. Where it does not, the pieces a file is sent in overlap, which
@@ -137,6 +144,9 @@ the user cannot see are marked; and the server speaks the newest MCP revision.
   before the first page of a new tab.
 - After a step back or forward to a page that Chrome had kept whole, the frames of other sites in it were
   missing.
+- A page that opened a dialog the moment it loaded could freeze a new tab: Chrome showed the dialog to a user who
+  was not looking, before the session had asked to be told of it. The tab was of no use until somebody
+  closed it by hand. In 10 tabs opened on a quick server it happened 7 times; it no longer does.
 - Navigating to a file, or to an address that answers with nothing, took 15 seconds and called the page
   unfinished. It now answers at once and says that the address opened no page.
 - Frames of other sites were missing from a tab that had loaded before the debugger attached to it: a
